@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="sym-m0" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="440">
+      <stop offset="20%" stop-color="#FFB067"/>
+      <stop offset="65%" stop-color="#FF7A38"/>
+      <stop offset="100%" stop-color="#F25624"/>
+    </radialGradient><radialGradient id="sym-w0" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="440">
+      <stop offset="20%" stop-color="#F25C2A"/>
+      <stop offset="65%" stop-color="#DF3E20"/>
+      <stop offset="100%" stop-color="#C42E1B"/>
+    </radialGradient><radialGradient id="sym-m1" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="440">
+      <stop offset="20%" stop-color="#5CE8B0"/>
+      <stop offset="65%" stop-color="#22C987"/>
+      <stop offset="100%" stop-color="#12AC70"/>
+    </radialGradient><radialGradient id="sym-w1" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="440">
+      <stop offset="20%" stop-color="#16A873"/>
+      <stop offset="65%" stop-color="#0E8E66"/>
+      <stop offset="100%" stop-color="#0A7459"/>
+    </radialGradient><radialGradient id="sym-m2" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="440">
+      <stop offset="20%" stop-color="#6BB2FF"/>
+      <stop offset="65%" stop-color="#3380F5"/>
+      <stop offset="100%" stop-color="#1F62DE"/>
+    </radialGradient><radialGradient id="sym-w2" gradientUnits="userSpaceOnUse" cx="512" cy="512" r="440">
+      <stop offset="20%" stop-color="#93C8FF"/>
+      <stop offset="65%" stop-color="#5FA4FF"/>
+      <stop offset="100%" stop-color="#3B86F7"/>
+    </radialGradient>
+    <clipPath id="sym-clip"><path d="M 482.56,97.00 Q 512.00,80.00 541.44,97.00 L 856.68,279.00 Q 886.12,296.00 886.12,330.00 L 886.12,694.00 Q 886.12,728.00 856.68,745.00 L 541.44,927.00 Q 512.00,944.00 482.56,927.00 L 167.32,745.00 Q 137.88,728.00 137.88,694.00 L 137.88,330.00 Q 137.88,296.00 167.32,279.00 Z"/></clipPath>
+    <mask id="sym-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <path d="M 368.24,429.00 L 368.24,163.00 L 512.00,80.00 L 886.12,296.00 L 886.12,562.00 L 512.00,346.00 Z" fill="none" stroke="#000000" stroke-width="19" stroke-linejoin="miter"/><path d="M 655.76,429.00 L 886.12,562.00 L 886.12,728.00 L 512.00,944.00 L 281.64,811.00 L 655.76,595.00 Z" fill="none" stroke="#000000" stroke-width="19" stroke-linejoin="miter"/><path d="M 512.00,678.00 L 281.64,811.00 L 137.88,728.00 L 137.88,296.00 L 368.24,163.00 L 368.24,595.00 Z" fill="none" stroke="#000000" stroke-width="19" stroke-linejoin="miter"/>
+      <path d="M 512.00,344.00 L 657.49,428.00 L 657.49,596.00 L 512.00,680.00 L 366.51,596.00 L 366.51,428.00 Z" fill="#000000"/>
+    </mask></defs>
+  
+  <g clip-path="url(#sym-clip)" mask="url(#sym-mask)">
+    <path d="M 368.24,429.00 L 368.24,163.00 L 512.00,80.00 L 886.12,296.00 L 655.76,429.00 L 512.00,346.00 Z" fill="url(#sym-m0)"/><path d="M 655.76,429.00 L 886.12,296.00 L 886.12,562.00 Z" fill="url(#sym-w0)"/><path d="M 655.76,429.00 L 886.12,562.00 L 886.12,728.00 L 512.00,944.00 L 512.00,678.00 L 655.76,595.00 Z" fill="url(#sym-m1)"/><path d="M 512.00,678.00 L 512.00,944.00 L 281.64,811.00 Z" fill="url(#sym-w1)"/><path d="M 512.00,678.00 L 281.64,811.00 L 137.88,728.00 L 137.88,296.00 L 368.24,429.00 L 368.24,595.00 Z" fill="url(#sym-m2)"/><path d="M 368.24,429.00 L 137.88,296.00 L 368.24,163.00 Z" fill="url(#sym-w2)"/>
+    <line x1="655.8" y1="429.0" x2="886.1" y2="296.0" stroke="rgba(255,255,255,0.58)" stroke-width="3.8"/><line x1="512.0" y1="678.0" x2="512.0" y2="944.0" stroke="rgba(255,255,255,0.58)" stroke-width="3.8"/><line x1="368.2" y1="429.0" x2="137.9" y2="296.0" stroke="rgba(255,255,255,0.58)" stroke-width="3.8"/>
+  </g>
+</svg>

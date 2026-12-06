@@ -1,0 +1,267 @@
+/* 网页终端（本机中台和远程网页 App 共用）：xterm 显示 hub run 包装转来的真实输出（带颜色），
+   下面是快捷键和输入框。怎么和那个终端说话由调用方给（io）：
+     io.send(头, 正文?)  头 t = attach / detach / input / resize / keys / text / screen
+     io.ready()          现在能不能接（远程：连上 Mac 了没有）
+     io.say(文字)        提示
+   收到的消息交给 t.onMessage(头, 正文)：attached / out / size / closed / old / screen。
+   只把你亲手打的字、点的键、手指滑动送过去；中台不替你回答或批准。 */
+const te = new TextEncoder();
+// 手机上两排各 5 个：上排数字 + Esc，下排方向键 + 回车（像键盘一样回车在右下）；⇧Tab（切模式，用得少）放顶栏右上
+const KEYS = [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["esc", "Esc"],
+  ["left", "←"], ["up", "↑"], ["down", "↓"], ["right", "→"], ["enter", "回车"]];
+const NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
+const escH = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let cur = null;
+
+export function current() { return cur; }
+
+// 回看：时钟加逆时针箭头（历史）
+const ICON_REV = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10a6.5 6.5 0 1 0 2-4.7"/><path d="M3 3.5v3.3h3.3"/><path d="M10 6.5V10l2.5 1.6"/></svg>';
+export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
+  const { Terminal } = await import("/vendor/xterm.mjs");
+  const { FitAddon } = await import("/vendor/addon-fit.mjs");
+  if (!document.querySelector('link[href="/vendor/xterm.css"]')) {
+    const l = document.createElement("link"); l.rel = "stylesheet"; l.href = "/vendor/xterm.css"; document.head.appendChild(l);
+  }
+  closeTerm();
+  const where = a.project || (a.cwd || "").split("/").filter(Boolean).pop() || "";
+  const v = document.createElement("div"); v.className = "tv";
+  v.innerHTML = `<header class="tbar"><button class="tb" id="tback" aria-label="返回">‹<span class="tlong"> 返回</span></button>
+      <span class="tag2"><i class="tdot ${a.agent}"></i>${NAME[a.agent] || a.agent}</span><b class="tw">${escH(where)}</b>
+      <span class="tsp"></span>${a.key ? `<button class="tb ticon" id="trevb" title="回看：这段会话说过的话，用原生滚动看（不用离开终端）；再点一下回到实时画面" aria-label="回看">${ICON_REV}</button>` : ""}${extra.map((x, i) => `<button class="tb" data-x="${i}" title="${escH(x.title || "")}">${escH(x.label)}</button>`).join("")}
+      <button class="tb ticon" id="tfull" title="全屏看终端（收起下面的按键和输入框）" aria-label="全屏"></button>
+      <button class="tb" data-k="shift-tab" title="Shift+Tab：切换模式（如 Claude 的自动接受 / 计划模式）">⇧Tab</button>
+      <button class="tb" id="tfit" title="按这块屏幕的宽度排版（这时 Mac 上的窗口会跟着变窄；离开这个页面、切到后台或回到 Mac 一动键盘就恢复）"></button></header>
+    <div class="tbox" id="tbox"><div id="term"></div></div>
+    <div class="tkeys">${KEYS.map(([k, l]) => `<button data-k="${k}">${l}</button>`).join("")}</div>
+    <div class="tinp"><textarea id="ttxt" rows="1" placeholder="要发给它的话${touch ? "" : "（⌘↩ / Ctrl↩ 发送）"}"></textarea><button class="btn primary" id="tgo">发送</button></div>`;
+  document.body.appendChild(v);
+  history.pushState({ term: a.pid }, "", location.hash || "#/");
+  const term = new Terminal({ fontSize: touch ? 12 : 13, fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace',
+    theme: { background: "#151514", foreground: "#e6e3dc" }, scrollback: 4000, disableStdin: touch, cursorBlink: false });
+  const fitter = new FitAddon(); term.loadAddon(fitter);
+  term.open(v.querySelector("#term"));
+  // 「适配屏宽」：手机默认开（终端临时改成手机的宽度）；电脑默认关（不动 Mac 上终端的大小）
+  const saved = localStorage.getItem("hub.fit");
+  const t = cur = { pid: a.pid, term, v, io, fit: saved === null ? touch : saved === "1", width: 0, snap: false, q: [], raf: 0, onClose: null };
+  const send = (h, b) => io.send({ ...h, pid: t.pid }, b);
+  const measure = () => {          // 用网页终端自己量的字宽、行高（各平台字体不同，自己估会和它对不上）
+    const d = fitter.proposeDimensions();
+    return { cols: Math.max(20, d && d.cols || 80), rows: Math.max(8, d && d.rows || 24) };
+  };
+  const draw = b => {              // 一帧只画一次：一次重画分几段到，也不会被看到半成品
+    t.q.push(b);
+    if (!t.raf) t.raf = requestAnimationFrame(() => {
+      t.raf = 0; const n = t.q.reduce((s, x) => s + x.length, 0), all = new Uint8Array(n);
+      let o = 0; for (const x of t.q) { all.set(x, o); o += x.length; } t.q = []; term.write(all, () => t.upd && t.upd());
+    });
+  };
+  /* Claude Code 每次改大小（宽或高）都「清屏 + 从头重印整段对话」，但只清屏不清历史（2026-12-05 实测：
+     \x1b[2J 无 \x1b[3J）。网页终端的历史里就多一份重复。对 Claude：清屏时连历史一起清，只留新印的那份。 */
+  t.claude = a.agent === "claude"; t.tail = new Uint8Array(0);
+  const ED3 = te.encode("\x1b[3J");
+  function clearWithScrollback(b) {
+    const keep = t.tail.length, all = new Uint8Array(keep + b.length);     // 带上上一块末尾 3 字节：控制码被拆成两块也认得出
+    all.set(t.tail); all.set(b, keep);
+    const hits = [];
+    for (let i = 0; i + 3 < all.length; i++)
+      if (all[i] === 0x1b && all[i + 1] === 0x5b && all[i + 2] === 0x32 && all[i + 3] === 0x4a && i + 4 > keep) hits.push(i + 4);
+    t.tail = all.slice(Math.max(0, all.length - 3));
+    if (!hits.length || term.buffer.active.type !== "normal") return b;
+    const out = new Uint8Array(b.length + hits.length * ED3.length);
+    let o = 0, from = 0;
+    for (const end of hits) { const e = end - keep; out.set(b.subarray(from, e), o); o += e - from; out.set(ED3, o); o += ED3.length; from = e; }
+    out.set(b.subarray(from), o);
+    return out;
+  }
+  const ta = v.querySelector("#ttxt");
+  const fitLabel = () => { v.querySelector("#tfit").innerHTML = t.fit ? '<span class="tlong">适配屏宽</span><span class="tshort">适配</span>' : '<span class="tlong">Mac 原宽</span><span class="tshort">原宽</span>'; };   // 手机上用短的，把位置留给项目名
+  fitLabel();
+  t.attach = () => { if (t.snap) return; t.width = v.querySelector("#tbox").clientWidth; send({ t: "attach", ...(t.fit ? { size: measure() } : {}) }); };
+  t.onMessage = (h, b) => {
+    if (h.pid !== t.pid) return;
+    if (h.t === "old") {
+      t.snap = true; io.say("这个会话是旧版包装启动的：先看快照（2 秒刷新），在 Mac 上重开一次就能用完整网页终端");
+      const poll = () => { if (cur === t) { send({ t: "screen" }); t.snapTimer = setTimeout(poll, 2000); } };
+      return poll();
+    }
+    if (h.t === "screen") {
+      if (!h.ok) { term.reset(); term.write("读不到这个终端的屏幕（只支持 Mac 上 Terminal.app 里的标签）"); return; }
+      const lines = h.text.split("\n");
+      term.resize(Math.max(20, Math.min(300, Math.max(...lines.map(l => l.length)) + 1)), Math.max(8, lines.length));
+      term.reset(); term.write(lines.join("\r\n")); return;
+    }
+    if (h.t === "attached") { t.q = []; term.reset(); if (h.cols && h.rows) term.resize(h.cols, h.rows); }
+    else if (h.t === "out") { draw(t.claude ? clearWithScrollback(b) : b); if (t.wheelBusy) { t.wheelBusy = false; clearTimeout(t.wheelTimer); flushWheel(); } }
+    else if (h.t === "size") term.resize(h.cols, h.rows);
+    else if (h.t === "closed" && !t.closing) io.say("终端已断开");
+  };
+  if (!touch) term.onData(d => send({ t: "input" }, te.encode(d)));
+
+  /* 手指上下滑 = 翻看。普通输出：翻网页终端自己的历史；agent 占着整屏（自己管滚动）时：
+     像在 Mac 上滚鼠标滚轮一样，把滚轮发给它——所以 Mac 那边也会跟着滚（同一个程序、同一屏） */
+  const box = v.querySelector("#tbox");
+  // 「↓ 最新」：往回翻看时出现，点一下回到最底下（整屏程序自己管滚动，不出）
+  const tl = document.createElement("button"); tl.className = "tolatest"; tl.textContent = "↓ 最新"; tl.hidden = true;
+  box.appendChild(tl);
+  t.upd = () => { const bf = term.buffer.active; tl.hidden = bf.type !== "normal" || bf.viewportY >= bf.baseY; };
+  term.onScroll(t.upd);
+  tl.addEventListener("touchstart", e => e.stopPropagation(), { passive: true });
+  tl.onclick = e => { e.stopPropagation(); term.scrollToBottom(); t.upd(); };
+  if (touch) {
+    /* 手指滑：跟手；松手后按速度继续滑、慢慢停（惯性，2026-12-05 用户：手一停就停、不丝滑）；再碰一下立刻停 */
+    let y0 = null, acc = 0, moved = false, vel = 0, lastT = 0, fling = 0, tot = 0;
+    const lineH = () => (box.querySelector(".xterm-screen")?.clientHeight || 300) / term.rows;
+    const push = dy => { acc += dy; const lh = lineH(), n = Math.trunc(acc / lh); if (n) { acc -= n * lh; scroll(n); } };
+    const stopFling = () => { if (fling) cancelAnimationFrame(fling); fling = 0; };
+    box.addEventListener("touchstart", e => {
+      stopFling();
+      if (e.touches.length === 1) { y0 = e.touches[0].clientY; acc = 0; tot = 0; moved = false; vel = 0; lastT = performance.now(); }
+    }, { passive: true });
+    box.addEventListener("touchmove", e => {
+      if (y0 === null || e.touches.length !== 1) return;
+      const y = e.touches[0].clientY, now = performance.now(), dy = y0 - y, dt = Math.max(1, now - lastT);
+      y0 = y; lastT = now;
+      vel = 0.75 * (dy / dt) + 0.25 * vel;                 // 像素 / 毫秒，平滑一下
+      tot += Math.abs(dy); if (tot > 6) moved = true;
+      if (moved) e.preventDefault();          // 竖着滑由这里接管，不让整页跟着动
+      push(dy);
+    }, { passive: false });
+    box.addEventListener("touchend", () => {
+      y0 = null;
+      if (performance.now() - lastT > 80 || Math.abs(vel) < 0.15) return;   // 停住了再松手：不滑
+      let v = Math.max(-6, Math.min(6, vel)), prev = performance.now();
+      const step = now => {
+        const dt = Math.min(48, now - prev); prev = now;
+        push(v * dt); v *= Math.pow(0.0035, dt / 1000);   // 约 1 秒衰减到很慢
+        fling = Math.abs(v) > 0.03 ? requestAnimationFrame(step) : 0;
+      };
+      fling = requestAnimationFrame(step);
+    }, { passive: true });
+    box.addEventListener("click", () => { if (!moved && !t.full) ta.focus(); moved = false; });   // 点一下（没滑）= 到下面输入框打字
+  }
+  t.wheelAcc = 0;
+  t.scroll = scroll;
+  function scroll(n) {             // n > 0 往下（更新的），n < 0 往上（更早的）
+    const mode = term.modes && term.modes.mouseTrackingMode;
+    /* 程序开了鼠标跟踪（Claude Code 就是：把屏幕当画布、自己管滚动，2026-12-05 实测）：滑动 = 滚轮发给它，
+       和在 Mac 上滚一样。不能翻网页终端自己的历史——那里是它重画时被顶上去的半截画面，重复、错位（用户截图）。 */
+    if (term.buffer.active.type === "normal" && (!mode || mode === "none")) { term.scrollLines(n); return t.upd(); }
+    if (term.buffer.active.type === "normal" && term.buffer.active.viewportY < term.buffer.active.baseY) term.scrollToBottom();
+    if (!mode || mode === "none") {
+      if (!t.warned) { t.warned = true; io.say("这个程序占着整屏、没开滚动：要看上面的内容得在它自己里翻"); }
+      return;
+    }
+    t.wheelAcc += n;                         // 两行算一格滚轮（滚轮一格程序通常滚好几行）
+    flushWheel();
+  }
+  /* 合并发送（2026-12-05）：同一时间只有一批滚轮在路上，等 Mac 回了新画面（或 0.4 秒）再把这期间攒下的一次发出去。
+     原来每滑两行就发一次、不等回话，经中继慢的时候在路上越积越多，手停了画面还在追。 */
+  function flushWheel() {
+    if (t.wheelBusy) return;
+    const k = Math.trunc(t.wheelAcc / 2); if (!k) return;
+    t.wheelAcc -= k * 2;
+    const enc = term._core?.coreMouseService?.activeEncoding || "SGR";
+    const btn = k < 0 ? 64 : 65, x = Math.ceil(term.cols / 2), y = Math.ceil(term.rows / 2);
+    const one = enc === "DEFAULT" ? "\x1b[M" + String.fromCharCode(32 + btn, 32 + x, 32 + y) : `\x1b[<${btn};${x};${y}M`;
+    send({ t: "input" }, te.encode(one.repeat(Math.min(10, Math.abs(k)))));
+    t.wheelBusy = true; clearTimeout(t.wheelTimer);
+    t.wheelTimer = setTimeout(() => { t.wheelBusy = false; flushWheel(); }, 400);
+  }
+
+  /* 回看（2026-12-05）：不离开终端，在终端上叠一层这段会话的对话（中台会话页同样的显示），手机原生滚动；
+     打开时和每 4 秒带 fresh=1 取一次（Mac 上先增量扫描，最多晚几秒）；停在底部就跟着新内容走。 */
+  const revBtn = v.querySelector("#trevb");
+  if (revBtn) {
+    let pane = null, timer = 0, lo = null, hi = -1;
+    const key = encodeURIComponent(a.key);
+    const get = async q => { const r = await fetch(`/api/session/${key}?fresh=1&${q}`); if (!r.ok) throw new Error(r.status === 404 ? "会话还没进中台（刚开的会话要等它说过话）" : "取不到（" + r.status + "）"); return r.json(); };
+    const render = ms => (window.renderMsgs ? window.renderMsgs(ms) : ms.map(m => `<div class="msg ${m.role}">${escH(m.text)}</div>`).join(""));
+    const atBottom = () => pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
+    const more = async () => {                         // 加载更早
+      if (lo === null || lo <= 0) return;
+      const r = await get(`start=${Math.max(0, lo - 80)}&limit=${Math.min(80, lo)}`);
+      const list = pane.querySelector(".msgs"), h0 = pane.scrollHeight;
+      list.insertAdjacentHTML("afterbegin", render(r.messages)); lo = r.messages.length ? r.messages[0].seq : lo;
+      pane.scrollTop += pane.scrollHeight - h0;
+      pane.querySelector(".trev-more").hidden = lo <= (r.min_seq || 0);
+    };
+    const poll = async () => {
+      if (!pane) return;
+      try {
+        const r = await get(`start=${hi + 1}&limit=200`);
+        if (r.messages.length) {
+          const stick = atBottom();
+          pane.querySelector(".msgs").insertAdjacentHTML("beforeend", render(r.messages)); hi = r.messages[r.messages.length - 1].seq;
+          if (stick) pane.scrollTop = pane.scrollHeight;
+        }
+      } catch {}
+      timer = setTimeout(poll, 4000);
+    };
+    const open = async () => {
+      pane = document.createElement("div"); pane.className = "trev";
+      pane.innerHTML = `<div class="trev-top"><button class="btn ghost trev-more" hidden>加载更早的</button><span class="sub">回看 · 最新在最下面 · 再点顶栏的回看图标回到实时画面</span></div><div class="msgs"><div class="sub">加载中…</div></div>`;
+      ["touchstart", "touchmove", "touchend"].forEach(ev => pane.addEventListener(ev, e => e.stopPropagation(), { passive: true }));   // 不让终端的滑动接管
+      pane.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest(".trev-more")) more(); });
+      box.appendChild(pane); v.classList.add("trevon");
+      try {
+        const r = await get("start=-80&limit=80");
+        lo = r.messages.length ? r.messages[0].seq : null; hi = r.messages.length ? r.messages[r.messages.length - 1].seq : -1;
+        pane.querySelector(".msgs").innerHTML = render(r.messages) || `<div class="sub">还没有内容</div>`;
+        pane.querySelector(".trev-more").hidden = !(lo > (r.min_seq || 0));
+        pane.scrollTop = pane.scrollHeight;
+      } catch (e) { pane.querySelector(".msgs").innerHTML = `<div class="sub">${escH(e.message)}</div>`; }
+      timer = setTimeout(poll, 4000);
+    };
+    const shut = () => { clearTimeout(timer); timer = 0; if (pane) pane.remove(); pane = null; v.classList.remove("trevon"); };
+    revBtn.onclick = e => { e.stopPropagation(); pane ? shut() : open(); };
+    t.revShut = shut;
+  }
+
+  // 全屏：收起下面的按键和输入框，只留顶栏（恢复按钮在这里）；适配屏宽时按新高度改行数
+  const ICON_OUT = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3h5v5M17 3l-6 6M8 17H3v-5M3 17l6-6"/></svg>';
+  const ICON_IN = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 9h-5V4M11 9l6-6M4 11h5v5M9 11l-6 6"/></svg>';
+  const fullBtn = v.querySelector("#tfull");
+  const setFull = on => {
+    t.full = on; v.classList.toggle("tfull", on);
+    fullBtn.innerHTML = on ? ICON_IN : ICON_OUT; fullBtn.title = on ? "恢复（显示按键和输入框）" : "全屏看终端（收起下面的按键和输入框）";
+    if (on) ta.blur();
+    requestAnimationFrame(() => t.upd && t.upd());          // 行数变了由下面的 ResizeObserver 去要新大小
+  };
+  setFull(false);
+  fullBtn.onclick = () => setFull(!t.full);
+  v.querySelector("#tfit").onclick = () => { t.fit = !t.fit; localStorage.setItem("hub.fit", t.fit ? "1" : "0"); fitLabel();
+    if (!t.snap) send({ t: "resize", size: t.fit ? measure() : null }); };
+  v.querySelector(".tkeys").onclick = ev => { const k = ev.target.closest("button"); if (k) send({ t: "keys", keys: [k.dataset.k] }); };
+  v.querySelector(".tbar").addEventListener("click", ev => {
+    const k = ev.target.closest("[data-k]"); if (k) return send({ t: "keys", keys: [k.dataset.k] });
+    const x = ev.target.closest("[data-x]"); if (x) extra[+x.dataset.x].onClick();
+  });
+  const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; };
+  const go = () => { const s = ta.value; if (!s.trim()) return; send({ t: "text", text: s, submit: true }); ta.value = ""; grow(); };
+  ta.oninput = grow;
+  ta.onkeydown = ev => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); go(); } };
+  v.querySelector("#tgo").onclick = go;
+  v.querySelector("#tback").onclick = () => history.back();
+  t.onResize = () => { const w = box.clientWidth; if (!t.snap && t.fit && Math.abs(w - t.width) > 20) { t.width = w; send({ t: "resize", size: measure() }); } };
+  // 全屏 / 恢复、键盘弹起收起都会改高度（只看行数，宽度变化由 onResize 管）：按行数变化去要新大小（宽度没变时上面那条不会触发）
+  if (window.ResizeObserver) { let rows = 0; new ResizeObserver(() => { if (t.snap || !t.fit) return; const m = measure(); if (rows && m.rows !== rows && cur === t) send({ t: "resize", size: m }); rows = m.rows; }).observe(box); }
+  // 切到后台：把大小还给 Mac（手机锁屏、切走时 Mac 那边不再一直窄着）；回来再要
+  t.onVis = () => { if (t.snap || !t.fit) return; send({ t: "resize", size: document.hidden ? null : measure() }); };
+  addEventListener("resize", t.onResize);
+  document.addEventListener("visibilitychange", t.onVis);
+  t.close = closeTerm;
+  if (io.ready()) t.attach();
+  return t;
+}
+
+export function closeTerm() {
+  const t = cur; if (!t) return;
+  t.closing = true; clearTimeout(t.snapTimer); clearTimeout(t.wheelTimer); if (t.revShut) t.revShut();
+  if (!t.snap) t.io.send({ t: "detach", pid: t.pid });
+  removeEventListener("resize", t.onResize);
+  document.removeEventListener("visibilitychange", t.onVis);
+  t.term.dispose(); t.v.remove(); cur = null;
+  if (t.onClose) t.onClose();
+}
+addEventListener("popstate", ev => { if (cur && !(ev.state && ev.state.term === cur.pid)) closeTerm(); });

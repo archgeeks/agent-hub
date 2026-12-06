@@ -1,0 +1,129 @@
+"""最小 WebSocket 客户端（RFC 6455，只用标准库）：中台主动连远程中继用。只发带掩码的帧，收帧时自动回 pong。"""
+import base64
+import hashlib
+import os
+import socket
+import ssl
+import struct
+import threading
+from urllib.parse import urlparse
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class Closed(Exception):
+    pass
+
+
+def _mask(data, mask):
+    if not data:
+        return b""
+    m = (mask * (len(data) // 4 + 1))[:len(data)]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(m, "big")).to_bytes(len(data), "big")
+
+
+class WS:
+    def __init__(self, url, headers=None, timeout=15):
+        u = urlparse(url)
+        secure = u.scheme in ("wss", "https")
+        port = u.port or (443 if secure else 80)
+        sock = socket.create_connection((u.hostname, port), timeout=timeout)
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+        self.sock, self.buf, self.wlock = sock, bytearray(), threading.Lock()
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        host = u.hostname + (f":{u.port}" if u.port else "")
+        lines = [f"GET {path} HTTP/1.1", f"Host: {host}", "Upgrade: websocket", "Connection: Upgrade",
+                 f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", "User-Agent: AgentHub-Mac/1"]
+        lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buf:
+            chunk = sock.recv(4096)
+            if not chunk or len(self.buf) > 65536:
+                raise Closed("握手时断开")
+            self.buf += chunk
+        head, _, rest = bytes(self.buf).partition(b"\r\n\r\n")
+        self.buf = bytearray(rest)
+        status = head.split(b"\r\n")[0].decode(errors="replace")
+        if status.split(" ")[1:2] != ["101"]:
+            raise Closed(f"握手失败：{status}")
+        hdrs = {}
+        for line in head.split(b"\r\n")[1:]:
+            k, _, v = line.partition(b":")
+            hdrs[k.strip().lower()] = v.strip().decode(errors="replace")
+        want = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        if hdrs.get(b"sec-websocket-accept") != want:
+            raise Closed("握手校验失败")
+
+    def settimeout(self, t):
+        self.sock.settimeout(t)
+
+    def _exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            if not chunk:
+                raise Closed("连接断了")
+            self.buf += chunk
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def send(self, data, opcode=None):
+        if isinstance(data, str):
+            data, op = data.encode(), opcode or 1
+        else:
+            op = opcode or 2
+        n = len(data)
+        if n < 126:
+            head = bytes([0x80 | op, 0x80 | n])
+        elif n < 65536:
+            head = bytes([0x80 | op, 0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head = bytes([0x80 | op, 0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        with self.wlock:
+            self.sock.sendall(head + mask + _mask(bytes(data), mask))
+
+    def recv(self):
+        """返回 (opcode, 内容)：1 文本、2 二进制。对方关闭抛 Closed。"""
+        op0, parts = None, []
+        while True:
+            b1, b2 = self._exact(2)
+            fin, op, n = b1 & 0x80, b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._exact(8))[0]
+            mask = self._exact(4) if b2 & 0x80 else None
+            data = self._exact(n) if n else b""
+            if mask:
+                data = _mask(data, mask)
+            if op == 8:
+                try:
+                    self.send(data[:2], 8)
+                except OSError:
+                    pass
+                code = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else 1005
+                raise Closed(f"对方关闭 {code} {data[2:].decode(errors='replace')}")
+            if op == 9:
+                self.send(data, 10)
+                continue
+            if op == 10:
+                continue
+            if op in (1, 2):
+                op0, parts = op, [data]
+            else:
+                parts.append(data)
+            if fin:
+                return op0, b"".join(parts)
+
+    def close(self):
+        try:
+            self.send(struct.pack(">H", 1000), 8)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass

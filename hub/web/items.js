@@ -1,0 +1,274 @@
+"use strict";
+/* 成果：最近交付、成果列表、成果查看。依赖 app.js 的 $ api esc enc md fmt ago toast renderSide loadOverview。 */
+const KIND = { image: "图片", gallery: "图集", pdf: "PDF", html: "网页", doc: "文档", table: "表格", video: "视频", audio: "音频", folder: "文件夹", file: "文件" };
+const EXT_LABEL = { xlsx: "Excel", xls: "Excel", docx: "Word", doc: "Word", pptx: "PPT", ppt: "PPT", key: "Keynote", pages: "Pages",
+  numbers: "Numbers", dxf: "DXF", dwg: "DWG", ifc: "IFC", glb: "GLB", gltf: "glTF", "3dm": "Rhino", skp: "SketchUp", zip: "ZIP",
+  mp4: "MP4", mov: "MOV", webm: "WebM", md: "Markdown", txt: "TXT", csv: "CSV", pdf: "PDF" };
+function typeLabel(it) {
+  if (["image", "gallery", "html", "folder"].includes(it.kind)) return KIND[it.kind];
+  return extLabel((it.files || [])[0] || it.path || "") || KIND[it.kind] || "文件";
+}
+/* 按文件名的扩展名给标签；没有扩展名返回空串 */
+function extLabel(path) {
+  const name = String(path).split("/").pop();
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return EXT_LABEL[ext] || (ext && ext.length <= 5 ? ext.toUpperCase() : "");
+}
+const STATUS = { approved: "已通过", changes: "需修改", rejected: "否决" };
+let FILES = null;
+/* 远程（经中继域名、加密通道打开）：PDF 逐页看（手机浏览器多半不直接显示 PDF），文件能「取原件」，
+   网页成果要隔离运行、暂不在远程打开，在 Mac 屏幕上弹窗的按钮不给 */
+const REMOTE = !!window.HUB_REMOTE;
+/* 不用写在标签里的事件代码（远程页面的安全策略不允许）：点图切换适应 / 放大，加载失败的图拿掉 */
+document.addEventListener("click", e => { const el = e.target.closest("[data-tog]"); if (el) el.classList.toggle(el.dataset.tog); });
+document.addEventListener("error", e => { if (e.target && e.target.dataset && e.target.dataset.gone) e.target.remove(); }, true);
+const origBtn = u => REMOTE ? `<a class="btn" href="${u}${u.includes("?") ? "&" : "?"}orig=1" download>取原件</a>` : "";
+const remoteHtml = thumb => `<div class="panel"><p>网页成果要在隔离环境里运行（它的脚本不能碰到中台），远程打开这一步还没做；先看封面，或回 Mac 上打开。</p>${thumb ? `<img class="rthumb" src="${thumb}" data-gone="1">` : ""}</div>`;
+async function pdfPages(el) {
+  const u = el.dataset.u;
+  let n = 0, size = 0, err = "";
+  try { const r = await fetch(u + "?pages=1"), j = await r.json(); n = r.ok ? j.pages : 0; size = j.size || 0; err = j.error || ""; } catch (e) { err = e.message; }
+  if (!n) {          // 出不了页图：小的直接显示原 PDF，大的给取原件
+    el.innerHTML = size && size <= 10 * 1024 * 1024 ? `<iframe class="vframe" src="${u}"></iframe>`
+      : `<div class="panel">逐页预览出不来（${esc(err || "原因不明")}），可以点上面「取原件」。</div>`;
+    return;
+  }
+  const w = Math.min(2400, Math.ceil(el.clientWidth * (window.devicePixelRatio || 1) / 400) * 400 || 1600);
+  el.innerHTML = `<div class="sub" style="margin-bottom:6px">共 ${n} 页（逐页按需取，点页面放大）</div>` +
+    Array.from({ length: Math.min(n, 800) }, (_, i) => `<div class="pg"><img loading="lazy" alt="第 ${i + 1} 页" src="${u}?page=${i + 1}&w=${w}" data-tog="zoom"><span>${i + 1}</span></div>`).join("");
+}
+/* 远程看视频（2026-12-05）：大视频先问 Mac 要 720p 预览版（没有就在 Mac 上现转，这里显示进度）；也可以直接看原片（按片段边收边播） */
+const mbs = n => n >= 1048576 ? (n / 1048576).toFixed(n >= 104857600 ? 0 : 1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+async function remoteVideo(el) {
+  const u = el.dataset.u;
+  const play = (src, note) => { el.dataset.done = 1; el.innerHTML = `<video class="vvideo" src="${src}" controls playsinline preload="metadata"></video>${note ? `<div class="sub" style="margin-top:6px">${note}</div>` : ""}`; };
+  let j = {};
+  el.onclick = ev => { if (ev.target.closest("[data-vorig]")) { ev.preventDefault(); play(u, `原片 ${mbs(j.size || 0)}（按片段边收边播，网慢时会缓冲）`); } };
+  const tick = async () => {
+    if (!el.isConnected || el.dataset.done) return;
+    try { j = await (await fetch(u + "?vprep=1")).json(); } catch (e) { j = { err: e.message }; }
+    if (el.dataset.done) return;
+    if (j.small || (!j.ready && j.size == null && !j.err)) return play(u);
+    if (j.ready) return play(u + "?pv=1", `远程预览版 720p（${mbs(j.psize)}，原片 ${mbs(j.size)}）· <a href="#" data-vorig="1">看原片</a>`);
+    el.innerHTML = `<div class="panel">${j.err ? "预览版转不出来：" + esc(j.err) : j.queued ? "排队等着转预览版…" : `正在 Mac 上为远程转一份 720p 预览版… ${Math.round((j.p || 0) * 100)}%`}
+      <p class="sub">原片 ${mbs(j.size || 0)}，经中继直接看可能很慢。转好会自动播放（转好的会留着，下次直接看）。</p>
+      <div class="row"><button class="btn ghost" data-vorig="1">先看原片</button></div></div>`;
+    if (!j.err) setTimeout(tick, 2000);
+  };
+  el.innerHTML = `<div class="panel sub">加载中…</div>`;
+  tick();
+}
+async function fileBase() { if (!FILES) FILES = (await api("/api/files")).base; return FILES; }
+const furl = (pid, rel) => FILES + pid + "/" + rel.split("/").map(enc).join("/");
+const isImg = f => /\.(png|jpe?g|webp|gif|svg)$/i.test(f || "");
+
+function statusTag(s) { return s && STATUS[s] ? `<span class="st st-${s}">${STATUS[s]}</span>` : ""; }
+const baseName = f => String(f || "").split("/").pop();
+// 卡片封面：服务端给的小 JPEG（带版本，可长期缓存）；老数据没有 cov 时退回原来的取法
+const covUrl = (pid, id, v) => `/api/cover/${enc(pid)}/${enc(id)}?v=${enc(v)}`;
+function thumb(it, pid) {
+  if (it.cov && (it.kind === "folder" || (it.files || []).some(isImg)))
+    return `<div class="th" style="background-image:url('${covUrl(pid, it.id, it.cov)}')"></div>`;
+  if (it.cov && ["pdf", "html", "file", "video"].includes(it.kind))
+    return `<div class="th th-k"><span>${typeLabel(it)}</span><img class="cov" loading="lazy" src="${covUrl(pid, it.id, it.cov)}" data-gone="1"></div>`;
+  if (it.kind === "folder") {
+    const es = it.entries || [], im = es.find(e => e.kind === "image");
+    if (im) return `<div class="th" style="background-image:url('${furl(pid, im.rel)}')"></div>`;
+    return es.length ? `<div class="th th-doc">${esc(es.slice(0, 7).map(e => baseName(e.rel)).join("\n"))}</div>`
+      : `<div class="th th-k"><span>文件夹</span></div>`;
+  }
+  const img = (it.files || []).find(isImg);
+  if (img) return `<div class="th" style="background-image:url('${furl(pid, img)}')"></div>`;
+  if (it.excerpt) return `<div class="th th-doc">${esc(it.excerpt.replace(/^#+\s*/gm, "").split("\n").filter(l => l.trim()).slice(0, 7).join("\n"))}</div>`;
+  const cov = ["pdf", "html", "file", "video"].includes(it.kind)
+    ? `<img class="cov" loading="lazy" src="/api/thumb/${enc(pid)}/${enc(it.id)}" data-gone="1">` : "";
+  return `<div class="th th-k"><span>${typeLabel(it)}</span>${cov}</div>`;
+}
+function card(it, pid, showProject) {
+  return `<a class="icard${it.missing ? " gone" : ""}" href="#/i/${enc(pid)}/${enc(it.id)}">${thumb(it, pid)}
+    <div class="ib"><div class="t" title="${esc(it.title)}">${esc(it.title)}</div>
+    <div class="m"><span>${typeLabel(it)}${it.kind === "gallery" ? " " + it.files.length + " 张" : ""}${it.kind === "folder" && it.n_files != null ? " · " + it.n_files + " 个文件" : ""}</span>${it.deliveries > 1 ? `<span title="同一成果交付过 ${it.deliveries} 次">第 ${it.deliveries} 版</span>` : ""}
+      ${showProject ? `<span>${esc(it.project || "")}</span>` : ""}<span>${ago(it.when || it.created || it.updated)}</span>${statusTag(it.status)}
+      ${it.n_open ? `<span class="st st-open">批注 ${it.n_open}</span>` : ""}${it.missing ? "<span>文件已不在</span>" : ""}</div>
+    ${it.note ? `<div class="nt1">${esc(it.note.split("\n")[0])}</div>` : ""}</div></a>`;
+}
+
+/* ---------- 最近交付（全局） ---------- */
+async function viewRecent() {
+  await fileBase();
+  renderSide("recent");
+  const r = await api("/api/recent?limit=80");
+  $("#main").innerHTML = `<h1>最近交付</h1><div class="sub" style="margin-bottom:16px">agent 在终端里用 <code>hub add</code> 登记的阶段性成果，以及随手问里生成的图和文件，按时间倒序。</div>` +
+    (r.length ? `<div class="icards">${r.map(it => card(it, it.pid, true)).join("")}</div>` : `<div class="empty">还没有交付。agent 交付成果时会给出链接，点开就到这里。</div>`);
+}
+
+/* ---------- 项目里的成果 ---------- */
+let itemFilter = "all";
+async function renderItems(pid, items, box) {
+  await fileBase();
+  const f = { all: () => true, delivered: i => i.source !== "自动发现", noted: i => i.n_notes > 0 };
+  const n = k => items.filter(f[k]).length;
+  const list = items.filter(f[itemFilter]);
+  const groups = {};
+  for (const it of list) { const g = it.source !== "自动发现" ? "agent 交付" : (it.stage || "其他"); (groups[g] = groups[g] || []).push(it); }
+  box.innerHTML = `<div class="filters">${[["all", "全部"], ["delivered", "agent 交付"], ["noted", "有批注"]].map(([k, l]) =>
+      `<button class="chip${itemFilter === k ? " on" : ""}" data-f="${k}">${l} ${n(k)}</button>`).join("")}</div>` +
+    (Object.entries(groups).map(([g, its]) => `<h3 class="grp">${esc(g)}</h3><div class="icards">${its.map(it => card(it, pid)).join("")}</div>`).join("")
+      || `<div class="empty">没有成果。</div>`);
+  box.querySelectorAll(".chip").forEach(c => c.onclick = () => { itemFilter = c.dataset.f; renderItems(pid, items, box); });
+}
+
+/* ---------- 成果查看 ---------- */
+let anchorNow = null;
+function viewer(it, pid) {
+  const f0 = (it.files || [])[0];
+  switch (it.kind) {
+    case "image": return `<div class="vimg"><img src="${furl(pid, f0)}" class="fit" data-tog="fit" title="点击切换适应窗口 / 原尺寸"></div>`;
+    case "gallery": return `<div id="gal"></div>`;
+    case "pdf": if (REMOTE) return `<div class="pdfp" id="pdfp" data-u="${furl(pid, f0)}">加载中…</div>`;
+    // fallthrough
+    case "html": if (REMOTE) return remoteHtml(`/api/thumb/${enc(pid)}/${enc(it.id)}`);
+      return `<iframe class="vframe" src="${furl(pid, f0)}"></iframe>`;
+    case "video": return REMOTE ? `<div class="rvid" data-u="${furl(pid, f0)}"></div>` : `<video class="vvideo" src="${furl(pid, f0)}" controls playsinline></video>`;
+    case "audio": return `<div class="panel"><audio class="vaudio" src="${furl(pid, f0)}" controls></audio></div>`;
+    case "folder": return `<div id="fold"></div>`;
+    case "doc": case "table": return `<div id="vtext" class="panel md">加载中…</div>`;
+    default: return `<div class="panel"><p>${esc(f0 || it.path || "")}</p><p class="sub">这种文件在数智中台里看不了，点上面「${REMOTE ? "取原件" : "用本机程序打开"}」。</p></div>`;
+  }
+}
+function gallery(it, pid) {
+  const files = it.files; let cur = -1, pick = [];
+  const box = $("#gal");
+  const grid = () => {
+    cur = -1; anchorNow = null; setAnchor();
+    box.innerHTML = `<div class="row" style="margin-bottom:8px"><span class="sub">点图放大，左右键翻页；勾两张可以对比</span><span class="spacer"></span>
+      <button class="btn" id="cmp" ${pick.length === 2 ? "" : "disabled"}>对比所选 ${pick.length}/2</button></div>
+      <div class="ggrid">${files.map((f, i) => `<div class="gi${pick.includes(i) ? " pk" : ""}"><img loading="lazy" src="${furl(pid, f)}" data-i="${i}">
+        <label><input type="checkbox" data-i="${i}" ${pick.includes(i) ? "checked" : ""}> ${esc(f.split("/").pop())}</label></div>`).join("")}</div>`;
+    box.querySelectorAll("img").forEach(im => im.onclick = () => one(+im.dataset.i));
+    box.querySelectorAll("input").forEach(cb => cb.onchange = () => {
+      const i = +cb.dataset.i; pick = cb.checked ? [...pick.filter(x => x !== i), i].slice(-2) : pick.filter(x => x !== i); grid();
+    });
+    $("#cmp").onclick = () => compare();
+  };
+  const one = i => {
+    cur = i; anchorNow = files[i].split("/").pop(); setAnchor();
+    box.innerHTML = `<div class="row" style="margin-bottom:8px"><button class="btn" id="back">← 全部</button>
+      <button class="btn" id="prev">上一张</button><button class="btn" id="next">下一张</button>
+      <span class="sub">${i + 1} / ${files.length} · ${esc(files[i])}</span></div>
+      <div class="vimg"><img src="${furl(pid, files[i])}" class="fit" data-tog="fit"></div>`;
+    $("#back").onclick = grid; $("#prev").onclick = () => one((i - 1 + files.length) % files.length); $("#next").onclick = () => one((i + 1) % files.length);
+  };
+  const compare = () => {
+    const [a, b] = pick; anchorNow = `${files[a].split("/").pop()} ↔ ${files[b].split("/").pop()}`; setAnchor();
+    box.innerHTML = `<div class="row" style="margin-bottom:8px"><button class="btn" id="back">← 全部</button>
+      <span class="sub">左：${esc(files[a].split("/").pop())}　右：${esc(files[b].split("/").pop())}　拖动滑杆</span></div>
+      <div class="cmp"><img src="${furl(pid, files[b])}"><div class="top" id="ctop"><img src="${furl(pid, files[a])}"></div></div>
+      <input type="range" id="crng" min="0" max="100" value="50" style="width:100%">`;
+    const set = v => { $("#ctop").style.clipPath = `inset(0 ${100 - v}% 0 0)`; };
+    set(50); $("#crng").oninput = e => set(+e.target.value); $("#back").onclick = grid;
+  };
+  document.onkeydown = e => {
+    if (cur < 0 || /input|textarea/i.test(document.activeElement.tagName)) return;
+    if (e.key === "ArrowLeft") $("#prev").click(); if (e.key === "ArrowRight") $("#next").click(); if (e.key === "Escape") $("#back").click();
+  };
+  grid();
+}
+/* 文件夹：左边文件清单，右边预览；看不了的给「用本机程序打开 / 在访达中显示」 */
+const PREVIEW = ["image", "pdf", "html", "doc", "table", "video", "audio"];
+function sizeText(n) { return n < 1024 ? n + " B" : n < 1 << 20 ? (n / 1024).toFixed(0) + " KB" : (n / (1 << 20)).toFixed(1) + " MB"; }
+function folderView(it, pid, iid) {
+  const box = $("#fold"), es = it.entries || [], base = (it.path || "") + "/";
+  if (!es.length) { box.innerHTML = `<div class="panel sub">${it.missing ? "文件夹已不在原处。" : "文件夹是空的。"}</div>`; return; }
+  const short = rel => rel.startsWith(base) ? rel.slice(base.length) : rel;
+  box.innerHTML = `<div class="fold"><div class="flist">${es.map((e, i) => `<a href="#" data-i="${i}" title="${esc(short(e.rel))}">
+      <span class="fn">${esc(short(e.rel))}</span><span class="fm">${esc(extLabel(e.rel) || "文件")} · ${sizeText(e.size)}</span></a>`).join("")}
+      ${it.n_files > es.length ? `<div class="sub" style="padding:8px 10px">只列出前 ${es.length} 个，共 ${it.n_files} 个</div>` : ""}</div>
+    <div class="fprev" id="fprev"></div></div>`;
+  const show = i => {
+    const e = es[i], u = furl(pid, e.rel), el = $("#fprev");
+    box.querySelectorAll(".flist a").forEach(a => a.classList.toggle("on", +a.dataset.i === i));
+    anchorNow = short(e.rel); setAnchor();
+    const bar = `<div class="row" style="margin-bottom:8px"><b class="fname">${esc(short(e.rel))}</b><span class="spacer"></span>
+      ${["pdf", "html"].includes(e.kind) && !REMOTE ? `<a class="btn ghost" target="_blank" href="${u}">新窗口打开</a>` : ""}
+      ${REMOTE ? origBtn(u) : `<button class="btn" data-op="open">用本机程序打开</button><button class="btn ghost" data-op="reveal">在访达中显示</button>`}</div>`;
+    let body;
+    switch (e.kind) {
+      case "image": body = `<div class="vimg"><img src="${u}" class="fit" data-tog="fit"></div>`; break;
+      case "pdf": body = REMOTE ? `<div class="pdfp" id="pdfp" data-u="${u}">加载中…</div>` : `<iframe class="vframe" src="${u}"></iframe>`; break;
+      case "html": body = REMOTE ? remoteHtml("") : `<iframe class="vframe" src="${u}"></iframe>`; break;
+      case "video": body = REMOTE ? `<div class="rvid" data-u="${u}"></div>` : `<video class="vvideo" src="${u}" controls playsinline></video>`; break;
+      case "audio": body = `<div class="panel"><audio class="vaudio" src="${u}" controls></audio></div>`; break;
+      case "doc": case "table": body = `<div id="ftext" class="panel md">加载中…</div>`; break;
+      default: body = `<div class="panel sub">这种文件在数智中台里看不了，点上面「${REMOTE ? "取原件" : "用本机程序打开"}」。</div>`;
+    }
+    el.innerHTML = bar + body;
+    if ($("#pdfp")) pdfPages($("#pdfp"));
+  if ($(".rvid")) remoteVideo($(".rvid"));
+    el.querySelectorAll("[data-op]").forEach(b => b.onclick = () =>
+      api(`/api/item/${b.dataset.op}`, { pid, iid, rel: e.rel }).then(() => b.dataset.op === "open" && toast("已用本机程序打开")).catch(x => toast(x.message)));
+    if (e.kind === "doc" || e.kind === "table") fetch(u).then(x => x.text()).then(t => {
+      const ft = $("#ftext"); if (!ft) return;
+      ft.innerHTML = e.kind === "table" ? csvTable(t) : e.rel.endsWith(".md") ? md(t) : `<pre>${esc(t)}</pre>`;
+    }).catch(() => { const ft = $("#ftext"); if (ft) ft.textContent = "读不了这个文件"; });
+  };
+  let cur = Math.max(0, es.findIndex(e => PREVIEW.includes(e.kind)));
+  box.querySelectorAll(".flist a").forEach(a => a.onclick = ev => { ev.preventDefault(); show(cur = +a.dataset.i); });
+  document.onkeydown = ev => {
+    if (/input|textarea/i.test(document.activeElement.tagName)) return;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") { ev.preventDefault(); cur = (cur + (ev.key === "ArrowDown" ? 1 : es.length - 1)) % es.length; show(cur); }
+  };
+  show(cur);
+}
+function csvTable(t) {
+  const rows = t.trim().split(/\r?\n/).slice(0, 2000).map(l => { const out = []; let cur = "", q = false;
+    for (const ch of l) { if (ch === '"') q = !q; else if (ch === "," && !q) { out.push(cur); cur = ""; } else cur += ch; }
+    out.push(cur); return out; });
+  return `<table><tr>${rows[0].map(c => `<th>${esc(c)}</th>`).join("")}</tr>${rows.slice(1).map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</table>`;
+}
+function setAnchor() { const el = $("#anchor"); if (el) el.value = anchorNow || ""; }
+function notesHtml(notes) {
+  return notes.map(n => `<div class="note${n.done ? " done" : ""}">
+    <div class="nh"><b>${esc(n.by)}</b><span class="sub">${fmt(n.at)}</span>${n.anchor ? `<span class="tag">${esc(n.anchor)}</span>` : ""}<span class="spacer"></span>${n.done ? `<span class="st st-approved">已处理</span>` : ""}</div>
+    ${n.text ? `<div class="nt">${esc(n.text)}</div>` : ""}
+    ${n.replies.map(r => `<div class="reply"><b>${esc(r.by)}</b> <span class="sub">${fmt(r.at)}</span><div class="nt">${esc(r.text)}</div></div>`).join("")}</div>`).join("");
+}
+
+async function viewItem(pid, iid) {
+  await fileBase();
+  const r = await api(`/api/item/${enc(pid)}/${enc(iid)}`);
+  const it = r.item;
+  renderSide(pid);
+  anchorNow = null;
+  const hasFile = (it.files || []).length;
+  $("#main").innerHTML = `<div class="row"><a class="back" href="#/p/${enc(pid)}?tab=items" data-back>← 返回</a><a class="badge" href="#/p/${enc(pid)}">${esc(r.project.name)}</a><span class="badge">· ${typeLabel(it)}</span>${it.stage ? `<span class="badge">· ${esc(it.stage)}</span>` : ""}</div>
+    <div class="row" style="margin-top:4px"><h1>${esc(it.title)}</h1>${statusTag(it.status)}<span class="spacer"></span>
+      ${REMOTE ? (hasFile && !["folder", "gallery", "html"].includes(it.kind) ? origBtn(furl(pid, it.files[0])) : "")
+        : (hasFile ? (it.kind === "folder" ? `<button class="btn" id="openf">在访达中打开</button>` : `<button class="btn" id="openf">用本机程序打开</button><button class="btn ghost" id="revealf">在访达中显示</button>`) : "")}
+      ${(it.kind === "html" || it.kind === "pdf") && !REMOTE ? `<a class="btn ghost" target="_blank" href="${furl(pid, it.files[0])}">新窗口打开</a>` : ""}</div>
+    <div class="sub">${esc(it.path || "")}${it.source && it.source !== "自动发现" ? ` · ${esc(it.source)} 交付于 ${fmt(it.created)}` : ""}</div>
+    ${it.note ? `<div class="panel note-from md">${md(it.note)}</div>` : ""}
+    <section class="vwrap" style="margin-top:14px">${viewer(it, pid)}</section>
+    <details class="aside-d"${r.notes.length ? " open" : ""}><summary>标记与批注（可选）${r.notes.length ? ` · ${r.notes.length} 条` : ""}</summary>
+      <div class="row sbtns" style="margin:8px 0">${Object.entries(STATUS).map(([s, l]) => `<button class="btn${it.status === s ? " primary" : ""}" data-s="${s}">${l}</button>`).join("")}
+        ${it.status ? `<button class="btn ghost" data-s="">清除</button>` : ""}</div>
+      <div id="notes">${notesHtml(r.notes)}</div>
+      <div class="addnote"><input id="anchor" placeholder="位置（可空，如图名、页码、房间）"><textarea id="ntext" placeholder="随手记一笔；需要 agent 改的，直接在终端里说更快"></textarea>
+      <div class="row"><span class="spacer"></span><button class="btn" id="nsend">记下</button></div></div></details>`;
+  if ($("#pdfp")) pdfPages($("#pdfp"));
+  if ($(".rvid")) remoteVideo($(".rvid"));
+  if (it.kind === "gallery") gallery(it, pid);
+  if (it.kind === "folder") folderView(it, pid, iid);
+  if (it.kind === "doc" || it.kind === "table") {
+    fetch(furl(pid, it.files[0])).then(x => x.text()).then(t => { $("#vtext").innerHTML = it.kind === "table" ? csvTable(t) : (it.files[0].endsWith(".md") ? md(t) : `<pre>${esc(t)}</pre>`); })
+      .catch(() => { $("#vtext").textContent = "读不了这个文件"; });
+  }
+  const post = async (path, body, msg) => {
+    try { await api(path, { pid, iid, ...body }); toast(msg); await loadOverview(); viewItem(pid, iid); }
+    catch (e) { toast("失败：" + e.message); }
+  };
+  $("#main").querySelectorAll(".sbtns .btn").forEach(b => b.onclick = () => post("/api/item/status", { status: b.dataset.s || null }, b.dataset.s ? "已标记：" + STATUS[b.dataset.s] : "已清除"));
+  if ($("#openf")) $("#openf").onclick = () => api("/api/item/open", { pid, iid }).then(() => toast(it.kind === "folder" ? "已在访达中打开" : "已用本机程序打开")).catch(e => toast(e.message));
+  if ($("#revealf")) $("#revealf").onclick = () => api("/api/item/reveal", { pid, iid }).catch(e => toast(e.message));
+  $("#nsend").onclick = () => { const text = $("#ntext").value.trim(); if (!text) return toast("是空的"); post("/api/item/comment", { text, anchor: $("#anchor").value.trim() }, "已记下"); };
+}

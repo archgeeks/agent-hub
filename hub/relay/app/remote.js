@@ -1,0 +1,476 @@
+/* Agent Hub ｜ 数智中台 · 远程外壳（部署在你的中继域名上，如 hub.example.com）。
+   打开的是和 Mac 本机一样的中台网页；它的接口请求、项目文件由 Service Worker 截下，交给这里经端到端加密通道
+   转给 Mac 上的中台（Cloudflare 只见密文）。外壳只管：配对、远程密码（应用锁）、连接、加密通道、网页终端。
+   只把你亲手输入、点的内容送过去；中台不会替你回答或批准。 */
+import { deriveKeys, boxFromKeys, makeBox, pwKey, pack, unpack, unb64u } from "/e2e.js";
+
+const te = new TextEncoder(), td = new TextDecoder();
+const HUB_SCRIPTS = JSON.parse(document.querySelector('meta[name="hub-scripts"]').content);
+const TOUCH = matchMedia("(pointer: coarse)").matches;
+window.HUB_REMOTE = true;
+document.body.classList.add("remote", "gated");
+const q = s => document.querySelector(s);
+const escH = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function say(msg) { if (typeof toast === "function") toast(msg); else { const t = q("#toast"); t.textContent = msg; t.hidden = false; setTimeout(() => (t.hidden = true), 2600); } }
+
+/* ---------- 本机存储：配对信息（localStorage）、会话钥匙（IndexedDB，不可导出） ---------- */
+const STORE = "hub.dev";
+const creds = () => { try { return JSON.parse(localStorage.getItem(STORE)); } catch { return null; } };
+function defaultName() {
+  const ua = navigator.userAgent;
+  return /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android 手机"
+    : /Windows/.test(ua) ? "Windows 电脑" : /Mac/.test(ua) ? "Mac 浏览器" : "设备";
+}
+function savePair(link) {
+  const m = String(link).match(/#pair=([0-9a-f]{16})\.([\w-]{20,})\.([\w-]{40,})\.([\w-]{16,})/);
+  if (!m) return false;
+  localStorage.setItem(STORE, JSON.stringify({ d: m[1], k: m[2], s: m[3], salt: m[4], name: creds()?.name || defaultName(), at: Date.now() }));
+  idb.del("ks"); idb.del("push");               // 新配对 = 新的半把钥匙：推送钥匙连上中继时重算
+  return true;
+}
+const idb = {
+  db: null,
+  open() { return this.db ||= new Promise((ok, bad) => { const r = indexedDB.open("hub", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); }); },
+  async run(mode, fn) { const db = await this.open(); return new Promise((ok, bad) => { const tx = db.transaction("kv", mode), r = fn(tx.objectStore("kv")); tx.oncomplete = () => ok(r && r.result); tx.onerror = () => bad(tx.error); }); },
+  get(k) { return this.run("readonly", s => s.get(k)); },
+  put(k, v) { return this.run("readwrite", s => s.put(v, k)); },
+  del(k) { return this.run("readwrite", s => s.delete(k)); },
+};
+
+/* ---------- 门（配对、密码、连接状态）：没登录好之前中台界面不出来 ---------- */
+function gate(html) {
+  let g = q("#gate");
+  if (!g) { g = document.createElement("div"); g.id = "gate"; document.body.appendChild(g); }
+  g.innerHTML = `<div class="gbox"><div class="gbrand"><b>Agent Hub</b><span>数智中台</span></div>${html}</div>`;
+  return g;
+}
+function ungate() { document.body.classList.remove("gated"); q("#gate")?.remove(); }
+
+function showPair(msg) {
+  const g = gate(`${msg ? `<p class="gmsg">${escH(msg)}</p>` : ""}<h2>配对这台设备</h2>
+    <p class="sub">在 Mac 的中台首页点「远程设备 → 配对新设备」，会出现二维码（10 分钟有效、只能用一次）。</p>
+    <button class="primary wide" id="gscan">扫描二维码</button><video id="gcam" playsinline muted hidden></video>
+    <details><summary>扫不了？粘贴配对链接</summary><textarea id="glink" rows="3" placeholder="https://…/#pair=…"></textarea>
+      <button class="ghostb" id="guse">使用这个链接</button></details>
+    <p class="sub">只有配对过的设备能连。配对信息只存在这台设备上；和 Mac 之间的内容端到端加密，中转服务器看不到。</p>`);
+  g.querySelector("#gscan").onclick = scan;
+  g.querySelector("#guse").onclick = () => paired(g.querySelector("#glink").value);
+}
+function paired(link) {
+  if (!savePair(link)) return say("这不是有效的配对链接");
+  stopCam(); C.box = null; showPassword(); connect();
+}
+let camStream = null;
+function stopCam() { if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; } }
+async function scan() {
+  try {
+    if (!window.jsQR) await new Promise((ok, bad) => { const s = document.createElement("script"); s.src = "/vendor/jsQR.js"; s.onload = ok; s.onerror = bad; document.head.appendChild(s); });
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  } catch { return say("打不开摄像头：可以用「粘贴配对链接」"); }
+  const v = q("#gcam"); v.hidden = false; v.srcObject = camStream; await v.play();
+  const cv = document.createElement("canvas"), cx = cv.getContext("2d", { willReadFrequently: true });
+  const tick = () => {
+    if (!camStream) return;
+    if (v.videoWidth) {
+      cv.width = v.videoWidth; cv.height = v.videoHeight; cx.drawImage(v, 0, 0);
+      const r = window.jsQR(cx.getImageData(0, 0, cv.width, cv.height).data, cv.width, cv.height);
+      if (r && r.data.includes("#pair=")) return paired(r.data);
+    }
+    setTimeout(tick, 200);
+  };
+  tick();
+}
+
+function showPassword(msg) {
+  const c = creds();
+  const g = gate(`<h2>输入远程密码</h2>${msg ? `<p class="gmsg">${escH(msg)}</p>` : ""}
+    <form id="gpw" autocomplete="on"><input type="text" name="username" autocomplete="username" value="数智中台 · ${escH(c.name)}" hidden readonly>
+      <input type="password" id="gpass" name="password" autocomplete="current-password" placeholder="远程密码" required>
+      <button class="primary wide" id="gok">进入中台</button></form>
+    <p class="sub">密码在 Mac 上设（终端里 <code>hub relay password</code>）。它只在这台设备上参与加密，不会发出去；连续输错 5 次这台设备会被锁、要回 Mac 重新配对。这台设备连续 3 天没用、或满 30 天，要重新输。</p>
+    <p class="sub">这台设备：${escH(c.name)} · <a href="#" id="gforget">清除配对</a></p>`);
+  const f = g.querySelector("#gpw");
+  setTimeout(() => g.querySelector("#gpass").focus(), 50);
+  f.onsubmit = async ev => {
+    ev.preventDefault();
+    const pw = g.querySelector("#gpass").value; if (!pw) return;
+    const b = g.querySelector("#gok"); b.disabled = true; b.textContent = "验证中…";
+    try {
+      const raw = await pwKey(unb64u(c.s), pw, unb64u(c.salt));
+      C.login = { box: await makeBox(raw), dn: crypto.randomUUID() }; raw.fill(0);
+      clearTimeout(C.loginTimer);
+      C.loginTimer = setTimeout(() => { if (C.login) { C.login = null; showPassword("没有回应：Mac 可能不在线（睡了或没联网），稍后再试"); } }, 20000);
+      if (C.macOnline) sendLogin(); else connect();
+    } catch (e) { showPassword("出错了：" + e.message); }
+  };
+  g.querySelector("#gforget").onclick = ev => { ev.preventDefault(); if (confirm("清除这台设备的配对？要重新扫码才能再用。")) forget("已清除配对"); };
+}
+function forget(msg) {
+  pushOff(true).catch(() => {});
+  localStorage.removeItem(STORE); idb.del("ks"); C.box = null; if (C.ws) C.ws.close(); showPair(msg);
+}
+function showWait(msg) { if (document.body.classList.contains("gated")) gate(`<p class="gwait">${escH(msg)}</p>`); }
+
+/* ---------- 连接 ---------- */
+const C = { ws: null, box: null, login: null, sn: null, dn: null, seq: 0, inSeq: 0, mac: null, macOnline: false,
+  backoff: 1000, timer: null, hb: null, rid: 0, pending: new Map(), waiters: [], loaded: false, term: null };
+
+function connect() {
+  const c = creds();
+  if (!c) return;
+  clearTimeout(C.timer);
+  if (C.ws && C.ws.readyState <= 1) return;
+  const ws = C.ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/dev?d=${c.d}&k=${encodeURIComponent(c.k)}`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    C.backoff = 1000; C.pong = Date.now(); clearInterval(C.hb);
+    C.hb = setInterval(() => { if (Date.now() - C.pong > 70000) return reconnect("心跳没回"); try { ws.send("ping"); } catch {} }, 25000);
+    pushSync();
+  };
+  ws.onmessage = ev => {
+    if (typeof ev.data === "string") { if (ev.data === "pong") { C.pong = Date.now(); clearTimeout(C.probeT); } return; }
+    onFrame(new Uint8Array(ev.data)).catch(e => console.warn(e));
+  };
+  ws.onclose = ev => {
+    clearInterval(C.hb);
+    if (C.ws !== ws) return;
+    failPending();
+    C.ws = null; C.sn = null; C.macOnline = false; status();
+    if (ev.code === 4003) return forget("这台设备的配对已被撤销（在 Mac 上撤销了，或密码连续输错）。要用得重新配对。");
+    showWait("连不上中继，重试中…");
+    C.timer = setTimeout(connect, C.backoff); C.backoff = Math.min(C.backoff * 2, 15000);
+  };
+}
+/* 回到前台、网络切换时先问一声：3 秒没回 pong 就当连接已死，立刻重连（不用关掉 App 重开） */
+function probe() {
+  if (!creds()) return;
+  if (!C.ws || C.ws.readyState > 1) { C.ws = null; C.backoff = 1000; return connect(); }
+  if (C.ws.readyState !== 1) return;
+  try { C.ws.send("ping"); } catch { return reconnect("发不出去"); }
+  clearTimeout(C.probeT); C.probeT = setTimeout(() => reconnect("回前台没回应"), 3000);
+}
+function reconnect(why) {
+  const w = C.ws; C.ws = null; C.sn = null; clearInterval(C.hb); clearTimeout(C.probeT);
+  if (w) { try { w.close(); } catch {} }
+  failPending(); status(); C.backoff = 1000; connect();
+}
+function failPending() {           // 断线时没回的请求立刻失败，页面下一轮自己重试（不再干等 3 分钟）
+  for (const [id, p] of C.pending) {
+    clearTimeout(p.t);
+    if (p.port) { if (p.started) p.port.postMessage({ fail: "连接断了" }); else p.port.postMessage({ status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"连接断了，重连中"}').buffer }); continue; }
+    p.res({ status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"连接断了，重连中"}').buffer });
+  }
+  C.pending.clear();
+}
+function wsSend(mode, env) {
+  if (!C.ws || C.ws.readyState !== 1) return false;
+  const out = new Uint8Array(4 + 1 + env.length);
+  out.set([0, 2, 123, 125]); out[4] = mode.charCodeAt(0); out.set(env, 5);       // 头 "{}"（中继补上 from）
+  C.ws.send(out); return true;
+}
+function ctlSend(head) {                 // 给中继本身的话（不加密，也不含内容）：目前只有推送订阅
+  if (!C.ws || C.ws.readyState !== 1) return false;
+  const h = te.encode(JSON.stringify(head)), out = new Uint8Array(2 + h.length);
+  out[0] = h.length >> 8; out[1] = h.length & 255; out.set(h, 2); C.ws.send(out); return true;
+}
+async function sendLogin() {
+  const c = creds(), L = C.login; if (!L) return;
+  wsSend("P", await L.box.seal("d2m:" + c.d, pack({ t: "login", dn: L.dn, name: c.name, ua: navigator.userAgent.slice(0, 150) })));
+}
+async function hello() {
+  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0;
+  wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ t: "hello", dn: C.dn })));
+}
+async function send(head, body) {
+  if (!C.sn) return false;
+  return wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ ...head, sn: C.sn, seq: ++C.seq }, body)));
+}
+
+async function onFrame(u) {
+  const n = (u[0] << 8) | u[1], head = JSON.parse(td.decode(u.subarray(2, 2 + n))), payload = u.subarray(2 + n);
+  if (head.ctl === "mac-online") {
+    C.macOnline = true; status();
+    if (C.login) return sendLogin();
+    if (C.box) { showWait("正在连 Mac…"); return hello(); }
+    return;
+  }
+  if (head.ctl === "mac-offline") { C.macOnline = false; C.sn = null; status(); return showWait("Mac 不在线（睡了或没联网）。它回来会自动连上。"); }
+  if (head.ctl === "push-ok") { if (head.error) say("通知没开成：" + head.error); return pushBtn(); }
+  if (head.from !== "mac" || !payload.length) return;
+  const mode = String.fromCharCode(payload[0]), body = payload.subarray(1), c = creds();
+  if (mode === "X") {                                  // 明文提示：只当提示看
+    const x = JSON.parse(td.decode(body));
+    if (x.t === "badpw") { C.login = null; clearTimeout(C.loginTimer); return showPassword(`密码不对，还能试 ${x.left} 次`); }
+    if (x.t === "locked") return forget("连续输错 5 次，这台设备已被锁。要用得回 Mac 重新配对。");
+    if (x.t === "nopw") { C.login = null; return showPassword("Mac 上还没设远程密码：在 Mac 终端里运行 hub relay password"); }
+    if (x.t === "expired") { await idb.del("ks"); C.box = null; C.sn = null; if (!C.login) showPassword("这台设备的登录过期了（3 天没用或满 30 天），请重新输入密码"); }
+    return;
+  }
+  if (mode === "P" && C.login) {
+    let h; try { [h] = unpack(await C.login.box.open("m2d:" + c.d, body)); } catch { return; }
+    if (h.t !== "login" || h.dn !== C.login.dn) return;
+    const raw = unb64u(h.ks), keys = await deriveKeys(raw); raw.fill(0);
+    await idb.put("ks", keys);
+    C.box = boxFromKeys(keys); C.login = null; clearTimeout(C.loginTimer);
+    showWait("正在连 Mac…"); return hello();
+  }
+  if (mode !== "S" || !C.box) return;
+  let h, b;
+  try { [h, b] = unpack(await C.box.open("m2d:" + c.d, body)); } catch { return; }
+  if (h.dn !== C.dn || !(h.seq > C.inSeq)) return;          // 别的会话的、重放的：丢掉
+  C.inSeq = h.seq;
+  if (h.t === "hello") { C.sn = h.sn; C.mac = h.mac; status(); online(); return; }
+  if (h.t === "http") return onHttp(h, b);
+  if (h.t === "sent" && !h.ok) say("没送进去：" + (h.error || ""));
+  if (h.t === "error") say(h.msg || "出错了");
+  if (C.term) C.term.onMessage(h, b);
+}
+
+/* ---------- 加密通道：Service Worker 截下的 /api、/f 请求在这里发给 Mac ---------- */
+function waitOnline(ms) {
+  if (C.sn) return Promise.resolve(true);
+  return new Promise(res => { const t = setTimeout(() => res(false), ms); C.waiters.push(() => { clearTimeout(t); res(true); }); });
+}
+async function tunnel(method, url, hdrs, body) {
+  if (!(await waitOnline(30000))) return { status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"Mac 不在线"}').buffer };
+  const id = ++C.rid, u = new URL(url), h = {};
+  if (hdrs && hdrs.range) h.range = hdrs.range;
+  return new Promise(res => {
+    const p = { parts: [], res, t: setTimeout(() => { C.pending.delete(id); res({ status: 504, headers: {}, body: null }); }, u.pathname.startsWith("/api/") ? 30000 : 180000) };
+    C.pending.set(id, p);
+    send({ t: "http", id, m: method, p: u.pathname + u.search, h }, body ? new Uint8Array(body) : undefined);
+  });
+}
+function httpHeaders(hh, withLen) {
+  const headers = { "Content-Type": hh.ct || "application/octet-stream", "Cache-Control": "no-store" };
+  if (hh.range) { headers["Content-Range"] = hh.range; headers["Accept-Ranges"] = "bytes"; }
+  if (hh.dl) headers["Content-Disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(hh.dl)}`;
+  if (withLen && hh.len != null) headers["Content-Length"] = String(hh.len);
+  return headers;
+}
+function onHttp(h, b) {
+  const p = C.pending.get(h.id); if (!p) return;
+  if (p.port) {                                  // 边收边播：收到一块转一块给 Service Worker
+    clearTimeout(p.t); p.t = setTimeout(p.idle, IDLE_MS);
+    if (!p.started) { p.started = true; p.port.postMessage({ head: 1, status: h.s, headers: httpHeaders(h.h || {}, true) }); }
+    if (b && b.length) { const c = b.slice(); p.port.postMessage({ chunk: c.buffer }, [c.buffer]); }
+    if (h.end) { clearTimeout(p.t); C.pending.delete(h.id); p.port.postMessage({ end: 1 }); }
+    return;
+  }
+  p.parts.push(b);
+  if (!h.end) return;
+  clearTimeout(p.t); C.pending.delete(h.id);
+  const n = p.parts.reduce((a, x) => a + x.length, 0), all = new Uint8Array(n);
+  let o = 0; for (const x of p.parts) { all.set(x, o); o += x.length; }
+  p.res({ status: h.s, headers: httpHeaders(h.h || {}), body: all.buffer });
+}
+/* 流式请求：超时按「多久没收到新数据」算（IDLE_MS），大文件只要在动就不会被判超时 */
+const IDLE_MS = 60000;
+async function tunnelStream(m, port) {
+  const fail = (status, msg) => port.postMessage({ status, headers: { "Content-Type": "application/json" }, body: te.encode(JSON.stringify({ error: msg })).buffer });
+  if (!(await waitOnline(30000))) return fail(503, "Mac 不在线");
+  const id = ++C.rid, u = new URL(m.url), h = {};
+  if (m.headers && m.headers.range) h.range = m.headers.range;
+  const p = { port, started: false };
+  p.idle = () => { C.pending.delete(id); if (p.started) port.postMessage({ fail: "超时" }); else fail(504, "超时"); };
+  p.t = setTimeout(p.idle, u.pathname.startsWith("/api/") ? 30000 : IDLE_MS);
+  port.onmessage = ev => { if (ev.data && ev.data.cancel) { clearTimeout(p.t); C.pending.delete(id); } };   // 播放器不要这段了
+  C.pending.set(id, p);
+  send({ t: "http", id, m: m.method, p: u.pathname + u.search, h }, m.body ? new Uint8Array(m.body) : undefined);
+}
+navigator.serviceWorker?.addEventListener("message", async ev => {
+  if (ev.data && ev.data.type === "nav") {              // 点了通知：到对应的终端
+    const h = new URL(ev.data.url, location.href).hash || "#/";
+    if (C.term) closeTerm();
+    if (location.hash !== h) location.hash = h; return;
+  }
+  if (!ev.data || ev.data.type !== "fetch" || !ev.ports[0]) return;
+  if (ev.data.stream) return tunnelStream(ev.data, ev.ports[0]);
+  const r = await tunnel(ev.data.method, ev.data.url, ev.data.headers, ev.data.body);
+  ev.ports[0].postMessage(r, r.body ? [r.body] : []);
+});
+
+/* ---------- 进中台 ---------- */
+async function online() {
+  C.waiters.splice(0).forEach(f => f());
+  if (C.loaded) {                          // 重连回来：终端重新接上，在线面板马上刷新
+    if (C.term) C.term.attach();
+    try { liveFetch(); } catch {}
+    return;
+  }
+  C.loaded = true;
+  ungate();
+  for (const src of HUB_SCRIPTS) {
+    await new Promise((ok, bad) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = bad; document.body.appendChild(s); });
+  }
+  // 在线面板：点卡片 / 「遥控」= 打开网页终端（远程跳不了 Mac 上的 Terminal）
+  const pick = pid => { try { return LIVE.data.agents.find(x => x.pid === +pid); } catch { return null; } };   // LIVE 是 live.js 里的全局 const
+  window.liveJump = pid => { const a = pick(pid); if (a && a.remote) openTerm(a); else say("这个终端不是经 hub run 启动的，只能看状态"); };
+  window.rcOpen = pid => { const a = pick(pid); if (a) openTerm(a); };
+  addStatus(); status();
+}
+function addStatus() {
+  const box = q(".scan"); if (!box || q("#rstat")) return;
+  const el = document.createElement("span"); el.id = "rstat"; el.className = "rstat"; box.prepend(el);
+  const more = document.createElement("button"); more.id = "rmore"; more.className = "btn ghost"; more.textContent = "⋯";
+  more.title = "通知、锁定"; more.onclick = ev => { ev.stopPropagation(); menu(); };
+  box.appendChild(more);
+  pushBtn();
+  pushKey().catch(() => {});                 // 先取好，点按钮时少等一步（iPhone 要求「点了」就立刻请求权限）
+}
+/* 顶栏「⋯」：这台设备的通知开关、锁定（退出登录）。手机顶栏放不下几个按钮，收在这里 */
+function menu() {
+  let m = q("#rmenu"); if (m) return m.close();            // 再点一次「⋯」= 收起
+  m = document.createElement("div"); m.id = "rmenu"; m.className = "rmenu";
+  const ok = C.sn && C.macOnline;
+  m.innerHTML = `<div class="rm-st"><i class="${ok ? "ok" : ""}"></i>${escH(ok ? `${C.mac || "Mac"} 在线` : C.macOnline ? "连接中…" : "Mac 不在线")} · 这台：${escH(creds()?.name || "")}</div>
+    <button data-a="push"><b>${PUSH_ON ? "关闭通知" : "开启通知"}</b><span>${PUSH_ON ? "已开：agent 等你确认、完成时推到这台设备" : "agent 等你确认、完成时推到这台设备" + (IOS && !STANDALONE ? "（iPhone 要先添加到主屏幕、从主屏幕打开）" : "")}</span></button>
+    <button data-a="speed"><b>测速</b><span>测这台设备经中继连 Mac 的往返时间和上下行速度，看大视频卡不卡心里有数</span></button>
+    <button data-a="lock"><b>锁定</b><span>退出登录：这台设备下次打开要重新输远程密码。手机借给别人、或不想让它一直登录时用；配对还在，不用重新扫码</span></button>`;
+  document.body.appendChild(m);
+  const off = ev => { if (!m.contains(ev.target) && !ev.target.closest("#rmore")) m.close(); };   // 点菜单外面也收起
+  m.close = () => { m.remove(); document.removeEventListener("click", off, true); };
+  setTimeout(() => document.addEventListener("click", off, true), 0);
+  m.onclick = async ev => {
+    const b = ev.target.closest("button"); if (!b) return;
+    m.close();
+    if (b.dataset.a === "push") return pushClick();
+    if (b.dataset.a === "speed") return speedtest();
+    if (confirm("锁定这台设备？下次打开要重新输远程密码。")) { await idb.del("ks"); location.reload(); }
+  };
+}
+/* ---------- 测速（2026-12-05）：经加密通道问 Mac 要随机字节 / 送随机字节，量往返和上下行 ---------- */
+async function speedtest() {
+  let m = q("#rspeed"); if (m) m.remove();
+  m = document.createElement("div"); m.id = "rspeed"; m.className = "rmenu rspeed";
+  const show = html => { m.innerHTML = `<div class="rm-st">测速 · 经中继连 ${escH(C.mac || "Mac")}</div><div class="rs-b">${html}</div><button data-a="x"><b>关闭</b></button>`; };
+  m.onclick = ev => { if (ev.target.closest("[data-a=x]")) m.remove(); };
+  document.body.appendChild(m);
+  if (!C.sn) return show("Mac 不在线，测不了。");
+  const url = n => location.origin + "/api/speedtest?n=" + n, now = () => performance.now();
+  try {
+    show("测往返…");
+    const rt = [];
+    for (let i = 0; i < 5; i++) { const t = now(); const r = await tunnel("GET", url(0)); if (r.status !== 200) throw new Error("Mac 没回（" + r.status + "）"); rt.push(now() - t); }
+    rt.sort((a, b) => a - b); const rtt = rt[2];
+    const down = async n => { const t = now(); const r = await tunnel("GET", url(n)); if (r.status !== 200 || !r.body || r.body.byteLength !== n) throw new Error("下行没收全"); return n * 8 / Math.max(1, now() - t - rtt) / 1000; };
+    show(`往返 ${rtt.toFixed(0)} ms<br>测下行…`);
+    await down(256 * 1024);                                   // 热身
+    let dn = await down(1024 * 1024);                        // 网慢时 1MB 就够看出结果，快的再用 4MB 测准一点
+    if (dn > 16) dn = Math.max(dn, await down(4 * 1024 * 1024));
+    show(`往返 ${rtt.toFixed(0)} ms<br>下行 ${dn.toFixed(1)} Mbps<br>测上行…`);
+    const up = new Uint8Array(1024 * 1024); crypto.getRandomValues(up.subarray(0, 65536)); for (let o = 65536; o < up.length; o += 65536) up.set(up.subarray(0, 65536), o);
+    const t = now(); const r = await tunnel("POST", url(0), {}, up.buffer); const upm = up.length * 8 / Math.max(1, now() - t - rtt) / 1000;
+    if (r.status !== 200) throw new Error("上行没送到");
+    const sec4 = 32 / dn;
+    show(`往返 <b>${rtt.toFixed(0)} ms</b><br>下行 <b>${dn.toFixed(1)} Mbps</b> · 上行 <b>${upm.toFixed(1)} Mbps</b>
+      <p class="sub">视频按 4MB 一段取，这样的速度一段约 ${sec4.toFixed(1)} 秒。<br>
+      ${dn >= 2.5 ? "远程预览版（约 1.6 Mbps）能流畅播放" : dn >= 1.2 ? "远程预览版大概能播，可能偶尔缓冲" : "网速偏慢，大视频建议回到电脑前看，或「取原件」下载后看"}；
+      原片要流畅，码率得低于约 ${(dn * 0.8).toFixed(1)} Mbps。</p>`);
+  } catch (e) { show("没测完：" + escH(e.message || String(e))); }
+}
+function status() {
+  const el = q("#rstat"); if (!el) return;
+  const ok = C.sn && C.macOnline;
+  el.className = "rstat " + (ok ? "ok" : "bad");
+  el.textContent = ok ? `${C.mac || "Mac"} 在线` : C.macOnline ? "连接中…" : "Mac 不在线";
+  el.title = el.textContent;
+}
+
+/* ---------- 网页推送（通知） ----------
+   开：这台设备向自己的推送服务（苹果 / Google / 微软）要一个订阅，交给中继存着；推送钥匙由配对时的半把钥匙推出，
+   存进 IndexedDB（不可导出），Service Worker 收到 Mac 加密的通知用它解开。和 Bark 并行，推不推由 Mac 定。 */
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const STANDALONE = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+let VAPID = null;
+async function pushKey() { return VAPID ||= (await (await fetch("/push/key", { cache: "no-store" })).json()).key; }
+async function pushSub() { try { return await (await navigator.serviceWorker.ready).pushManager.getSubscription(); } catch { return null; } }
+let PUSH_ON = false;
+async function pushBtn() {
+  PUSH_ON = pushSupported() && Notification.permission === "granted" && localStorage.getItem("hub.push") === "1" && !!(await pushSub());
+  const b = q("#rmore"); if (b) b.title = PUSH_ON ? "通知已开 · 锁定" : "开启通知 · 锁定";
+}
+async function pushClick() {
+  if (!pushSupported()) {
+    return say(IOS && !STANDALONE ? "iPhone 要先「分享 → 添加到主屏幕」，从主屏幕打开数智中台，再点这里开通知（iOS 16.4 以上）"
+      : "这个浏览器不支持网页通知");
+  }
+  if (localStorage.getItem("hub.push") === "1" && Notification.permission === "granted" && await pushSub()) {
+    if (confirm("关掉这台设备的通知？")) { await pushOff(); say("已关闭通知"); }
+    return pushBtn();
+  }
+  const perm = await Notification.requestPermission();          // 必须是点击后的第一步
+  if (perm !== "granted") return say(perm === "denied" ? "通知被拒绝了：要到系统设置（或浏览器网站设置）里允许数智中台的通知" : "没有开通知");
+  try {
+    const key = unb64u(await pushKey()), reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    const same = sub && sub.options && sub.options.applicationServerKey
+      && new Uint8Array(sub.options.applicationServerKey).every((x, i) => x === key[i]);
+    if (sub && !same) { await sub.unsubscribe(); sub = null; }
+    sub = sub || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    await pushKeys();
+    localStorage.setItem("hub.push", "1");
+    if (!sendSub(sub)) say("已开通知，连上中继后登记");
+    else say("通知已开启。可以在 Mac 的「远程设备」里点「测试通知」试一下");
+  } catch (e) {
+    say(/push service|AbortError|NotAllowed/i.test(String(e && (e.name + e.message)))
+      ? "这个浏览器的推送服务连不上（Chrome 要能连 Google；Windows 上可以改用 Edge）" : "开通知出错：" + (e && e.message || e));
+  }
+  pushBtn();
+}
+async function pushKeys() {                   // 推送钥匙 = HMAC(S, "hub-push")，和 Mac 上 relay.push_box 一致
+  const c = creds(), S = crypto.subtle;
+  const k = await S.importKey("raw", unb64u(c.s), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const root = new Uint8Array(await S.sign("HMAC", k, te.encode("hub-push")));
+  await idb.put("push", { d: c.d, root });     // 存原始字节，Service Worker 自己推钥匙（iPhone 的 SW 读不出页面存的 CryptoKey）
+}
+function sendSub(sub) {
+  const j = sub.toJSON();
+  return ctlSend({ ctl: "push-sub", sub: { endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth } });
+}
+async function pushSync() {                   // 每次连上中继都把订阅再交一次（推送服务会换地址；中继那边丢了也能补上）
+  if (!pushSupported() || localStorage.getItem("hub.push") !== "1") return;
+  const sub = Notification.permission === "granted" ? await pushSub() : null;
+  if (sub) { const k = await idb.get("push").catch(() => null); if (!k || !k.root || k.d !== creds().d) await pushKeys(); sendSub(sub); }
+  else { localStorage.removeItem("hub.push"); ctlSend({ ctl: "push-sub", sub: null }); }
+  pushBtn();
+}
+async function pushOff(quiet) {
+  localStorage.removeItem("hub.push");
+  ctlSend({ ctl: "push-sub", sub: null });
+  idb.del("push");
+  const sub = await pushSub(); if (sub) await sub.unsubscribe();
+}
+
+/* ---------- 网页终端（经 hub run 启动的终端）：界面在 /hub/term.js（和本机中台共用），这里给它加密通道 ---------- */
+let TM = null;
+async function openTerm(a) {
+  TM ||= await import("/hub/term.js");
+  const t = await TM.openTerm(a, { ready: () => !!C.sn, send: (h, b) => send(h, b), say }, { touch: TOUCH });
+  C.term = t; t.onClose = () => { if (C.term === t) C.term = null; };
+}
+function closeTerm() { if (C.term) C.term.close(); }
+
+/* ---------- 启动 ---------- */
+async function boot() {
+  if (location.hash.includes("#pair=")) { savePair(location.hash); history.replaceState(null, "", "/"); }
+  if (!("serviceWorker" in navigator)) return gate(`<p class="gmsg">这个浏览器不支持 Service Worker，打不开远程中台。请用 Safari / Chrome / Edge 的较新版本。</p>`);
+  await navigator.serviceWorker.register("/sw.js");
+  if (!navigator.serviceWorker.controller) {          // 第一次打开：等 Service Worker 接管这一页
+    await new Promise(r => { navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }); setTimeout(r, 4000); });
+    if (!navigator.serviceWorker.controller) { if (!sessionStorage.getItem("hub.reload")) { sessionStorage.setItem("hub.reload", "1"); return location.reload(); } }
+  }
+  sessionStorage.removeItem("hub.reload");
+  const c0 = creds();
+  if (c0 && !(c0.s && c0.salt)) { localStorage.removeItem(STORE); return showPair("配对方式升级了（加了远程密码），请在 Mac 上出一个新码重新配对"); }
+  if (!c0) return showPair();
+  const ks = await idb.get("ks").catch(() => null);
+  if (ks && ks.aes && ks.mac) { C.box = boxFromKeys(ks); showWait("正在连 Mac…"); }
+  else showPassword();
+  connect();
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) probe(); });
+addEventListener("pageshow", () => probe());
+addEventListener("online", () => probe());
+boot().catch(e => gate(`<p class="gmsg">启动出错：${escH(e.message)}</p>`));

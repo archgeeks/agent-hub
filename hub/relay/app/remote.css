@@ -1,0 +1,47 @@
+/* 远程外壳：门（配对、密码）、状态、网页终端。中台本身的样式是 /hub/style.css。 */
+body.gated .top, body.gated .layout { visibility: hidden; }
+#gate { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: flex; align-items: flex-start; justify-content: center;
+  overflow-y: auto; padding: calc(env(safe-area-inset-top) + 40px) 18px 40px; }
+.gbox { width: min(440px, 100%); }
+.gbrand { display: flex; align-items: baseline; gap: 8px; margin-bottom: 24px; }
+.gbrand b { font-size: 22px; } .gbrand span { color: var(--muted); letter-spacing: .1em; }
+#gate h2 { margin: 0 0 8px; font-size: 19px; }
+.gmsg { background: var(--accent-soft); border-radius: 8px; padding: 8px 12px; font-size: 14px; }
+.gwait { color: var(--muted); font-size: 15px; margin-top: 30vh; text-align: center; }
+#gate input[type=password], #gate textarea { width: 100%; font: inherit; font-size: 17px; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; outline: none; margin: 8px 0; }
+#gate input:focus, #gate textarea:focus { border-color: var(--accent); }
+.primary.wide, button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 12px 18px; font-weight: 600; font-size: 16px; cursor: pointer; }
+.primary.wide { width: 100%; margin: 10px 0; }
+.primary:disabled { opacity: .6; }
+.ghostb { border: 1px solid var(--line); background: var(--panel); border-radius: 10px; padding: 8px 14px; margin-top: 6px; font: inherit; color: inherit; }
+#gcam { width: 100%; border-radius: 12px; background: #000; }
+#gate details { margin: 10px 0; } #gate summary { color: var(--muted); font-size: 14px; padding: 6px 0; cursor: pointer; }
+#gate .sub a { color: var(--accent); }
+
+/* 远程模式：在 Mac 屏幕上弹窗的按钮、配对管理不给 */
+body.remote #reveal, body.remote #qkReveal, body.remote #openf, body.remote #revealf, body.remote [data-op],
+body.remote .dv-open, body.remote .rc-jump, body.remote #sumfile { display: none !important; }
+.rstat { font-size: 12px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.rstat::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #d6452b; }
+.rstat.ok::before { background: var(--st-work, #1f9d55); }
+
+@media (max-width: 760px) {
+  .rstat { font-size: 0; gap: 0; }              /* 窄屏只留一个点（文字在提示里） */
+  .scan { gap: 6px; } .scan .btn { padding: 4px 9px; }
+}
+
+/* 顶栏「⋯」菜单：通知、锁定 */
+#rmore { font-size: 16px; line-height: 1; padding: 4px 10px; }
+.rmenu { position: fixed; top: 56px; right: 8px; z-index: 30; width: min(320px, calc(100vw - 16px)); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.28); padding: 6px; }
+.rmenu .rm-st { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); padding: 6px 10px 8px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.rmenu .rm-st i { width: 8px; height: 8px; border-radius: 50%; background: #d6452b; flex: none; }
+.rmenu .rm-st i.ok { background: var(--st-work, #1f9d55); }
+.rmenu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; border-radius: 8px; padding: 8px 10px; }
+.rmenu button:hover, .rmenu button:active { background: var(--code); }
+.rmenu button b { display: block; font-size: 14px; }
+.rmenu button span { display: block; font-size: 12px; color: var(--muted); line-height: 1.45; margin-top: 2px; }
+
+.rspeed .rs-b { padding: 8px 10px; font-size: 14px; line-height: 1.7; }
+.rspeed .rs-b p { margin: 8px 0 0; font-size: 12px; line-height: 1.6; }

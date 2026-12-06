@@ -1,0 +1,9 @@
+#!/bin/sh
+# Agent Hub ｜ 数智中台：本机项目与会话中台。只用 Python 标准库。
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# hub run <agent> …：经包装启动 agent（可从中台遥控）。快速路径，只载入包装模块。
+if [ "$1" = "run" ]; then
+  shift
+  exec python3 -s "$DIR/lib/hub_run.py" "$@"
+fi
+exec python3 -s "$DIR/lib/hub_cli.py" "$@"

@@ -1,0 +1,176 @@
+/* Agent Hub ｜ 数智中台 · 远程中继。
+   中继看到的只有：谁连上了（Mac / 哪台设备）、往哪转。消息内容是端到端密文（Mac 和设备之间的密钥中继拿不到）。
+   帧：头长度 2 字节 | 头 JSON | 正文（密文）。头里只有 to / from / ctl。
+   设备记录只存「通行码哈希」：配对时 Mac 发来 {d, th, exp}；设备第一次连上即转为已配对。
+   网页推送：设备把推送订阅（推送服务地址 + 它的公钥）交给中继存着；Mac 发来已加密的通知，中继再按 Web Push 标准
+   套一层加密发给推送服务（webpush.js）。中继解不开里面那层。 */
+import { DurableObject } from "cloudflare:workers";
+import * as WP from "./webpush.js";
+
+const te = new TextEncoder(), td = new TextDecoder();
+function frame(head, payload) {
+  const h = te.encode(JSON.stringify(head)), p = payload ? new Uint8Array(payload) : new Uint8Array(0);
+  const out = new Uint8Array(2 + h.length + p.length);
+  out[0] = h.length >> 8; out[1] = h.length & 255; out.set(h, 2); out.set(p, 2 + h.length);
+  return out;
+}
+function parse(buf) {
+  const u = new Uint8Array(buf), n = (u[0] << 8) | u[1];
+  return [JSON.parse(td.decode(u.subarray(2, 2 + n))), u.subarray(2 + n)];
+}
+async function sha256hex(s) {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(s)));
+  return [...d].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/ws/mac" || url.pathname === "/ws/dev" || url.pathname === "/push/key") return env.HUB.get(env.HUB.idFromName("main")).fetch(req);
+    return env.ASSETS.fetch(req);
+  },
+};
+
+export class Hub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));     // 心跳不唤醒
+  }
+
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === "/push/key") {           // 推送服务要的「发送方公钥」：公开的，谁拿到都只能用来订阅
+      return new Response(JSON.stringify({ key: (await this.vapid()).pub }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+    if (req.headers.get("Upgrade") !== "websocket") return new Response("需要 WebSocket", { status: 426 });
+    if (url.pathname === "/ws/mac") {
+      const tok = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/, "");
+      if (!tok || !this.env.MAC_TOKEN_HASH || (await sha256hex(tok)) !== this.env.MAC_TOKEN_HASH) return new Response("forbidden", { status: 403 });
+      for (const ws of this.ctx.getWebSockets("mac")) { try { ws.close(4000, "replaced"); } catch {} }
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["mac"]);
+      server.serializeAttachment({ role: "mac" });
+      server.send(frame({ ctl: "hello", online: this.onlineDevs(), devices: await this.devices(), push: await this.pushDevs() }));
+      this.toDevs({ ctl: "mac-online" });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === "/ws/dev") {
+      const d = url.searchParams.get("d") || "", k = url.searchParams.get("k") || "";
+      if (!/^[0-9a-f]{16}$/.test(d) || !k) return new Response("forbidden", { status: 403 });
+      const rec = await this.ctx.storage.get("dev:" + d);
+      if (!rec || (await sha256hex(k)) !== rec.th) return new Response("forbidden", { status: 403 });
+      if (rec.state === "pending") {
+        if (Date.now() > rec.exp) { await this.ctx.storage.delete("dev:" + d); return new Response("配对码过期", { status: 403 }); }
+        rec.state = "paired"; rec.paired = Date.now();
+      }
+      rec.seen = Date.now();
+      await this.ctx.storage.put("dev:" + d, rec);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["dev:" + d]);
+      server.serializeAttachment({ role: "dev", d });
+      const mac = this.mac();
+      server.send(frame({ ctl: mac ? "mac-online" : "mac-offline" }));
+      if (mac) { try { mac.send(frame({ ctl: "dev-online", d })); } catch {} }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    return new Response("not found", { status: 404 });
+  }
+
+  mac() { return this.ctx.getWebSockets("mac")[0] || null; }
+  onlineDevs() {
+    return [...new Set(this.ctx.getWebSockets().map(w => w.deserializeAttachment()).filter(a => a && a.role === "dev").map(a => a.d))];
+  }
+  toDevs(head) {
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment();
+      if (a && a.role === "dev") { try { ws.send(frame(head)); } catch {} }
+    }
+  }
+  async vapid() {
+    if (!this._vapid) {
+      this._vapid = await this.ctx.storage.get("vapid");
+      if (!this._vapid) { this._vapid = await WP.newVapid(); await this.ctx.storage.put("vapid", this._vapid); }
+    }
+    return this._vapid;
+  }
+  async pushDevs() { return [...(await this.ctx.storage.list({ prefix: "push:" })).keys()].map(k => k.slice(5)); }
+  async pushDevsToMac() { const m = this.mac(); if (m) { try { m.send(frame({ ctl: "push-devs", push: await this.pushDevs() })); } catch {} } }
+  async pushSend(head) {
+    const vapid = await this.vapid(), dev = this.env.PUSH_DEV === "1";
+    const msgs = (Array.isArray(head.msgs) ? head.msgs : []).slice(0, 20);
+    const results = await Promise.all(msgs.map(async m => {
+      const d = String(m.d || ""), sub = await this.ctx.storage.get("push:" + d);
+      if (!sub) return { d, status: 0, detail: "没开通知" };
+      if (!WP.okEndpoint(sub.endpoint, dev)) return { d, status: 0, detail: "推送地址不对" };
+      try {
+        const r = await WP.send(sub, new TextEncoder().encode(String(m.data || "")), vapid, { ttl: Math.min(86400, Number(head.ttl) || 14400),
+          urgency: ["very-low", "low", "normal", "high"].includes(head.urgency) ? head.urgency : "normal", topic: m.topic, vsub: head.sub });
+        if (r.status === 404 || r.status === 410) await this.ctx.storage.delete("push:" + d);     // 订阅失效（设备关了通知、换了浏览器）
+        return { d, ...r };
+      } catch (e) { return { d, status: -1, detail: String(e && e.message || e).slice(0, 160) }; }
+    }));
+    const m = this.mac();
+    if (m) { try { m.send(frame({ ctl: "push-result", id: head.id || null, results })); } catch {} }
+    if (results.some(r => r.status === 404 || r.status === 410)) await this.pushDevsToMac();
+  }
+  async devices() {
+    const m = await this.ctx.storage.list({ prefix: "dev:" });
+    return [...m.values()].map(r => ({ d: r.d, state: r.state, paired: r.paired || null, seen: r.seen || null }));
+  }
+
+  async webSocketMessage(ws, msg) {
+    if (typeof msg === "string") return;
+    const a = ws.deserializeAttachment() || {};
+    let head, payload;
+    try { [head, payload] = parse(msg); } catch { return; }
+    if (a.role === "mac") {
+      if (head.ctl === "pair-offer") {
+        if (!/^[0-9a-f]{16}$/.test(head.d || "") || !/^[0-9a-f]{64}$/.test(head.th || "")) return;
+        const exp = Math.min(Number(head.exp) || 0, Date.now() + 15 * 60e3);
+        await this.ctx.storage.put("dev:" + head.d, { d: head.d, th: head.th, state: "pending", exp, created: Date.now() });
+        return ws.send(frame({ ctl: "pair-ready", d: head.d }));
+      }
+      if (head.ctl === "revoke") {
+        await this.ctx.storage.delete("dev:" + head.d);
+        await this.ctx.storage.delete("push:" + head.d);
+        for (const w of this.ctx.getWebSockets("dev:" + head.d)) { try { w.close(4003, "revoked"); } catch {} }
+        return ws.send(frame({ ctl: "devices", devices: await this.devices() }));
+      }
+      if (head.ctl === "push") return this.pushSend(head);
+      if (head.ctl === "devices") return ws.send(frame({ ctl: "devices", devices: await this.devices(), online: this.onlineDevs() }));
+      if (head.to) {
+        for (const w of this.ctx.getWebSockets("dev:" + head.to)) { try { w.send(frame({ from: "mac" }, payload)); } catch {} }
+      }
+      return;
+    }
+    if (a.role === "dev") {
+      if (head.ctl === "push-sub") {                // 设备开 / 关通知：存它的推送订阅（只存地址和它的公钥）
+        const s = head.sub;
+        if (s && typeof s.endpoint === "string" && s.endpoint.length < 1024 && WP.okEndpoint(s.endpoint, this.env.PUSH_DEV === "1")
+            && /^[\w-]{80,100}$/.test(s.p256dh || "") && /^[\w-]{16,32}$/.test(s.auth || "")) {
+          await this.ctx.storage.put("push:" + a.d, { endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth, at: Date.now() });
+          ws.send(frame({ ctl: "push-ok", on: true }));
+        } else if (s === null) {
+          await this.ctx.storage.delete("push:" + a.d);
+          ws.send(frame({ ctl: "push-ok", on: false }));
+        } else return ws.send(frame({ ctl: "push-ok", on: false, error: "推送地址不认识" }));
+        return this.pushDevsToMac();
+      }
+      const mac = this.mac();
+      if (!mac) return ws.send(frame({ ctl: "mac-offline" }));
+      try { mac.send(frame({ from: a.d }, payload)); } catch {}
+    }
+  }
+
+  async webSocketClose(ws, code, reason) {
+    const a = ws.deserializeAttachment() || {};
+    try { ws.close(code, reason); } catch {}
+    if (a.role === "mac") this.toDevs({ ctl: "mac-offline" });
+    if (a.role === "dev") {
+      const m = this.mac();
+      if (m && m !== ws) { try { m.send(frame({ ctl: "dev-offline", d: a.d })); } catch {} }
+    }
+  }
+
+  async webSocketError(ws) { return this.webSocketClose(ws, 1011, "error"); }
+}

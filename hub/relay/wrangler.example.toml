@@ -1,0 +1,20 @@
+# Agent Hub ｜ 数智中台 · 远程中继（Cloudflare Worker + Durable Object）
+# 只转发密文：Mac（中台）主动连 /ws/mac，配对过的设备连 /ws/dev；网页 App 是 public/ 下的静态文件。
+# 部署：hub relay deploy（先打包 dist 再 wrangler deploy） ；Mac 的通行码哈希：npx wrangler@4 secret put MAC_TOKEN_HASH（hub relay setup 会给出）
+name = "agent-hub-relay"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+routes = [{ pattern = "hub.example.com", custom_domain = true }]   # 改成你的中继域名（hub relay setup 会按它生成 wrangler.toml）
+
+[assets]
+directory = "./dist"      # hub relay build 生成：中台网页 web/ + 远程外壳 app/
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]

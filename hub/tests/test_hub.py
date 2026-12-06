@@ -1,0 +1,1881 @@
+"""用假数据测：登记、归属、入库范围、增量、搜索、收入、改名、服务安全。
+
+运行：python3 tests/test_hub.py
+"""
+import datetime
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "lib"))
+
+import fixtures  # noqa: E402
+
+BASE = Path(tempfile.mkdtemp(prefix="hubtest_"))
+ENV, P = fixtures.build(BASE)
+os.environ.update(ENV)
+
+from hubcore import db as hdb, indexer, server  # noqa: E402
+
+
+def sessions(db):
+    return {r["key"]: dict(r) for r in db.execute("select * from sessions where title is not null")}
+
+
+def proj_of(db, key):
+    return db.execute("select p.* from sessions s join projects p on p.id=s.project_id where s.key=?", (key,)).fetchone()
+
+
+class Flow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.db = hdb.connect()
+        cls.r = indexer.scan(cls.db)
+
+    def test_1_counts_and_projects(self):
+        self.assertEqual(self.r["errors"], [])
+        s = sessions(self.db)
+        self.assertEqual(sorted(s), sorted(["claude:c1", "claude:c2", "codex:t1", "codex:t2", "antigravity:g1"]))
+        a = json.loads((P["a"] / ".hub" / "project.json").read_text())
+        self.assertEqual(proj_of(self.db, "claude:c1")["id"], a["id"])      # 子目录启动也归到项目根
+        self.assertEqual(proj_of(self.db, "codex:t2")["id"], a["id"])
+        self.assertEqual(proj_of(self.db, "antigravity:g1")["id"], a["id"])  # URL 编码的路径
+        self.assertEqual(proj_of(self.db, "codex:t1")["kind"], "pending")
+        self.assertFalse((P["b"] / ".hub").exists())                         # 待确认的不写文件
+        self.assertEqual(proj_of(self.db, "claude:c2")["id"], "bucket:tmp")
+
+    def test_2_content_scope(self):
+        rows = self.db.execute("select role, text from messages where key='claude:c1' order by seq").fetchall()
+        texts = " ".join(r["text"] for r in rows)
+        for bad in ("不该入库的思考", "不该入库的工具输出", "子 agent 的话", "系统注入的内容"):
+            self.assertNotIn(bad, texts)
+        self.assertEqual([r["role"] for r in rows], ["note", "user", "assistant", "tool"])
+        self.assertEqual(rows[0]["text"], "/effort high")
+        s = sessions(self.db)
+        self.assertEqual(s["claude:c1"]["title"], "庭院日照分析")
+        self.assertEqual(s["claude:c1"]["n_user"], 1)
+        files = self.db.execute("select path, action from files where key='claude:c1'").fetchall()
+        self.assertEqual([(Path(f["path"]).name, f["action"]) for f in files], [("a.py", "写入")])
+        cx = " ".join(r["text"] for r in self.db.execute("select text from messages where key='codex:t1'"))
+        self.assertNotIn("不入库", cx)
+        self.assertIn("命令 · python3 build.py", cx)
+        self.assertEqual(s["codex:t2"]["title"], "甲项目面积统计")
+        t2 = [r["text"] for r in self.db.execute("select text from messages where key='codex:t2' order by seq")]
+        self.assertEqual(t2, ["统计甲项目的面积", "合计 2599 平方米"])          # 环境说明被跳过
+        g = self.db.execute("select role, text from messages where key='antigravity:g1' order by seq").fetchall()
+        self.assertEqual([(r["role"], r["text"]) for r in g][:3], [
+            ("user", "做一个景观方案的任务拆解"), ("assistant", "好的，先定景观轴线。\n\n轴线定了。"), ("user", "加上婚宴草坪")])
+        self.assertEqual([r["role"] for r in g][3:], ["assistant", "doc"])
+        self.assertEqual(s["antigravity:g1"]["n_user"], 2)
+        self.assertNotIn("不读", " ".join(r["text"] for r in g))
+        self.assertIsNone(s["antigravity:g1"]["resume"])
+
+    def test_3_search(self):
+        hits = indexer.search(self.db, "日照分析")
+        self.assertEqual([h["key"] for h in hits], ["claude:c1"])
+        self.assertTrue(any("\x02日照分析\x03" in x["snippet"] for x in hits[0]["hits"]))
+        self.assertEqual({h["key"] for h in indexer.search(self.db, "日照")}, {"claude:c1"})   # 两个字
+        self.assertEqual({h["key"] for h in indexer.search(self.db, "炭木深檐 立面")}, {"codex:t1"})
+        self.assertEqual({h["key"] for h in indexer.search(self.db, "婚宴草坪")}, {"antigravity:g1"})
+        self.assertEqual(indexer.search(self.db, "不该入库"), [])
+
+    def test_4_incremental(self):
+        before = self.db.execute("select count(*) from messages where key='claude:c1'").fetchone()[0]
+        fixtures._jl(P["claude_c1"], [fixtures.claude_user("再加一个夏至的对比", str(P["a"]), "2026-11-20T05:00:00Z")])
+        r = indexer.scan(self.db)
+        self.assertEqual(r["stats"].get("indexed"), 1)
+        after = self.db.execute("select count(*) from messages where key='claude:c1'").fetchone()[0]
+        self.assertEqual(after, before + 1)
+        self.assertEqual(sessions(self.db)["claude:c1"]["n_user"], 2)
+        self.assertEqual(indexer.scan(self.db)["stats"].get("indexed", 0), 0)       # 没变化就不重读
+        full = indexer.scan(self.db, full=True)
+        self.assertEqual(full["stats"]["indexed"], 5)
+        self.assertEqual(self.db.execute("select count(*) from messages where key='claude:c1'").fetchone()[0], after)
+
+    def test_5_confirm_pending(self):
+        from hubcore import projects
+        projects.confirm_pending(str(P["b"]))
+        indexer.scan(self.db)
+        p = proj_of(self.db, "codex:t1")
+        self.assertEqual(p["kind"], "project")
+        self.assertEqual(p["id"], json.loads((P["b"] / ".hub" / "project.json").read_text())["id"])
+
+    def test_6_moved_project(self):
+        pid = proj_of(self.db, "claude:c1")["id"]
+        new = P["a"].with_name("甲项目改名")
+        P["a"].rename(new)
+        try:
+            indexer.scan(self.db, full=True)
+            self.assertEqual(proj_of(self.db, "claude:c1")["id"], pid)     # 旧路径按历史表找回
+            self.assertEqual(proj_of(self.db, "codex:t2")["id"], pid)
+        finally:
+            new.rename(P["a"])
+            indexer.scan(self.db)
+
+
+class Server(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from http.server import ThreadingHTTPServer
+        hub = server.Hub(Path(ENV["HUB_HOME"]) / "server.db", scan_interval=0)
+        hub.scan()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        cls.port = cls.srv.server_address[1]
+        cls.srv.RequestHandlerClass = server.make_handler(hub, cls.port)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def req(self, path, body=None, headers=None, host=None):
+        h = {"Host": host or f"127.0.0.1:{self.port}", **(headers or {})}
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=h)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def test_api(self):
+        code, body = self.req("/api/overview")
+        self.assertEqual(code, 200)
+        self.assertEqual(sum(json.loads(body)["totals"].values()), 5)
+        code, body = self.req("/api/search?q=" + urllib.parse.quote("日照"))
+        self.assertEqual([h["key"] for h in json.loads(body)], ["claude:c1"])
+        code, body = self.req("/api/session/claude:c1")
+        self.assertEqual(json.loads(body)["session"]["title"], "庭院日照分析")
+        code, body = self.req("/")
+        self.assertIn("中台", body.decode())
+
+    def test_guards(self):
+        self.assertEqual(self.req("/api/overview", host="evil.example:80")[0], 403)    # 防 DNS 重绑定
+        self.assertEqual(self.req("/api/scan", body={})[0], 403)                       # 缺 X-Hub 头
+        self.assertEqual(self.req("/api/scan", body={}, headers={"X-Hub": "1", "Content-Type": "application/json"})[0], 200)
+        self.assertEqual(self.req("/../lib/hub_cli.py")[0], 404)
+        self.assertEqual(self.req("/api/reveal", body={"path": "/etc"}, headers={"X-Hub": "1"})[0], 400)
+
+    def test_remote_routes(self):
+        self.assertEqual(self.req("/api/live/send", body={"pid": 1, "keys": ["1"]})[0], 403)          # 缺 X-Hub 头
+        self.assertEqual(self.req("/api/live/send", body={"pid": 1, "keys": ["1"]}, headers={"X-Hub": "1"})[0], 400)
+        self.assertEqual(self.req("/api/live/screen?pid=1")[0], 404)
+        self.assertEqual(self.req("/api/live/screen?pid=1", host="evil.example:80")[0], 403)
+
+
+FAKE_AGENT = r'''#!/usr/bin/env python3
+import fcntl, os, struct, sys, termios, tty
+log = open(os.environ["FAKE_LOG"], "a", buffering=1)
+if not os.isatty(0):
+    print("DIRECT", sys.argv[1:])
+    sys.exit(0)
+log.write("ARGV %r HUBRUN %s\n" % (sys.argv[1:], os.environ.get("HUB_RUN", "")))
+tty.setraw(0)
+os.write(1, b"\x1b[?2004hREADY\r\n")
+while True:
+    b = os.read(0, 4096)
+    if not b:
+        break
+    log.write("IN %r\n" % b)
+    if b == b"s":
+        r, c = struct.unpack("hh", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)[:4])
+        log.write("SIZE %d %d\n" % (r, c))
+    if b == b"q":
+        break
+sys.exit(3)
+'''
+
+
+class Remote(unittest.TestCase):
+    """遥控：hub run 透明包装（送键、多行粘贴、窗口缩放、退出码、不挡路）+ 在线面板对回标签、送键校验。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from hubcore import remote
+        cls.remote = remote
+        cls.bin = BASE / "fakebin"
+        cls.bin.mkdir(exist_ok=True)
+        f = cls.bin / "claude"
+        f.write_text(FAKE_AGENT)
+        f.chmod(0o755)
+        cls.hub_run = HERE.parent / "lib" / "hub_run.py"
+
+    def setUp(self):
+        self.log = BASE / f"fake-{self._testMethodName}.log"
+        self.log.unlink(missing_ok=True)
+
+    def env(self, **extra):
+        e = {k: v for k, v in os.environ.items() if k != "HUB_RUN"}      # 跑测试的终端本身可能就在包装里
+        e.update(PATH=f"{self.bin}:{os.environ['PATH']}", FAKE_LOG=str(self.log), **extra)
+        return e
+
+    def spawn(self, env, *args):
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execve(sys.executable, [sys.executable, "-s", str(self.hub_run), *args], env)
+            finally:
+                os._exit(99)
+        out = bytearray()
+
+        def drain():
+            while True:
+                try:
+                    b = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not b:
+                    break
+                out.extend(b)
+        threading.Thread(target=drain, daemon=True).start()
+        return pid, fd, out
+
+    def wait_for(self, fn, timeout=8):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            v = fn()
+            if v:
+                return v
+            time.sleep(0.05)
+        self.fail("等不到")
+
+    def logtext(self):
+        return self.log.read_text() if self.log.exists() else ""
+
+    def got(self):
+        import ast
+        return b"".join(ast.literal_eval(x[3:]) for x in self.logtext().splitlines() if x.startswith("IN "))
+
+    def finish(self, pid, fd):
+        import time
+        time.sleep(0.2)
+        os.write(fd, b"q")
+        for _ in range(100):
+            p, st = os.waitpid(pid, os.WNOHANG)
+            if p:
+                os.close(fd)
+                return os.waitstatus_to_exitcode(st)
+            time.sleep(0.1)
+        os.kill(pid, 9)
+        self.fail("包装没有跟着 agent 退出")
+
+    def test_1_wrapper(self):
+        import fcntl, struct, termios, time
+        call = self.remote.call
+        pid, fd, out = self.spawn(self.env(), "claude", "--plugin-dir", "x y")
+        reg = self.remote.RUN_DIR / f"{pid}.json"
+        d = json.loads(self.wait_for(lambda: reg.exists() and reg.read_text()))
+        self.assertEqual((d["agent"], d["pid"]), ("claude", pid))
+        self.assertNotEqual(d["outer"], d["inner"])
+        self.assertEqual(os.stat(d["sock"]).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.remote.RUN_DIR).st_mode & 0o777, 0o700)
+        self.wait_for(lambda: b"READY" in out)                                   # 输出原样转给外层终端
+        self.assertTrue(self.wait_for(lambda: call(d["sock"], {"op": "ping"})["paste"]))   # 认出 agent 开了括号粘贴
+        self.assertIn(f"ARGV ['--plugin-dir', 'x y'] HUBRUN {pid}", self.logtext())
+        os.write(fd, "你好".encode())                                             # 键盘照常
+        time.sleep(0.2)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))   # 窗口缩放跟随
+        time.sleep(0.3)
+        os.write(fd, b"s")
+        self.wait_for(lambda: "SIZE 40 120" in self.logtext())
+        self.assertEqual(call(d["sock"], {"op": "keys", "keys": ["down", "2", "esc", "shift-tab"]}), {"ok": True})
+        r = call(d["sock"], {"op": "text", "text": "第一行\n第二行\x1b[201~坏", "submit": True})
+        self.assertEqual(r, {"ok": True, "paste": True})
+        self.assertTrue(call(d["sock"], {"op": "text", "text": "继续", "submit": True})["ok"])
+        for bad in ({"op": "keys", "keys": ["ctrl-c"]}, {"op": "keys", "keys": []}, {"op": "text", "text": "\x1b\x1b "},
+                    {"op": "text", "text": "x" * 20001}, {"op": "rm"}):
+            self.assertFalse(call(d["sock"], bad)["ok"], bad)
+        self.wait_for(lambda: self.got().endswith("继续\r".encode()))
+        g = self.got()
+        self.assertIn("你好".encode(), g)
+        self.assertIn(b"\x1b[B2\x1b\x1b[Z", g)
+        self.assertIn(b"\x1b[200~" + "第一行\n第二行[201~坏".encode() + b"\x1b[201~\r", g)   # 夹带的 Esc 被滤掉
+        self.assertEqual(self.finish(pid, fd), 3)                                 # 退出码原样带出
+        self.assertFalse(reg.exists())
+        self.assertFalse(os.path.exists(d["sock"]))
+
+    def test_2_not_in_way(self):
+        import subprocess
+        r = subprocess.run([sys.executable, "-s", str(self.hub_run), "claude", "-p", "hi"], env=self.env(),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        self.assertIn("DIRECT ['-p', 'hi']", r.stdout)                           # 不是终端：直接运行
+        self.assertEqual(list(self.remote.RUN_DIR.glob("*.json")), [])
+        r = subprocess.run([sys.executable, "-s", str(self.hub_run), "no-such-agent-x"], env=self.env(),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 127)
+        pid, fd, out = self.spawn(self.env(HUB_RUN="1"), "claude")              # 已经在包装里：不再套一层
+        self.wait_for(lambda: "ARGV" in self.logtext())
+        self.assertIn("HUBRUN 1", self.logtext())
+        self.assertFalse((self.remote.RUN_DIR / f"{pid}.json").exists())
+        self.assertEqual(self.finish(pid, fd), 3)
+
+    def test_1b_attach_stream(self):
+        """网页终端：回放 + 实时输出、键盘输入、手机改窄、本机一动就让回、agent 退出时通知。"""
+        import fcntl, socket as so, struct, termios, time
+        rf = self.remote.recv_frame
+        pid, fd, out = self.spawn(self.env(), "claude")
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        reg = self.remote.RUN_DIR / f"{pid}.json"
+        d = json.loads(self.wait_for(lambda: reg.exists() and reg.read_text()))
+        self.wait_for(lambda: b"READY" in out)
+        c = so.socket(so.AF_UNIX, so.SOCK_STREAM)
+        c.connect(d["sock"])
+        c.sendall(json.dumps({"op": "attach", "size": {"rows": 30, "cols": 50}}).encode() + b"\n")
+        line = b""
+        while not line.endswith(b"\n"):
+            line += c.recv(1)
+        head = json.loads(line)
+        self.assertEqual((head["ok"], head["rows"], head["cols"]), (True, 30, 50))  # 回话报的就是生效的（手机的）大小
+        c.settimeout(0.6)                                                            # 手机按新宽度接上：旧宽度下的输出不回放
+        got = []                                                                     # （按 120 列画的回放到 50 列会错位，2026-12-05）
+        try:
+            while True:
+                got.append(rf(c))
+        except (OSError, EOFError):
+            pass
+        c.settimeout(None)
+        self.assertFalse(any(t == b"O" and b"READY" in p for t, p in got))
+        self.remote.send_frame(c, b"I", b"s")                                       # 网页终端的键盘输入
+        self.wait_for(lambda: "SIZE 30 50" in self.logtext())                       # agent 看到的是手机的大小
+        time.sleep(0.2)
+        os.write(fd, b"s")                                                          # 本机一动：让回本机大小
+        self.wait_for(lambda: "SIZE 40 120" in self.logtext())
+        self.remote.send_frame(c, b"R", json.dumps({"rows": 25, "cols": 60}).encode())
+        time.sleep(0.2)
+        self.remote.send_frame(c, b"D")                                             # 断开：也让回本机
+        c.close()
+        time.sleep(0.3)
+        os.write(fd, b"s")
+        self.wait_for(lambda: self.logtext().rstrip().endswith("SIZE 40 120"))
+        c = so.socket(so.AF_UNIX, so.SOCK_STREAM)                                   # 再接一个，等 agent 退出
+        c.connect(d["sock"])
+        c.sendall(b'{"op": "attach"}\n')
+        c.settimeout(10)
+        while not c.recv(1) == b"\n":
+            pass
+        seen = []
+        self.assertEqual(self.finish(pid, fd), 3)
+        try:
+            while True:
+                seen.append(rf(c)[0])
+        except (EOFError, OSError):
+            pass
+        self.assertIn(b"X", seen)
+
+    def test_1c_local_stream(self):
+        """本机中台页面的网页终端：/api/live/stream（SSE）出彩色原样输出，/api/live/term 送输入（要 X-Hub）、断开。"""
+        import base64, http.client, time
+        from hubcore import server
+        pid, fd, out = self.spawn(self.env(), "claude")
+        reg = self.remote.RUN_DIR / f"{pid}.json"
+        d = json.loads(self.wait_for(lambda: reg.exists() and reg.read_text()))
+        self.wait_for(lambda: b"READY" in out)
+        srv = None
+        try:
+            srv, hub = server.serve(port=8782, initial_scan=False, live_interval=0)        # 8782/8783：别和其他测试的端口撞（8790 有用户自己的服务）
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            hub.live.runs = {4242: {"sock": d["sock"], "proto": 2}}
+            c = http.client.HTTPConnection("127.0.0.1", 8782, timeout=10)
+            c.request("GET", "/api/live/stream?pid=1")
+            self.assertEqual(c.getresponse().status, 404)                          # 不是 hub run 的
+            c = http.client.HTTPConnection("127.0.0.1", 8782, timeout=10)
+            c.request("GET", "/api/live/stream?pid=4242")                          # Mac 原宽：同宽，照常回放
+            r = c.getresponse()
+            self.assertTrue(r.getheader("Content-Type").startswith("text/event-stream"))
+
+            def msg():
+                while True:
+                    line = r.fp.readline()
+                    if not line:
+                        return None
+                    if line.startswith(b"data: "):
+                        return json.loads(line[6:])
+            sid = msg()["h"]["id"]
+            m = msg()
+            self.assertEqual(m["h"]["t"], "attached")
+            m = msg()
+            self.assertEqual(m["h"]["t"], "out")
+            self.assertIn(b"READY", base64.b64decode(m["b"]))
+            post = lambda b, hdr={"X-Hub": "1"}: urllib.request.urlopen(urllib.request.Request(
+                "http://127.0.0.1:8782/api/live/term", data=json.dumps(b).encode(), method="POST",
+                headers={"Content-Type": "application/json", **hdr}), timeout=5)
+            with self.assertRaises(urllib.error.HTTPError):
+                post({"id": sid, "t": "input", "data": base64.b64encode(b"x").decode()}, {})   # 没有 X-Hub
+            post({"id": sid, "t": "input", "data": base64.b64encode(b"s").decode()})
+            self.wait_for(lambda: "SIZE " in self.logtext())                        # 输入到了
+            post({"id": sid, "t": "detach"})
+            end = time.time() + 5
+            while time.time() < end and msg() is not None:
+                pass
+            self.wait_for(lambda: not hub.terms)                                    # 断开后登记清掉
+        finally:
+            if srv:
+                srv.shutdown(); srv.server_close()
+            self.finish(pid, fd)
+
+    def test_3_text_encoding(self):
+        enc = self.remote.encode_text
+        self.assertEqual(enc("继续", True), "继续".encode())                      # 一行照打字送
+        self.assertEqual(enc("a\r\nb", True), b"\x1b[200~a\nb\x1b[201~")
+        self.assertEqual(enc("a\nb", False), b"a b")                              # 没开括号粘贴：不让换行提前提交
+        self.assertEqual(enc("a\x1b[31mb\x07", True), b"a[31mb")
+
+    def test_4_live_mapping_and_send(self):
+        from hubcore import live, config
+        fs = FakeSys()
+        fs.ps = [{"pid": 500, "ppid": 1, "tty": "ttys010", "comm": "Python"},
+                 {"pid": 501, "ppid": 500, "tty": "ttys020", "comm": "claude"},
+                 {"pid": 600, "ppid": 1, "tty": "ttys011", "comm": "codex"}]
+        fs.tabs = {"ttys010", "ttys011"}
+        fs.wraps = [{"pid": 500, "child": 501, "agent": "claude", "outer": "ttys010", "inner": "ttys020", "sock": "/x.sock"}]
+        fs.screens = {"ttys010": "第一行\n❯ 1. Yes   \n\n\n"}
+        L = live.Live(system=fs, clock=lambda: 1_800_000_000.0, notify_enabled=False)
+        es = {e["pid"]: e for e in L.tick()}
+        self.assertEqual((es[501]["tty"], es[501]["remote"], es[501]["jumpable"]), ("ttys010", True, True))
+        self.assertFalse(es[600]["remote"])
+        s = L.screen(501)
+        self.assertEqual((s["ok"], s["text"]), (True, "第一行\n❯ 1. Yes"))
+        self.assertFalse(L.screen(600)["ok"])
+        self.assertIsNone(L.screen(999))
+        self.assertFalse(L.send(600, keys=["1"])["ok"])                          # 不是经 hub run 启动的
+        self.assertFalse(L.send(501, keys=["rm"])["ok"])
+        self.assertFalse(L.send(501)["ok"])
+        self.assertFalse(L.send(501, text="x" * 20001)["ok"])
+        self.assertFalse(getattr(fs, "sends", []))
+        self.assertTrue(L.send(501, keys=["2"])["ok"])
+        self.assertTrue(L.send(501, text="继续干", submit=True)["ok"])
+        self.assertEqual(fs.sends, [("/x.sock", {"op": "keys", "keys": ["2"]}),
+                                    ("/x.sock", {"op": "text", "text": "继续干", "submit": True})])
+        log = (Path(config.HUB_HOME) / "logs" / "remote.log").read_text()
+        self.assertIn("keys=2", log)
+        self.assertNotIn("继续干", log)                                           # 日志只记字数，不记内容
+
+
+class RelayLink(unittest.TestCase):
+    """远程中继（Mac 一侧）：配对只交哈希、应用锁（密码登录、连错锁死、会话钥匙过期）、端到端加密、防重放、
+    加密通道白名单和 10MB 文件规则、只接经 hub run 启动的终端。"""
+    PW = "测试密码12345"
+
+    def setUp(self):
+        import time
+        from hubcore import live, relay, e2e
+        self.relay_mod, self.e2e, self.time = relay, e2e, time
+        relay._save(relay.CFG, {"url": "https://hub.example.com", "mac_token": "t", "enabled": True})
+        relay._save(relay.DEVS, {})
+        relay.set_password(self.PW)
+        fs = self.fs = FakeSys()
+        fs.ps = [{"pid": 501, "ppid": 500, "tty": "ttys020", "comm": "claude"}, {"pid": 600, "ppid": 1, "tty": "ttys011", "comm": "codex"}]
+        fs.tabs = {"ttys010", "ttys011"}
+        fs.wraps = [{"pid": 500, "child": 501, "agent": "claude", "outer": "ttys010", "inner": "ttys020", "sock": "/x.sock"}]
+        self.L = live.Live(system=fs, clock=lambda: 1_800_000_000.0, notify_enabled=False)
+        self.L.tick()
+        self.sent, self.api_calls = [], []
+        self.files = Path(tempfile.mkdtemp(dir=BASE))
+
+        def api(m, p, body):
+            self.api_calls.append((m, p))
+            return 200, "application/json", b'{"ok": true, "base": "http://127.0.0.1:8766/"}'
+        self.R = relay.Relay(self.L, transport=self.sent.append, api=api,
+                             resolve=lambda pid, rel: str(self.files / rel) if (self.files / rel).is_file() else None)
+        self.R.state = "online"
+
+    def pair(self):
+        d, tok, s, salt = self.R.pair()["url"].split("#pair=")[1].split(".")
+        return d, tok, self.e2e.unb64u(s), self.e2e.unb64u(salt)
+
+    def to_dev(self, d):
+        """发给设备 d 的各条：(模式, 内容)。"""
+        out = []
+        for head, payload in (self.relay_mod.parse(x) for x in self.sent):
+            if head.get("to") == d:
+                out.append((payload[:1], payload[1:]))
+        return out
+
+    def login(self, d, s, salt, pw=None):
+        p = self.relay_mod.pw_derive(pw or self.PW, salt)
+        box = self.e2e.Box(self.relay_mod.kpw(s, p))
+        n = len(self.to_dev(d))
+        env = box.seal(b"d2m:" + d.encode(), self.e2e.pack({"t": "login", "dn": "n0", "name": "测试手机"}))
+        self.R._on_frame(self.relay_mod.frame({"from": d}, b"P" + env))
+        for mode, body in self.to_dev(d)[n:]:
+            if mode == b"P":
+                h, _ = self.e2e.unpack(box.open(b"m2d:" + d.encode(), body))
+                return self.e2e.Box(self.e2e.unb64u(h["ks"]))
+            if mode == b"X":
+                return json.loads(body)
+
+    def dev_send(self, d, box, head, body=b""):
+        env = box.seal(b"d2m:" + d.encode(), self.e2e.pack(head, body))
+        self.R._on_frame(self.relay_mod.frame({"from": d}, b"S" + env))
+
+    def mac_msgs(self, d, box):
+        return [self.e2e.unpack(box.open(b"m2d:" + d.encode(), b)) for m, b in self.to_dev(d) if m == b"S"]
+
+    def session(self):
+        d, tok, s, salt = self.pair()
+        ks = self.login(d, s, salt)
+        self.dev_send(d, ks, {"t": "hello", "dn": "n1"})
+        sn = self.mac_msgs(d, ks)[-1][0]["sn"]
+        self.sent.clear()
+        return d, ks, sn
+
+    def test_pair_login_session(self):
+        import hashlib
+        d, tok, s, salt = self.pair()
+        offer = self.relay_mod.parse(self.sent[-1])[0]
+        self.assertEqual((offer["ctl"], offer["d"]), ("pair-offer", d))
+        self.assertEqual(offer["th"], hashlib.sha256(tok.encode()).hexdigest())     # 中继只拿到通行码的哈希
+        self.assertNotIn(self.e2e.b64u(s), json.dumps(offer))                        # 半把钥匙不经中继
+        cfg = self.relay_mod._load(self.relay_mod.CFG, {})
+        self.assertNotIn(self.PW, json.dumps(cfg))                                   # Mac 上不存密码原文
+        ks = self.login(d, s, salt)
+        self.assertIsInstance(ks, self.e2e.Box)
+        self.dev_send(d, ks, {"t": "hello", "dn": "n1"})
+        h, _ = self.mac_msgs(d, ks)[-1]
+        self.assertEqual((h["t"], h["dn"]), ("hello", "n1"))
+        sn = h["sn"]
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "live", "sn": sn, "seq": 1})
+        (h, _), = self.mac_msgs(d, ks)
+        self.assertEqual([a["pid"] for a in h["agents"] if a["remote"]], [501])
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "live", "sn": sn, "seq": 1})                     # 重放：序号没增
+        self.dev_send(d, ks, {"t": "live", "sn": "别的会话", "seq": 9})              # 会话编号不对
+        self.R._on_frame(self.relay_mod.frame({"from": "0123456789abcdef"}, b"S" + b"x" * 60))   # 不认识的设备
+        self.assertEqual(self.mac_msgs(d, ks), [])
+        self.dev_send(d, ks, {"t": "attach", "sn": sn, "seq": 2, "pid": 600})        # 不是经 hub run 启动的
+        self.assertEqual(self.mac_msgs(d, ks)[-1][0]["t"], "error")
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "keys", "sn": sn, "seq": 3, "pid": 501, "keys": ["rm"]})
+        self.dev_send(d, ks, {"t": "keys", "sn": sn, "seq": 4, "pid": 501, "keys": ["2"]})
+        self.assertEqual([h["ok"] for h, _ in self.mac_msgs(d, ks)], [False, True])
+        self.assertEqual(self.fs.sends, [("/x.sock", {"op": "keys", "keys": ["2"]})])
+        self.R.revoke(d)
+        self.assertNotIn(d, self.relay_mod._load(self.relay_mod.DEVS, {}))
+        self.assertEqual(self.relay_mod.parse(self.sent[-1])[0], {"ctl": "revoke", "d": d})
+
+    def test_wrong_password_locks(self):
+        d, tok, s, salt = self.pair()
+        for left in (4, 3, 2, 1):
+            self.assertEqual(self.login(d, s, salt, "不对的密码"), {"t": "badpw", "left": left})
+        self.assertIsInstance(self.login(d, s, salt), self.e2e.Box)                  # 中途输对：清零
+        for left in (4, 3, 2, 1):
+            self.login(d, s, salt, "不对的密码")
+        self.assertEqual(self.login(d, s, salt, "不对的密码"), {"t": "locked"})
+        self.assertNotIn(d, self.relay_mod._load(self.relay_mod.DEVS, {}))           # 锁死 = 撤销
+        self.assertIn({"ctl": "revoke", "d": d}, [self.relay_mod.parse(x)[0] for x in self.sent])
+
+    def test_session_expiry_and_password_change(self):
+        d, ks, sn = self.session()
+        devs = self.relay_mod._load(self.relay_mod.DEVS, {})
+        devs[d]["ks_used"] = self.time.time() - self.relay_mod.KS_IDLE - 5           # 3 天没用
+        self.relay_mod._save(self.relay_mod.DEVS, devs)
+        self.dev_send(d, ks, {"t": "hello", "dn": "n2"})
+        self.assertEqual(json.loads(self.to_dev(d)[-1][1]), {"t": "expired"})
+        self.assertNotIn("ks", self.relay_mod._load(self.relay_mod.DEVS, {})[d])
+        d2, ks2, _ = self.session()
+        self.relay_mod.set_password("新的密码67890")                                 # 改密码：会话全作废，不用重新配对
+        self.dev_send(d2, ks2, {"t": "hello", "dn": "n3"})
+        self.assertEqual(json.loads(self.to_dev(d2)[-1][1]), {"t": "expired"})
+        self.assertIn(d2, self.relay_mod._load(self.relay_mod.DEVS, {}))
+
+    def http(self, d, ks, sn, seq, m, p, h=None):
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "http", "sn": sn, "seq": seq, "id": seq, "m": m, "p": p, "h": h or {}})
+        for _ in range(200):
+            msgs = [x for x in self.mac_msgs(d, ks) if x[0]["t"] == "http"]
+            if msgs and msgs[-1][0]["end"]:
+                return msgs[0][0]["s"], msgs[0][0]["h"], b"".join(b for _, b in msgs)
+            self.time.sleep(0.02)
+        self.fail("等不到回话")
+
+    def test_tunnel_allowlist_and_files(self):
+        d, ks, sn = self.session()
+        self.assertEqual(self.http(d, ks, sn, 1, "POST", "/api/relay/pair")[0], 403)   # 配对只能在本机
+        self.assertEqual(self.http(d, ks, sn, 2, "POST", "/api/reveal")[0], 403)       # 在 Mac 屏幕上弹窗的不给
+        self.assertEqual(self.http(d, ks, sn, 3, "POST", "/api/item/open")[0], 403)
+        self.assertEqual(self.http(d, ks, sn, 4, "GET", "/api/relay")[0], 403)
+        self.assertEqual(self.http(d, ks, sn, 5, "GET", "/api/overview")[0], 200)
+        self.assertEqual(json.loads(self.http(d, ks, sn, 6, "GET", "/api/files")[2]), {"base": "/f/"})
+        self.assertEqual(self.api_calls, [("GET", "/api/overview"), ("GET", "/api/files")])
+        (self.files / "小.txt").write_bytes(b"x" * 1000)
+        (self.files / "大.bin").write_bytes(b"y" * (self.relay_mod.SMALL + 1))
+        s, h, b = self.http(d, ks, sn, 7, "GET", "/f/p1/" + urllib.parse.quote("小.txt"))
+        self.assertEqual((s, len(b)), (200, 1000))
+        s, h, b = self.http(d, ks, sn, 8, "GET", "/f/p1/" + urllib.parse.quote("大.bin"))
+        self.assertEqual((s, json.loads(b)["big"]), (413, True))                    # 超过 10MB：不直接给
+        s, h, b = self.http(d, ks, sn, 9, "GET", "/f/p1/" + urllib.parse.quote("大.bin") + "?orig=1")
+        self.assertEqual((s, len(b), h["dl"]), (200, self.relay_mod.SMALL + 1, "大.bin"))   # 取原件：分块送完
+        s, h, b = self.http(d, ks, sn, 10, "GET", "/f/p1/" + urllib.parse.quote("大.bin"), {"range": "bytes=100-"})
+        self.assertEqual((s, len(b)), (206, self.relay_mod.RANGE_CAP))              # 按片段：一次最多 4MB
+        self.assertEqual(self.http(d, ks, sn, 11, "GET", "/f/p1/没有.txt")[0], 404)
+
+    def test_speedtest_and_video_preview(self):
+        """测速：下行回指定字节数、每段带总长；视频预览版：大视频先报进度，转好后按片段给 720p 预览版（2026-12-05）。"""
+        import shutil, subprocess
+        d, ks, sn = self.session()
+        s, h, b = self.http(d, ks, sn, 1, "GET", "/api/speedtest?n=2000000")
+        self.assertEqual((s, len(b), h["len"]), (200, 2000000, 2000000))
+        s, h, b = self.http(d, ks, sn, 2, "GET", "/api/speedtest?n=999999999")
+        self.assertEqual(len(b), self.relay_mod.SPEED_MAX)                           # 有上限
+        if not shutil.which("ffmpeg", path=self.relay_mod.TOOL_PATH):
+            self.skipTest("没有 ffmpeg")
+        v = self.files / "片.mp4"
+        subprocess.run([shutil.which("ffmpeg", path=self.relay_mod.TOOL_PATH), "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=1920x1080:rate=30",
+                        "-f", "lavfi", "-i", "sine=duration=2", "-vf", "noise=alls=60:allf=t", "-c:v", "libx264", "-qp", "8", "-c:a", "aac", "-shortest", str(v)], check=True)   # 加噪点：彩条太好压，不加的话文件太小
+        old = self.relay_mod.VIDEO_PV_MIN
+        self.relay_mod.VIDEO_PV_MIN = 1000                                           # 当它是大视频
+        try:
+            u = "/f/p1/" + urllib.parse.quote("片.mp4")
+            s, h, b = self.http(d, ks, sn, 3, "GET", u + "?pv=1", {"range": "bytes=0-"})
+            self.assertEqual(s, 409)                                                 # 还没转：不给
+            seq, st = 4, {}
+            for _ in range(300):
+                st = json.loads(self.http(d, ks, sn, seq, "GET", u + "?vprep=1")[2]); seq += 1
+                if st.get("ready") or st.get("err"):
+                    break
+                self.time.sleep(0.1)
+            self.assertTrue(st.get("ready"), st)
+            self.assertLess(st["psize"], st["size"])
+            s, h, b = self.http(d, ks, sn, seq, "GET", u + "?pv=1", {"range": "bytes=0-"})
+            self.assertEqual((s, h["ct"]), (206, "video/mp4"))
+            self.assertTrue(h["range"].startswith("bytes 0-") and h["range"].endswith(f"/{st['psize']}"))
+            self.assertEqual(len(b), h["len"])
+            self.assertIn(b"moov", b[:4096])                                         # faststart：开头就有索引，边收边播能起播
+            s, h, b = self.http(d, ks, sn, seq + 1, "GET", u, {"range": "bytes=0-"})
+            self.assertEqual((s, h["ct"]), (206, "video/mp4"))                       # 原片照样能按片段看
+        finally:
+            self.relay_mod.VIDEO_PV_MIN = old
+
+    def test_preview_cache_rules(self):
+        """远程预览缓存（2026-12-05）：原片改了预览马上清；超上限先删最久没看的；视频按大小（>30MB）决定转不转预览版。"""
+        import shutil, subprocess
+        R = self.relay_mod
+        R.clear_previews()
+        srcs = []
+        for i in range(3):
+            f = self.files / f"源{i}.png"; f.write_bytes(b"s" * (100 + i)); srcs.append(f)
+        outs = [R._cache(str(f), "t", "jpg") for f in srcs]
+        now = self.time.time()
+        for i, o in enumerate(outs):
+            o.write_bytes(b"p" * 1000); os.utime(o, (now - 300 + i * 100, now - 300 + i * 100))   # 0 最久没看，2 最近看
+        srcs[0].write_bytes(b"changed!")                                              # 原片改了
+        R.prune_previews(cap=10 ** 9)
+        self.assertEqual([o.exists() for o in outs], [False, True, True])
+        R.prune_previews(cap=1500)                                                    # 超上限：先删最久没看的（1）
+        self.assertEqual([o.exists() for o in outs], [False, False, True])
+        srcs[2].unlink(); R.prune_previews(cap=10 ** 9)                               # 原片删了
+        self.assertFalse(outs[2].exists())
+        self.assertEqual(R.preview_stats()["n"], 0)
+        if not shutil.which("ffmpeg", path=R.TOOL_PATH):
+            self.skipTest("没有 ffmpeg")
+        d, ks, sn = self.session()
+        v = self.files / "小视频.mp4"
+        subprocess.run([shutil.which("ffmpeg", path=R.TOOL_PATH), "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=25",
+                        "-c:v", "libx264", "-b:v", "400k", str(v)], check=True)
+        old = R.VIDEO_PV_MIN; R.VIDEO_PV_MIN = v.stat().st_size + 1                 # 不超过门槛：直接播原片，不转
+        try:
+            st = json.loads(self.http(d, ks, sn, 1, "GET", "/f/p1/" + urllib.parse.quote("小视频.mp4") + "?vprep=1")[2])
+            self.assertTrue(st.get("small"), st)
+            self.assertEqual(R.preview_stats()["n"], 0)
+            R.VIDEO_PV_MIN = 1000                                                    # 超过门槛：不管码率多低都转（用户实测低码率边播也卡）
+            st = json.loads(self.http(d, ks, sn, 2, "GET", "/f/p1/" + urllib.parse.quote("小视频.mp4") + "?vprep=1")[2])
+            self.assertFalse(st.get("small"), st)
+        finally:
+            R.VIDEO_PV_MIN = old
+
+    def test_old_wrapper_snapshot(self):
+        """网页终端上线前启动的旧包装（登记里没有 proto）：接终端改回快照。"""
+        d, ks, sn = self.session()
+        self.fs.screens = {"ttys010": "旧终端的字\n"}
+        self.dev_send(d, ks, {"t": "attach", "sn": sn, "seq": 1, "pid": 501})
+        self.dev_send(d, ks, {"t": "screen", "sn": sn, "seq": 2, "pid": 501})
+        (h1, _), (h2, _) = self.mac_msgs(d, ks)
+        self.assertEqual(h1["t"], "old")
+        self.assertEqual((h2["t"], h2["ok"], h2["text"]), ("screen", True, "旧终端的字"))
+
+    def test_web_push(self):
+        """网页推送：只发给开了通知的已配对设备；内容用设备的推送钥匙加密（中继帧里没有明文）；测试通知等中继回话；
+        在线面板的提醒（没设 Bark 也）会走网页推送。"""
+        import threading
+        d, ks, sn = self.session()
+        s = self.e2e.unb64u(self.R.devices()[d]["key"])
+        self.assertIsNone(self.R.push("x", "y", pid=1))                                 # 没有设备开通知
+        self.assertFalse(self.R.push_ready())
+        self.R._on_frame(self.relay_mod.frame({"ctl": "push-devs", "push": [d, "ffffffffffffffff"]}))
+        self.assertTrue(self.R.push_ready())
+        self.assertTrue(next(x for x in self.R.status()["devices"] if x["d"] == d)["push"])
+        self.sent.clear()
+        rid = self.R.push("Claude 等你确认", "甲项目 · 庭院日照", pid=501, kind="waiting", level="timeSensitive", url="/#/?rc=501")
+        head, _ = self.relay_mod.parse(self.sent[-1])
+        self.assertEqual((head["ctl"], head["id"], head["urgency"], len(head["msgs"])), ("push", rid, "high", 1))   # 没配对的设备不发
+        m = head["msgs"][0]
+        self.assertEqual((m["d"], m["topic"]), (d, "hub501"))
+        self.assertNotIn("甲项目", json.dumps(head, ensure_ascii=False))
+        env = self.e2e.unb64u(m["data"])
+        note = json.loads(self.relay_mod.push_box(s).open(b"push:" + d.encode(), env))
+        self.assertEqual((note["title"], note["tag"], note["url"]), ("Claude 等你确认", "hub-501", "/#/?rc=501"))
+        with self.assertRaises(self.e2e.BadMessage):
+            self.e2e.Box(s).open(b"push:" + d.encode(), env)                           # 不是会话 / 主密钥那把
+        # 测试通知：中继报回推送服务的状态
+        def transport(x):
+            self.sent.append(x)
+            h, _ = self.relay_mod.parse(x)
+            if h.get("ctl") == "push":
+                self.R._on_frame(self.relay_mod.frame({"ctl": "push-result", "id": h["id"],
+                                                       "results": [{"d": d, "status": 201, "detail": ""}]}))
+        self.R.transport = transport
+        r = self.R.push_test(d)
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["results"][0]["status"], r["results"][0]["name"]), (201, "测试手机"))
+        # 在线面板的提醒 → 网页推送（这里没设 Bark）
+        self.L.web = self.R
+        self.assertTrue(self.L.phone_ready() and self.L.snapshot()["phone_ready"])
+        n = len(self.sent)
+        self.L._push("Codex 完成了", "乙项目", "乙项目", "active", "on", 600, "done", "/#/")
+        for t in threading.enumerate():
+            if t is not threading.current_thread() and t.daemon:
+                t.join(2)
+        pushes = [self.relay_mod.parse(x)[0] for x in self.sent[n:]]
+        self.assertEqual([(p["ctl"], p["urgency"]) for p in pushes], [("push", "normal")])
+        self.R._on_frame(self.relay_mod.frame({"ctl": "push-devs", "push": []}))      # 设备关了通知
+        self.assertFalse(self.L.phone_ready())
+
+    def test_pair_needs_online_and_password(self):
+        self.R.state = "error"
+        with self.assertRaises(RuntimeError):
+            self.R.pair()
+        self.R.state = "online"
+        self.relay_mod._save(self.relay_mod.CFG, {"url": "https://hub.example.com", "mac_token": "t", "enabled": True})
+        with self.assertRaises(RuntimeError):
+            self.R.pair()
+
+
+class RelayBuild(unittest.TestCase):
+    def test_build(self):
+        """远程网页打包：中台网页原样带上（不带配对面板），index 只加载外壳，sw 有版本号，没有写在标签里的事件代码。"""
+        import re
+        from hubcore import relay_build
+        out = Path(tempfile.mkdtemp(dir=BASE)) / "dist"
+        r = relay_build.build(out)
+        html = (out / "index.html").read_text()
+        self.assertIn('src="/remote.js"', html)
+        self.assertNotIn('src="/app.js"', html)
+        self.assertIn("/hub/live.js", html)
+        self.assertTrue((out / "hub" / "items.js").exists() and not (out / "hub" / "devices.js").exists())
+        sw = (out / "sw.js").read_text()
+        self.assertIn(r["version"], sw)
+        self.assertNotIn("__SHELL__", sw)
+        for f in (out / "hub").glob("*.js"):
+            self.assertIsNone(re.search(r'\son(click|error|load)="', f.read_text()), f.name)
+        self.assertIn('addEventListener("push"', sw)
+
+    def test_webpush_crypto(self):
+        """中继的网页推送加密：和 RFC 8291 的例子逐字节一致、收方解得开、VAPID 签名验得过、只发给几家推送服务。"""
+        import shutil
+        import subprocess
+        if not shutil.which("node"):
+            self.skipTest("本机没有 node")
+        r = subprocess.run(["node", str(HERE / "webpush_check.mjs")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"rfc": True, "roundtrip": True, "vapid": True, "hosts": True},
+                         r.stderr)
+
+
+def fake_call(prompt):
+    assert "不该入库" not in prompt and "不入库" not in prompt     # 工具输出、思考不外发
+    return ({"title": "假摘要标题", "topic": "假主题", "points": ["独特摘要词甲乙丙"], "decisions": ["定了假决定"],
+             "outputs": [], "todo": ["待办一"]}, {"promptTokenCount": len(prompt), "candidatesTokenCount": 10})
+
+
+class SummaryProvider(unittest.TestCase):
+    """摘要提供方（开源版，2026-12-06）：没配置 = 关闭；插件；openai 兼容接口必须写模型名。不碰任何订阅。"""
+    def setUp(self):
+        from hubcore import config, summarize
+        self.cfg, self.S = config.HUB_HOME / "config.json", summarize
+        self.cfg.parent.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        if self.cfg.exists():
+            self.cfg.unlink()
+
+    def test_off_by_default(self):
+        if self.cfg.exists():
+            self.cfg.unlink()
+        self.assertFalse(self.S.enabled())
+        with self.assertRaisesRegex(RuntimeError, "关闭"):
+            self.S.provider_call("x")
+
+    def test_plugin_and_openai_model(self):
+        plug = Path(tempfile.mkdtemp(dir=BASE)) / "p.py"
+        plug.write_text("def call(prompt, system, schema):\n    return {'title': prompt[:5], 'topic': '', 'points': [], 'decisions': [], 'outputs': [], 'todo': []}, {'n': 1}\n")
+        self.cfg.write_text(json.dumps({"summary": {"provider": "plugin", "plugin": str(plug)}}))
+        self.assertTrue(self.S.enabled())
+        data, usage = self.S.provider_call("你好世界，测试")
+        self.assertEqual((data["title"], usage), ("你好世界，", {"n": 1}))
+        self.cfg.write_text(json.dumps({"summary": {"provider": "openai", "api_key_env": "NOPE"}}))
+        with self.assertRaisesRegex(RuntimeError, "model"):
+            self.S.provider_call("x")
+
+
+class Summ(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from hubcore import summarize
+        cls.sm = summarize
+        cls.db = hdb.connect()
+        indexer.scan(cls.db)
+
+    def test_1_due_and_write(self):
+        due = self.sm.due(self.db)
+        self.assertIn("claude:c1", due)
+        r = self.sm.summarize_one(self.db, "claude:c1", call=fake_call)
+        self.assertEqual(r["output_tokens"], 10)
+        f = P["a"] / ".hub" / "sessions" / "claude-c1.md"
+        self.assertTrue(f.exists())
+        self.assertEqual(self.sm.read_front(f)["key"], "claude:c1")
+        self.assertIn("## 决定", f.read_text())
+        self.assertNotIn("claude:c1", self.sm.due(self.db))                 # 写过、没变化就不重写
+        self.assertEqual({h["key"] for h in indexer.search(self.db, "独特摘要词")}, {"claude:c1"})
+        self.assertEqual({h["key"] for h in indexer.search(self.db, "甲乙")}, {"claude:c1"})
+        s = indexer.session(self.db, "claude:c1")
+        self.assertEqual(s["summary"]["title"], "假摘要标题")
+        self.assertFalse(s["summary"]["stale"])
+        # 手机「看最新」：start 为负数 = 最后这么多条
+        full = indexer.session(self.db, "claude:c1")["messages"]
+        tail = indexer.session(self.db, "claude:c1", -2)["messages"]
+        self.assertEqual([m["seq"] for m in tail], [m["seq"] for m in full[-2:]])
+        self.assertEqual(len(indexer.session(self.db, "claude:c1", -999)["messages"]), len(full))   # 比总数多：从头给
+
+    def test_2_non_project_goes_to_hub_home(self):
+        self.sm.summarize_one(self.db, "claude:c2", call=fake_call)          # 临时目录里的会话
+        path, ok = self.sm.target(self.db, "claude:c2")
+        self.assertTrue(ok and str(path).startswith(ENV["HUB_HOME"]) and path.exists())
+
+    def test_3_rebuild_recovers_from_file(self):
+        self.db.execute("delete from summaries")
+        indexer.scan(self.db, full=True)
+        self.assertNotIn("claude:c1", self.sm.due(self.db))                  # 从项目里的摘要文件认回来
+        self.assertEqual({h["key"] for h in indexer.search(self.db, "独特摘要词")} >= {"claude:c1"}, True)
+
+    def test_4_summarize_only_once(self):
+        fixtures._jl(P["claude_c1"], [fixtures.claude_user(f"补充第{i}条", str(P["a"]), f"2026-11-20T06:0{i}:00Z") for i in range(4)])
+        indexer.scan(self.db)
+        self.assertNotIn("claude:c1", self.sm.due(self.db))                  # 会话又长了也不自动重写
+        self.assertNotIn("claude:c1", self.sm.due(self.db, force_keys={"claude:c1"}))   # 结束钩子点名也不重写
+        self.assertTrue(indexer.session(self.db, "claude:c1")["summary"]["stale"])      # 只标「会话之后有更新」
+        fixtures._jl(P["claude_c1"], [fixtures.claude_user(f"续聊第{i}条", str(P["a"]), f"2026-11-20T07:0{i}:00Z") for i in range(2)])
+        indexer.scan(self.db)                                                # 续聊满 6 条
+        later = datetime.datetime(2026, 11, 20, 7, 30, tzinfo=datetime.timezone.utc)
+        self.assertNotIn("claude:c1", self.sm.due(self.db, now=later))       # 还没闲置满 2 小时
+        self.assertNotIn("claude:c1", self.sm.due(self.db, now=later, force_keys={"claude:c1"}))
+        self.assertIn("claude:c1", self.sm.due(self.db))                     # 闲下来了：重写一次
+        self.sm.summarize_one(self.db, "claude:c1", call=fake_call)
+        self.assertNotIn("claude:c1", self.sm.due(self.db))                  # 重写后不再重复
+        self.db.execute("delete from summaries where key='claude:c1'")
+        self.assertNotIn("claude:c1", self.sm.due(self.db))                  # 索引重建：文件里有摘要就认回
+
+    def test_5_switch_off(self):
+        pid = proj_of(self.db, "claude:c1")["id"]
+        self.sm.set_switch(self.db, pid, False)
+        self.assertFalse(self.sm.switch_state(self.db, pid))
+        self.assertFalse(set(self.sm.due(self.db)) & {"claude:c1", "codex:t2", "antigravity:g1"})
+        self.assertIsNone(self.sm.summarize_one(self.db, "codex:t2", call=fake_call))
+        self.sm.set_switch(self.db, pid, True)
+        self.sm.set_switch(self.db, "bucket:tmp", False)
+        self.assertFalse(self.sm.switch_state(self.db, "bucket:tmp"))
+        self.sm.set_switch(self.db, "bucket:tmp", True)
+
+    def test_6_hook_registers_silently(self):
+        import subprocess
+        c = P["home"] / "Projects" / "丙项目" / "deep"
+        c.mkdir(parents=True)
+        (c.parent / "AGENTS.md").write_text("# 丙\n", encoding="utf-8")
+        env = dict(os.environ, HUB_PORT="9")                                  # 服务没开也要静默成功
+        r = subprocess.run([sys.executable, str(HERE.parent / "lib" / "hub_cli.py"), "hook"],
+                           input=json.dumps({"session_id": "zz", "cwd": str(c), "hook_event_name": "SessionStart"}),
+                           capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertTrue((c.parent / ".hub" / "project.json").exists())
+        r = subprocess.run([sys.executable, str(HERE.parent / "lib" / "hub_cli.py"), "hook"], input="不是 json",
+                           capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(r.returncode, 0)
+
+    def test_7_server_summarize(self):
+        from http.server import ThreadingHTTPServer
+        hub = server.Hub(Path(ENV["HUB_HOME"]) / "server2.db", scan_interval=0, call=fake_call)
+        hub.scan()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(hub, 0))
+        port = srv.server_address[1]
+        srv.RequestHandlerClass = server.make_handler(hub, port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/summarize", data=json.dumps({"key": "codex:t2"}).encode(),
+                                         headers={"X-Hub": "1", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertIn("prompt_tokens", json.loads(r.read()))
+            hub.poke("claude:c1")                                            # 已有摘要：点名也不重写
+            self.assertEqual(hub.summarize_due(only_forced=True)["done"], 0)
+            hub.poke("antigravity:g1")                                       # 还没摘要：结束即写，不等闲置
+            self.assertEqual(hub.summarize_due(only_forced=True)["done"], 1)
+        finally:
+            srv.shutdown()
+
+
+class Items(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from hubcore import items as hi
+        cls.hi = hi
+        cls.db = hdb.connect()
+        indexer.scan(cls.db)
+        cls.pid = proj_of(cls.db, "claude:c1")["id"]
+
+    def cli(self, *args, cwd=None):
+        import subprocess
+        return subprocess.run([sys.executable, str(HERE.parent / "lib" / "hub_cli.py"), *args], cwd=cwd or str(P["a"]),
+                              capture_output=True, text=True, env=dict(os.environ, HUB_PORT="9", CLAUDECODE="1"), timeout=20)
+
+    def items(self):
+        indexer.scan(self.db)
+        return {i["path"]: i for i in self.hi.q_project(self.db, self.pid)}
+
+    def test_1_discover(self):
+        its = self.items()
+        self.assertEqual(its["deliverables/S5_造型"]["kind"], "gallery")
+        self.assertEqual(len(its["deliverables/S5_造型"]["files"]), 2)
+        self.assertEqual(its["deliverables/S8_图册.pdf"]["kind"], "pdf")
+        self.assertEqual(its["massing/审阅/生图台/index.html"]["kind"], "html")
+        self.assertFalse(any("node_modules" in k for k in its))
+        self.assertIsNone(its["deliverables/S8_图册.pdf"]["status"])            # 自动发现的不算待审
+        self.assertFalse((P["a"] / ".hub" / "items").exists())                    # 不落文件
+
+    def test_2_add_comment_reply(self):
+        r = self.cli("add", "deliverables/S8_图册.pdf", "--title", "报批图册第一版", "--note", "请看消防")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        iid = r.stdout.split()[1]
+        indexer.scan(self.db)
+        rec = self.hi.q_recent(self.db)
+        self.assertEqual(rec[0]["id"], iid)                                      # 最近交付排第一
+        self.assertEqual(rec[0]["note"], "请看消防")
+        self.assertTrue(all(x["delivered"] for x in rec))
+        root, raw = self.hi.get_raw(self.db, self.pid, iid)
+        self.assertEqual(raw["source"], "Claude")
+        self.hi.comment(root, raw, "疏散距离再核一下", anchor="第 3 页")
+        indexer.scan(self.db)
+        notes = self.hi.q_inbox(self.db, self.pid)["notes"]
+        self.assertEqual([n["text"] for n in notes], ["疏散距离再核一下"])
+        out = self.cli("inbox").stdout
+        self.assertIn("疏散距离再核一下", out)
+        self.assertIn("第 3 页", out)
+        r = self.cli("reply", iid, notes[0]["id"], "已核，加了一部楼梯")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        indexer.scan(self.db)
+        self.assertEqual(self.hi.q_inbox(self.db, self.pid)["notes"], [])
+        q = self.hi.q_item(self.db, self.pid, iid)
+        self.assertTrue(q["notes"][0]["done"])
+        self.assertEqual(q["notes"][0]["replies"][0]["by"], "Claude")
+
+    def test_3_status_on_watched(self):
+        its = self.items()
+        g = its["deliverables/S5_造型"]
+        root, raw = self.hi.get_raw(self.db, self.pid, g["id"])
+        self.hi.set_status(root, raw, "approved")
+        self.assertTrue((P["a"] / ".hub" / "items" / (g["id"] + ".json")).exists())
+        self.assertEqual(self.items()["deliverables/S5_造型"]["status"], "approved")
+        self.assertEqual(len(self.items()["deliverables/S5_造型"]["files"]), 2)    # 合并后图还在
+
+    def test_4_recent_and_overview(self):
+        self.assertTrue(all(x["delivered"] for x in self.hi.q_recent(self.db)))
+        mixed = self.hi.q_recent(self.db, self.pid, 20, delivered_only=False)
+        self.assertGreater(len(mixed), len(self.hi.q_recent(self.db, self.pid)))  # 不够时用自动发现的补
+        ov = indexer.overview(self.db)
+        pa = [p for p in ov["projects"] if p["id"] == self.pid][0]
+        self.assertTrue(pa["thumbs"] and pa["thumbs"][0]["rel"].endswith(".png"))
+        self.assertTrue(pa["latest"])
+        self.assertEqual(pa["items"]["delivered"], 1)
+        self.assertIn("recent", indexer.project(self.db, self.pid))
+
+    def test_5_add_outside_project_rejected(self):
+        r = self.cli("add", str(P["tmp"]))
+        self.assertNotEqual(r.returncode, 0)
+        # 配置目录（~/.agents 等）里即使有 AGENTS.md、旧的 .hub/project.json，也不当项目：拒绝，不给死链接
+        from hubcore import config
+        cfg = config.CONFIG_DIRS[0] / "skills" / "x"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (config.CONFIG_DIRS[0] / "AGENTS.md").write_text("# 全局规则")
+        (cfg / "icon.png").write_bytes(b"\x89PNG")
+        r = self.cli("add", str(cfg / "icon.png"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("技能与配置", r.stderr)
+        self.assertFalse((config.CONFIG_DIRS[0] / ".hub" / "items").exists())
+
+    def test_6_file_server(self):
+        from http.server import ThreadingHTTPServer
+        hub = server.Hub(Path(ENV["HUB_HOME"]) / "index.db", scan_interval=0)
+        hub.scan()
+        fs = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        port = fs.server_address[1]
+        fs.RequestHandlerClass = server.make_file_handler(hub, port)
+        threading.Thread(target=fs.serve_forever, daemon=True).start()
+
+        def get(path, host=None, headers=None):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Host": host or f"127.0.0.1:{port}", **(headers or {})})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.read(), dict(r.headers)
+            except urllib.error.HTTPError as e:
+                return e.code, b"", {}
+        try:
+            q = urllib.parse.quote
+            code, body, h = get(f"/{self.pid}/{q('massing/审阅/生图台/index.html')}")
+            self.assertEqual(code, 200)
+            self.assertIn("生图台", body.decode())
+            self.assertEqual(h["Access-Control-Allow-Origin"], f"http://127.0.0.1:{port - 1}")
+            self.assertEqual(get(f"/{self.pid}/../{q('乙文件夹')}/x")[0], 404)
+            self.assertEqual(get(f"/{self.pid}/%2E%2E/%2E%2E/x")[0], 404)
+            self.assertEqual(get(f"/pending:{q(str(P['b']))}/x")[0], 404)
+            self.assertEqual(get(f"/{self.pid}/secret.txt", host="evil:1")[0], 403)
+            code, body, h = get(f"/{self.pid}/{q('deliverables/S8_图册.pdf')}", headers={"Range": "bytes=0-3"})
+            self.assertEqual((code, body), (206, b"%PDF"))
+        finally:
+            fs.shutdown()
+
+    def test_7_folder_audio_redeliver(self):
+        d = P["a"] / "4-决赛" / "现场物料"
+        (d / "计时").mkdir(parents=True)
+        (d / "议程.docx").write_bytes(b"x")
+        (d / "海报.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        (d / "计时" / "铃声.wav").write_bytes(b"RIFF")
+        (d / ".DS_Store").write_bytes(b"")
+        r = self.cli("add", str(d))                                               # 混合内容的文件夹 → 文件夹成果
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("已登记"), r.stdout)
+        iid = r.stdout.split()[1]
+        it = self.items()["4-决赛/现场物料"]
+        self.assertEqual((it["id"], it["kind"], it["title"], it["n_files"]), (iid, "folder", "现场物料", 3))
+        self.assertEqual({e["rel"].split("/")[-1]: e["kind"] for e in it["entries"]},
+                         {"议程.docx": "file", "海报.pdf": "pdf", "铃声.wav": "audio"})
+        r = self.cli("add", str(d), "--note", "补了铃声")                         # 再交付：更新原来那条
+        self.assertTrue(r.stdout.startswith("已更新（第2次交付）"), r.stdout)
+        self.assertEqual(r.stdout.split()[1], iid)
+        it = self.items()["4-决赛/现场物料"]
+        self.assertEqual((it["deliveries"], it["note"], it["title"]), (2, "补了铃声", "现场物料"))
+        self.assertEqual(sum(1 for x in self.hi.q_project(self.db, self.pid) if x.get("path") == "4-决赛/现场物料"), 1)
+
+        r = self.cli("add", str(d / "计时" / "铃声.wav"))                          # 单个音频
+        self.assertIn("· audio ·", r.stdout)
+        self.assertNotEqual(self.cli("add", str(P["a"])).returncode, 0)          # 整个项目不能当成果
+
+        g = P["a"] / "4-决赛" / "只有图"                                          # 全是图 → 图集
+        g.mkdir()
+        for n in ("1.png", "2.png"):
+            (g / n).write_bytes(b"\x89PNG")
+        self.assertIn("· gallery ·", self.cli("add", str(g)).stdout)
+
+        # 旧版数据：文件夹被记成 file、同一个文件夹登记了三次 → 认成文件夹，只显示最新一条
+        old = P["a"] / "4-决赛" / "旧物料"
+        old.mkdir()
+        (old / "清单.xlsx").write_bytes(b"x")
+        for n, t in enumerate(("2026-12-01T06:00:00+00:00", "2026-12-01T07:00:00+00:00", "2026-12-01T08:00:00+00:00")):
+            self.hi.write_item(P["a"], {"id": f"old{n}", "kind": "file", "title": "旧物料", "path": "4-决赛/旧物料",
+                                        "files": ["4-决赛/旧物料"], "source": "Claude", "status": None, "created": t, "updated": t})
+        indexer.scan(self.db)
+        olds = [x for x in self.hi.q_project(self.db, self.pid) if x.get("path") == "4-决赛/旧物料"]
+        self.assertEqual([(x["id"], x["kind"], x["n_files"]) for x in olds], [("old2", "folder", 1)])
+        self.assertEqual(self.hi.first_image({"kind": "folder", "entries": [{"rel": "a.pdf", "kind": "pdf"}, {"rel": "b.png", "kind": "image"}]}), "b.png")
+        r = self.cli("add", str(old))                                             # 再交付时顺手清掉旧的重复登记
+        self.assertEqual(r.stdout.split()[1], "old2")
+        self.assertEqual(sorted(p.stem for p in (P["a"] / ".hub" / "items").glob("old*.json")), ["old2"])
+
+
+class NewProject(unittest.TestCase):
+    """新建项目、上传、开会话的接口：位置限制、远程只能选列出的位置、没会话也列出、分块上传、同名不覆盖。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from http.server import ThreadingHTTPServer
+        cls.hub = server.Hub(Path(ENV["HUB_HOME"]) / "np.db", scan_interval=0)
+        cls.hub.scan()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        cls.port = cls.srv.server_address[1]
+        cls.srv.RequestHandlerClass = server.make_handler(cls.hub, cls.port)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def req(self, path, body=None, remote=False, raw=None):
+        h = {"Host": f"127.0.0.1:{self.port}", "X-Hub": "1", **({"X-Hub-Remote": "1"} if remote else {})}
+        data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=h)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_new_upload(self):
+        from hubcore import config, relay, projects as hpj
+        pr = str(config.PROJECTS_ROOT)
+        code, r = self.req("/api/project/parents", remote=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(r["parents"][0]["path"], pr)
+        self.assertFalse(r["local"])
+        self.assertTrue(self.req("/api/project/parents")[1]["local"])
+        # 拒绝：受保护位置、套在项目里、远程选没列出的位置、名字带斜杠后为空、已存在
+        self.assertEqual(self.req("/api/project/new", {"parent": str(config.HOME / "Documents"), "name": "x"})[0], 400)
+        self.assertEqual(self.req("/api/project/new", {"parent": str(P["a"]), "name": "x"})[0], 400)
+        odd = config.HOME / "别处"
+        odd.mkdir(exist_ok=True)
+        self.assertEqual(self.req("/api/project/new", {"parent": str(odd), "name": "x"}, remote=True)[0], 400)
+        self.assertEqual(self.req("/api/project/new", {"parent": pr, "name": "//"})[0], 400)
+        code, r = self.req("/api/project/new", {"parent": pr, "name": "新项目甲", "desc": "测试用"}, remote=True)
+        self.assertEqual(code, 200, r)
+        root, pid = r["root"], r["id"]
+        try:
+            self.assertTrue(os.path.isdir(os.path.join(root, "input")))
+            self.assertIn("测试用", open(os.path.join(root, "AGENTS.md"), encoding="utf-8").read())
+            self.assertEqual(self.req("/api/project/new", {"parent": pr, "name": "新项目甲"})[0], 400)      # 已存在
+            ov = self.hub.query(indexer.overview)
+            self.assertIn(pid, [p["id"] for p in ov["projects"] if p["kind"] == "project"])            # 没会话也列出
+            # 本机可以建在别处（访达选的），远程不行
+            code, r2 = self.req("/api/project/new", {"parent": str(odd), "name": "乙"})
+            self.assertEqual(code, 200, r2)
+            # 分块上传：两块拼成一个文件，同名再传一次变「 (2)」；顺序错了拒绝；超大拒绝
+            body = b"x" * 700 + b"y" * 300
+            for up in ("upAAAA01", "upAAAA02"):
+                c1, a = self.req(f"/api/upload?pid={pid}&name=a.txt&up={up}&off=0&total=1000", raw=body[:700], remote=True)
+                self.assertEqual((c1, a["done"]), (200, False))
+                c2, b = self.req(f"/api/upload?pid={pid}&name=a.txt&up={up}&off=700&total=1000", raw=body[700:], remote=True)
+                self.assertTrue(b["done"])
+            self.assertEqual(b["rel"], "input/a (2).txt")
+            self.assertEqual(open(os.path.join(root, "input", "a.txt"), "rb").read(), body)
+            self.assertEqual(self.req(f"/api/upload?pid={pid}&name=b.txt&up=upBBBB01&off=5&total=10", raw=b"12345")[0], 400)
+            self.assertEqual(self.req(f"/api/upload?pid={pid}&name=c.txt&up=upCCCC01&off=0&total={300 << 20}", raw=b"1")[0], 400)
+            self.assertEqual(self.req(f"/api/upload?pid={pid}&name=..%2F..%2Fx.txt&up=upDDDD01&off=0&total=1", raw=b"1")[1].get("rel"), "input/x.txt")
+            self.assertEqual(self.req("/api/upload?pid=quick&name=a&up=upEEEE01&off=0&total=1", raw=b"1")[0], 400)   # 随手问不收
+            self.assertEqual(self.req("/api/project/pick", {}, remote=True)[0], 403)
+            self.assertTrue(relay.allowed("POST", "/api/upload?pid=x&off=0"))
+            self.assertTrue(relay.allowed("POST", "/api/project/new"))
+            self.assertFalse(relay.allowed("POST", "/api/project/pick"))
+            self.assertEqual(self.req("/api/project/session", {"pid": "quick", "agent": "claude"})[0], 400)
+        finally:
+            s = hpj.load_settings()
+            s["made_projects"] = []
+            hpj.save_settings(s)
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(odd, ignore_errors=True)
+            self.hub.scan()
+
+
+class RemoveProject(unittest.TestCase):
+    """从中台移除：会话不删、归「已移除项目」、可撤销；移到废纸篓只在本机、要输对项目名、不删要紧位置。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from http.server import ThreadingHTTPServer
+        cls.hub = server.Hub(Path(ENV["HUB_HOME"]) / "rm.db", scan_interval=0)
+        cls.hub.scan()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        cls.port = cls.srv.server_address[1]
+        cls.srv.RequestHandlerClass = server.make_handler(cls.hub, cls.port)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    req = NewProject.req
+
+    def test_remove_restore_trash(self):
+        from hubcore import config, create, projects as hpj
+        ov = lambda: {p["id"]: p for p in self.hub.query(indexer.overview)["projects"]}
+        pa = proj_of(self.hub.db, "claude:c1")
+        self.assertEqual(self.req("/api/project/remove", {"id": "quick"})[0], 400)          # 只有正式项目
+        # 移除（不删文件夹）：项目没了，会话归「已移除项目」，文件夹还在
+        code, info = self.req("/api/project/remove-info", {"id": pa["id"]}, remote=True)
+        self.assertEqual((code, info["exists"], info["can_trash"]), (200, True, False))       # 远程不给删文件夹
+        self.assertEqual(self.req("/api/project/remove", {"id": pa["id"], "trash": True, "confirm": pa["name"]}, remote=True)[0], 403)
+        self.assertEqual(self.req("/api/project/remove", {"id": pa["id"]}, remote=True)[0], 200)
+        o = ov()
+        self.assertNotIn(pa["id"], o)
+        self.assertTrue(o["bucket:removed"]["total"] >= 1)
+        self.assertTrue(os.path.isdir(pa["root"]))
+        r = self.hub.query(indexer.project, "bucket:removed")
+        self.assertEqual([x["id"] for x in r["removed"]], [pa["id"]])
+        self.assertEqual(self.req("/api/project/restore", {"id": pa["id"]})[0], 200)          # 撤销：回来了
+        self.assertIn(pa["id"], ov())
+        # 移到废纸篓：要输对名字；测试里换成直接删，免得进真的废纸篓
+        code, r = self.req("/api/project/new", {"parent": str(config.PROJECTS_ROOT), "name": "要删的试验"})
+        root, pid = r["root"], r["id"]
+        real = create.trash
+        create.trash = lambda path: (create.trash_refuse(path) and (_ for _ in ()).throw(create.Refuse("x"))) or shutil.rmtree(path)
+        try:
+            self.assertTrue(self.req("/api/project/remove-info", {"id": pid})[1]["can_trash"])
+            self.assertEqual(self.req("/api/project/remove", {"id": pid, "trash": True, "confirm": "不对"})[0], 400)
+            self.assertTrue(os.path.isdir(root))
+            self.assertEqual(self.req("/api/project/remove", {"id": pid, "trash": True, "confirm": "要删的试验"})[0], 200)
+            self.assertFalse(os.path.exists(root))
+            self.assertNotIn(pid, ov())
+        finally:
+            create.trash = real
+            s = hpj.load_settings(); s["removed_projects"] = {}; s["made_projects"] = []; hpj.save_settings(s)
+            self.hub.scan()
+        # 要紧位置不给整个删
+        for p in (config.PROJECTS_ROOT, config.HOME, config.HOME / ".agents", config.QUICK_DIR):
+            p.mkdir(parents=True, exist_ok=True)
+            self.assertTrue(create.trash_refuse(str(p)), p)
+        self.assertTrue(relay_allowed("POST", "/api/project/remove"))
+
+
+def relay_allowed(m, p):
+    from hubcore import relay
+    return relay.allowed(m, p)
+
+
+class Covers(unittest.TestCase):
+    """卡片封面：小 JPEG、地址带版本（源文件一改就换）、没了的成果封面会被清掉、远程白名单放行。"""
+
+    def test_cover_versions_and_prune(self):
+        from hubcore import items as hi, thumbs, relay
+        db = hdb.connect()
+        indexer.scan(db)
+        pid = proj_of(db, "claude:c1")["id"]
+        its = {i["path"]: i for i in hi.q_project(db, pid)}
+        g = its["deliverables/S5_造型"]
+        self.assertTrue(g["cov"] and g["cov"].startswith("c"))
+        root = proj_of(db, "claude:c1")["root"]
+        data, ct = thumbs.cover(root, pid, g)
+        self.assertEqual((ct, data[:2]), ("image/jpeg", b"\xff\xd8"))
+        first = os.path.join(root, hi.first_image(g))
+        os.utime(first, (time.time() + 5, time.time() + 5))
+        g2 = {i["path"]: i for i in hi.q_project(db, pid)}["deliverables/S5_造型"]
+        self.assertNotEqual(g2["cov"], g["cov"])                                  # 源文件改了，地址跟着变
+        thumbs.cover(root, pid, g2)
+        self.assertEqual(len(list((thumbs.THUMB_DIR / pid).glob(g["id"] + "-*.jpg"))), 1)   # 旧版本删掉
+        self.assertIsNone(its["deliverables/S8_图册.pdf"]["cov"])                  # 还没出封面的 PDF 不给地址
+        ov = [p for p in indexer.overview(db)["projects"] if p["id"] == pid][0]
+        self.assertTrue(any(t.get("v") for t in ov["thumbs"]))
+        orphan = thumbs.THUMB_DIR / pid / "gone123-c1.jpg"
+        orphan.write_bytes(b"x")
+        thumbs.prune(db)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(list((thumbs.THUMB_DIR / pid).glob(g["id"] + "-*.jpg")))
+        self.assertTrue(relay.allowed("GET", f"/api/cover/{pid}/{g['id']}?v=c1"))
+        self.assertFalse(relay.allowed("POST", f"/api/cover/{pid}/{g['id']}"))
+        old = relay.PREVIEW_DIR / "old.jpg"
+        relay.PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        old.write_bytes(b"x")
+        os.utime(old, (time.time() - 40 * 86400,) * 2)
+        relay.prune_previews()
+        self.assertFalse(old.exists())
+
+
+class AgConversationDb(unittest.TestCase):
+    """Antigravity 新版对话库 conversations/<编号>.db：搜索索引缺失时也能读出正文。全是假数据。"""
+
+    @staticmethod
+    def _pb(*fields):
+        def vint(n):
+            out = bytearray()
+            while True:
+                b, n = n & 0x7f, n >> 7
+                out.append(b | (0x80 if n else 0))
+                if not n:
+                    return bytes(out)
+        out = b""
+        for f, v in fields:
+            if isinstance(v, int):
+                out += vint(f << 3) + vint(v)
+            else:
+                v = v.encode() if isinstance(v, str) else v
+                out += vint(f << 3 | 2) + vint(len(v)) + v
+        return out
+
+    def test_reads_steps_without_fts(self):
+        import sqlite3
+        from hubcore.sources import antigravity
+        pb = self._pb
+        d = BASE / "agdb"
+        (d / "conversations").mkdir(parents=True)
+        meta = lambda sec: (5, pb((1, pb((1, sec)))))
+        steps = [
+            (14, pb((1, 14), meta(1764316630), (19, pb((3, pb((1, "画一个停车场布置"))))))),
+            (15, pb((1, 15), meta(1764316640), (20, pb((3, "不该入库的思考"), (1, "先排车位。"))))),
+            (132, pb((1, 132), (20, pb((1, "工具步骤不入库"))))),
+            (15, pb((1, 15), (20, pb((7, pb((1, "run"), (3, "{}"))), (1, "共 120 个车位。"))))),
+            (14, pb((1, 14), (19, pb((3, pb((1, "加无障碍车位"))))))),
+        ]
+        db = sqlite3.connect(d / "conversations" / "g9.db")
+        db.execute("create table steps(idx integer primary key, step_type int, step_payload blob)")
+        db.executemany("insert into steps values(?,?,?)", [(i, t, p) for i, (t, p) in enumerate(steps)])
+        db.commit()
+        db.close()
+        rows = antigravity.conversation_db_rows([d], "g9", "T")
+        self.assertEqual([(r[0], r[2]) for r in rows], [
+            ("user", "画一个停车场布置"), ("assistant", "先排车位。\n\n共 120 个车位。"), ("user", "加无障碍车位")])
+        self.assertTrue(rows[0][1].startswith("2025-11-28T"))
+        self.assertEqual(rows[2][1], "T")
+        self.assertEqual(antigravity.conversation_db_rows([d], "没有", "T"), [])
+
+
+class EmptySummaryRetry(unittest.TestCase):
+    """内容太少时记的空摘要不算写过：正文后来读出来（消息数变了）就重新排队。"""
+
+    def test_retry_after_content_appears(self):
+        from hubcore import summarize as sm
+        db = hdb.connect()
+        key = "antigravity:retry1"
+        hdb.upsert_session(db, {
+            "key": key, "agent": "antigravity", "sid": "retry1", "cwd": None, "project_id": "bucket:retry-test",
+            "title": "空摘要重试", "started": None, "updated": "2026-01-01T00:00:00Z", "n_user": 1, "n_msgs": 2,
+            "resume": None, "archived": 0, "sig": "x", "state": None})
+        db.commit()
+        s = db.execute("select updated, n_msgs from sessions where key=?", (key,)).fetchone()
+        sm._store(db, key, {"updated": s["updated"], "n_msgs": s["n_msgs"]}, BASE / "x.md", None)
+        db.commit()
+        self.assertNotIn(key, sm.due(db))                       # 消息数没变：不重排
+        sm._store(db, key, {"updated": s["updated"], "n_msgs": (s["n_msgs"] or 0) + 100}, BASE / "x.md", None)
+        db.commit()
+        self.assertIn(key, sm.due(db))                          # 空记录 + 消息数变了：重排
+        sm._store(db, key, {"updated": s["updated"], "n_msgs": 1}, BASE / "x.md", {"title": "t"})
+        db.commit()
+        self.assertNotIn(key, sm.due(db))                       # 写过真摘要：消息数再变也不重写
+        db.execute("delete from summaries where key=?", (key,))
+        db.execute("delete from sessions where key=?", (key,))
+        db.commit()
+
+
+class FakeSys:
+    """假的进程表 / Terminal / 通知。"""
+    def __init__(self):
+        self.ps, self.cwd, self.tabs, self.front, self.sel = [], {}, set(), False, ""
+        self.sent, self.jumped, self.ids, self.cleared, self.phoned = [], [], [], [], []
+        self.idle, self.locked = 0.0, False
+
+    def procs(self):
+        return list(self.ps)
+
+    def cwds(self, pids):
+        return {p: self.cwd.get(p) for p in pids}
+
+    def term(self):
+        return (self.front, self.sel, set(self.tabs))
+
+    def jump(self, tty):
+        self.jumped.append(tty)
+        return tty in self.tabs
+
+    def notify(self, title, msg, sound, show, ident=None, pid=None):
+        self.sent.append((title, msg, sound, show))
+        self.ids.append(ident)
+
+    def clear(self, idents):
+        self.cleared.extend(idents)
+
+    def presence(self):
+        return (self.idle, self.locked)
+
+    # hub run 包装（遥控）
+    wraps, screens = (), {}
+
+    def runs(self):
+        return list(self.wraps)
+
+    outs = {}          # tty → 最后一次输出时间（终端设备文件的修改时间）
+
+    def tty_out(self, tty):
+        return self.outs.get(tty)
+
+    def screen(self, tty):
+        return self.screens.get(tty)
+
+    def send(self, sock, req):
+        self.sends = getattr(self, "sends", []) + [(sock, req)]
+        return {"ok": True}
+
+
+class LiveAgents(unittest.TestCase):
+    """在线 agent：状态判定、排序、只在变化时提醒、看过算已读、缓存提醒、跳转、钩子输出。"""
+
+    def setUp(self):
+        from hubcore import live, config
+        self.live_mod, self.config = live, config
+        self.t = [1_800_000_000.0]
+        self.sys = FakeSys()
+        (Path(config.HUB_HOME) / "live.json").unlink(missing_ok=True)
+        self.L = live.Live(system=self.sys, clock=lambda: self.t[0])
+        self.sdir = Path(config.CLAUDE_SESSIONS)
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        (Path(config.SETTINGS_PATH)).parent.mkdir(parents=True, exist_ok=True)
+        live.save_settings({"live_notify": True, "live_sound": True, "live_cache_warn": True})
+        self.sys.ps = [
+            {"pid": 100, "ppid": 1, "tty": "ttys001", "comm": "zsh"},
+            {"pid": 101, "ppid": 100, "tty": "ttys001", "comm": "claude"},
+            {"pid": 102, "ppid": 101, "tty": "ttys001", "comm": "caffeinate"},
+            {"pid": 200, "ppid": 1, "tty": "ttys002", "comm": "codex"},
+            {"pid": 300, "ppid": 1, "tty": "ttys003", "comm": "agy"},
+            {"pid": 400, "ppid": 1, "tty": "??", "comm": "codex"},          # 后台守护进程：不算
+        ]
+        self.sys.cwd = {101: "/x/a", 200: "/x/b", 300: "/x/c"}
+        self.sys.tabs = {"ttys001", "ttys002", "ttys003"}
+
+    def tearDown(self):
+        for f in self.sdir.glob("*.json"):
+            f.unlink()
+        (Path(self.config.HUB_HOME) / "live.json").unlink(missing_ok=True)
+
+    def claude(self, status, at, waiting_for=None):
+        d = {"pid": 101, "sessionId": "c-live", "cwd": "/x/a", "status": status, "statusUpdatedAt": int(at * 1000)}
+        if waiting_for:
+            d["waitingFor"] = waiting_for
+        (self.sdir / "101.json").write_text(json.dumps(d))
+
+    def st(self):
+        return {e["pid"]: e for e in self.L.tick()}
+
+    def test_1_states_and_order(self):
+        now = self.t[0]
+        self.claude("waiting", now - 30)
+        self.L.event({"agent": "codex", "event": "UserPromptSubmit", "sid": "x1", "pid": 200, "cwd": "/x/b"})
+        self.L.event({"agent": "agy", "event": "Stop", "sid": "g1", "pid": 300, "fully_idle": True})
+        es = self.L.tick()
+        self.assertEqual([e["pid"] for e in es], [101, 200, 300])         # 等你 > 干活 > 空闲
+        self.assertEqual([e["state"] for e in es], ["waiting", "working", "idle"])
+        self.assertNotIn(400, [e["pid"] for e in es])
+        self.assertEqual(es[0]["key"], "claude:c-live")
+        self.assertEqual(es[1]["key"], "codex:x1")
+        self.assertTrue(all(e["jumpable"] for e in es))
+        self.assertEqual(self.sys.sent, [])                              # 第一次看到不提醒
+
+    def test_2_alert_only_on_change_and_not_when_watching(self):
+        now = self.t[0]
+        self.claude("busy", now)
+        self.st()
+        self.t[0] += 60
+        self.claude("idle", self.t[0])
+        self.assertEqual(self.st()[101]["state"], "done")
+        self.assertEqual(len(self.sys.sent), 1)
+        self.assertIn("完成", self.sys.sent[0][0])
+        self.t[0] += 5
+        self.st()
+        self.assertEqual(len(self.sys.sent), 1)                          # 状态没变不再提醒
+        # 你正看着那个标签：完成直接算已读，也不提醒
+        self.claude("busy", self.t[0]); self.st()
+        self.sys.front, self.sys.sel = True, "ttys001"
+        self.t[0] += 30
+        self.claude("idle", self.t[0])
+        self.assertEqual(self.st()[101]["state"], "idle")
+        self.assertEqual(len(self.sys.sent), 1)
+
+    def test_2a_own_dialog_is_not_waiting(self):
+        """/usage 这类自己开的对话框（waitingFor=dialog open）：不报「等你」，关掉后也不报「完成」。"""
+        jl = Path(self.config.CLAUDE_PROJECTS) / "-x-a" / "c-live.jsonl"
+        jl.parent.mkdir(parents=True, exist_ok=True)
+        last = self.t[0] - 600
+        jl.write_text(json.dumps({"type": "assistant", "timestamp": datetime.datetime.fromtimestamp(last, datetime.timezone.utc).isoformat(),
+                                  "message": {"content": [{"type": "text", "text": "x"}]}}) + "\n")
+        try:
+            self.claude("idle", last); self.st()
+            self.t[0] += 10
+            self.claude("waiting", self.t[0], "dialog open")
+            self.assertEqual(self.st()[101]["state"], "idle")
+            self.t[0] += 10
+            self.claude("idle", self.t[0])                                   # Esc 关掉
+            self.assertEqual(self.st()[101]["state"], "idle")
+            self.assertEqual(self.sys.sent, [])
+            self.t[0] += 10
+            self.claude("waiting", self.t[0], "input needed")                # 真等你回复：照常提醒
+            self.assertEqual(self.st()[101]["state"], "waiting")
+            self.assertEqual(len(self.sys.sent), 1)
+        finally:
+            jl.unlink()
+
+    def test_2b_notifications_withdrawn_when_handled(self):
+        self.claude("busy", self.t[0]); self.st()
+        self.t[0] += 10
+        self.claude("waiting", self.t[0]); self.st()
+        self.assertEqual(self.sys.ids[-1], "hub-101-waiting")
+        self.t[0] += 10
+        self.claude("busy", self.t[0]); self.st()                         # 你批准了：「等你」通知撤掉
+        self.assertIn("hub-101-waiting", self.sys.cleared)
+        self.t[0] += 10
+        self.claude("idle", self.t[0]); self.st()
+        self.assertEqual(self.sys.ids[-1], "hub-101-done")
+        self.L.jump(101); self.st()                                       # 跳过去看了：「完成」通知撤掉
+        self.assertIn("hub-101-done", self.sys.cleared)
+        self.sys.ps = [p for p in self.sys.ps if p["pid"] != 101]
+        self.st()
+        self.assertEqual(self.L.posted, {})
+
+    def test_2c_locked_screen_is_not_watching(self):
+        """标签在最前，但锁屏了 / 人走开了：照样提醒，完成不算已读。"""
+        self.sys.front, self.sys.sel = True, "ttys001"
+        self.claude("busy", self.t[0]); self.st()
+        self.sys.locked = True
+        self.t[0] += 60
+        self.claude("idle", self.t[0])
+        self.assertEqual(self.st()[101]["state"], "done")
+        self.assertIn("完成", self.sys.sent[-1][0])
+        self.sys.locked, self.sys.idle = False, 600.0                     # 解锁了但一直没碰：仍未读
+        self.t[0] += 5
+        self.assertEqual(self.st()[101]["state"], "done")
+        self.sys.idle = 1.0                                               # 回来动了鼠标：算看过
+        self.t[0] += 5
+        self.assertEqual(self.st()[101]["state"], "idle")
+        self.assertIn("hub-101-done", self.sys.cleared)                   # 通知也撤了
+
+    def test_3_jump_marks_seen(self):
+        self.claude("busy", self.t[0]); self.st()
+        self.t[0] += 10
+        self.claude("idle", self.t[0])
+        self.assertEqual(self.st()[101]["state"], "done")
+        self.assertTrue(self.L.jump(101))
+        self.assertEqual(self.sys.jumped, ["ttys001"])
+        self.assertEqual(self.st()[101]["state"], "idle")
+        self.assertFalse(self.L.jump(999))
+
+    def test_4_switches(self):
+        self.live_mod.save_settings({"live_notify": False})
+        self.L.event({"agent": "codex", "event": "UserPromptSubmit", "sid": "x2", "pid": 200}); self.st()
+        self.L.event({"agent": "codex", "event": "PermissionRequest", "sid": "x2", "pid": 200})
+        self.assertEqual(self.st()[200]["state"], "waiting")
+        self.assertEqual(self.sys.sent[-1][2:], ("Funk", False))         # 只响提示音，不弹通知
+        self.live_mod.save_settings({"live_sound": False})
+        self.L.event({"agent": "codex", "event": "PostToolUse", "sid": "x2", "pid": 200, "tool": "shell"})
+        e = self.st()[200]
+        self.assertEqual((e["state"], e["tool"]), ("working", "shell"))
+        n = len(self.sys.sent)
+        self.L.event({"agent": "codex", "event": "Stop", "sid": "x2", "pid": 200}); self.st()
+        self.assertEqual(len(self.sys.sent), n)                          # 两个开关都关：什么都不发
+        self.live_mod.save_settings({"live_notify": True, "live_sound": True})
+
+    def test_5_cache_warning_once(self):
+        self.L.event({"agent": "agy", "event": "PreInvocation", "sid": "g2", "pid": 300}); self.st()
+        self.t[0] += 5
+        self.L.event({"agent": "agy", "event": "Stop", "sid": "g2", "pid": 300, "fully_idle": True}); self.st()
+        n = len(self.sys.sent)
+        self.t[0] += 52 * 60                                             # 60 分钟缓存还剩 8 分钟
+        e = self.st()[300]
+        self.assertEqual(len(self.sys.sent), n + 1)
+        self.assertIn("缓存", self.sys.sent[-1][0])
+        self.t[0] += 60
+        self.st()
+        self.assertEqual(len(self.sys.sent), n + 1)                      # 同一次回复只提醒一次
+        self.t[0] += 3600
+        self.assertEqual(self.st()[300]["state"], "done")
+
+    def test_6_agy_quiet_guess_and_not_fully_idle(self):
+        """agy 没有「等你批准」事件：干活中、终端画面静止（转圈停了）才推断在等你。
+        2026-12-05 用户报：列了待办开始跑命令、长时间思考没吐字，都被报成「可能在等你」。"""
+        self.sys.outs = {"ttys003": self.t[0]}
+        self.L.event({"agent": "agy", "event": "Stop", "sid": "g3", "pid": 300, "fully_idle": False})
+        self.assertEqual(self.st()[300]["state"], "working")              # 后台任务还在跑：不算完成
+        self.L.event({"agent": "agy", "event": "PostInvocation", "sid": "g3", "pid": 300}); self.st()
+        for _ in range(12):                                               # 长时间思考 / 跑命令：没有钩子，但转圈一直在刷终端
+            self.t[0] += 60
+            self.sys.outs["ttys003"] = self.t[0] - 0.1
+            self.assertEqual(self.st()[300]["state"], "working")
+        self.sys.ps.append({"pid": 301, "ppid": 300, "tty": "ttys003", "comm": "python"})   # 常驻子进程不影响判断
+        self.t[0] += 10
+        self.assertEqual(self.st()[300]["state"], "working")              # 画面静止 10 秒：还不够
+        self.t[0] += 10
+        e = self.st()[300]
+        self.assertEqual((e["state"], e["guess"]), ("waiting", True))      # 停在批准框：画面不动 → 可能在等你
+        self.assertAlmostEqual(e["since"], self.t[0] - 20.1)
+        self.assertTrue(any("推断" in x[0] for x in self.sys.sent))
+        self.t[0] += 5
+        self.sys.outs["ttys003"] = self.t[0]                              # 你批准了，又开始转圈
+        self.assertEqual(self.st()[300]["state"], "working")
+        self.sys.outs = {}                                                # 读不到终端：不推断，宁可不报
+        self.t[0] += 120
+        self.assertEqual(self.st()[300]["state"], "working")
+
+    def test_6c_agy_guess_uses_inner_tty_when_wrapped(self):
+        """经 hub run 启动：看 agy 自己的内层 pty，不看外层 Terminal 标签。"""
+        self.sys.wraps = [{"inner": "ttys003", "outer": "ttys013", "pid": 9, "sock": "/x"}]
+        self.sys.outs = {"ttys003": self.t[0], "ttys013": self.t[0] - 999}
+        try:
+            self.L.event({"agent": "agy", "event": "PreInvocation", "sid": "g4", "pid": 300}); self.st()
+            self.t[0] += 60
+            self.sys.outs["ttys003"] = self.t[0]
+            e = self.st()[300]
+            self.assertEqual((e["state"], e["tty"]), ("working", "ttys013"))
+        finally:
+            self.sys.wraps = ()
+
+    def test_2d_claude_background_shell_is_done(self):
+        """status=shell：回合已答完、只是还有后台命令在跑（如预览服务）。算完成，不再一直「干活中」。"""
+        self.claude("busy", self.t[0]); self.st()
+        self.t[0] += 60
+        self.claude("shell", self.t[0])
+        e = self.st()[101]
+        self.assertEqual((e["state"], e["bg"]), ("done", True))
+        self.assertIn("完成", self.sys.sent[-1][0])
+        self.t[0] += 3600
+        self.claude("shell", self.t[0] - 3600)
+        self.L.jump(101)
+        e = self.st()[101]
+        self.assertEqual((e["state"], e["bg"]), ("idle", True))           # 看过之后：空闲，标「后台任务」
+        self.t[0] += 10
+        self.claude("idle", self.t[0])                                    # 后台命令结束：不算新的一轮完成
+        self.assertEqual(self.st()[101]["state"], "idle")
+
+    def test_6b_agy_no_hook_settings_are_not_a_turn(self):
+        """agy 发第一句话前不触发钩子：只设信任文件夹、选模型（也会写对话库）不算干活、不弹「完成」；说了话才算。"""
+        import sqlite3
+        d = self.config.ANTIGRAVITY_DIRS[0] / "conversations"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "gnew.db"
+        f.unlink(missing_ok=True)
+        db = sqlite3.connect(f)
+        db.execute("create table steps(idx integer, step_type integer, step_payload blob)")
+        db.execute("insert into steps values(0, 7, x'00')")
+        db.commit()
+        self.L.lookup = lambda key, cwd, agent: {"key": "antigravity:gnew"} if agent == "antigravity" else {}
+        touch = lambda: os.utime(f, (self.t[0], self.t[0]))
+        touch(); self.st()
+        n = len(self.sys.sent)
+        for _ in range(3):                                                # 设置期间对话库一直在改
+            self.t[0] += 10; touch()
+            self.assertEqual(self.st()[300]["state"], "idle")
+        self.t[0] += 60
+        self.assertEqual(self.st()[300]["state"], "idle")
+        self.assertEqual(len(self.sys.sent), n)                           # 没有「完成了」
+        db.execute("insert into steps values(1, 14, x'00')"); db.commit()  # 你发了第一句话
+        touch()
+        self.assertEqual(self.st()[300]["state"], "working")
+        self.t[0] += 60
+        self.assertEqual(self.st()[300]["state"], "done")
+        self.assertIn("完成", self.sys.sent[-1][0])
+        db.close()
+
+    def test_7_process_gone_and_hook_without_pid(self):
+        self.L.event({"agent": "codex", "event": "PermissionRequest", "sid": "x9", "cwd": "/x/b"})   # 钩子没找到 pid
+        self.assertEqual(self.st()[200]["state"], "waiting")              # 按工作目录对上
+        self.sys.ps = [p for p in self.sys.ps if p["pid"] != 200]
+        self.assertNotIn(200, self.st())
+        self.assertFalse(self.L.event({"agent": "agy", "event": "PreToolUse", "sid": "g"}))  # 不接 agy 的 PreToolUse
+
+    def test_7b_records_survive_restart(self):
+        self.L.event({"agent": "codex", "event": "PermissionRequest", "sid": "x7", "pid": 200}); self.st()
+        L2 = self.live_mod.Live(system=self.sys, clock=lambda: self.t[0])
+        self.assertEqual({e["pid"]: e for e in L2.tick()}[200]["state"], "waiting")   # 服务重启：钩子记录还在
+        self.sys.ps = [p for p in self.sys.ps if p["pid"] != 200]
+        L2.tick()
+        self.assertNotIn(200, self.live_mod.Live(system=self.sys).recs)              # 进程没了：记录清掉
+
+    def test_8_hook_output_never_reaches_context(self):
+        import subprocess
+        cli = str(HERE.parent / "lib" / "hub_cli.py")
+        run = lambda args, data: subprocess.run([sys.executable, cli, "hook", *args], input=json.dumps(data),
+                                                capture_output=True, text=True, timeout=20)
+        for args, want in ((["UserPromptSubmit"], ""), (["Stop"], ""),
+                           (["UserPromptSubmit", "--agent", "codex"], ""), (["PermissionRequest", "--agent", "codex"], ""),
+                           (["Stop", "--agent", "codex"], "{}"), (["PreInvocation", "--agent", "agy"], "{}"),
+                           (["Stop", "--agent", "agy"], "{}")):
+            r = run(args, {"session_id": "s", "conversationId": "c", "cwd": "/nonexistent"})
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), args)
+
+    def test_9_api(self):
+        srv, hub = server.serve(port=8796, initial_scan=False, live_interval=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            hub.live.sys = self.sys
+            hub.live.tick()
+            g = lambda p: json.loads(urllib.request.urlopen(f"http://127.0.0.1:8796{p}", timeout=5).read())
+            post = lambda p, b: urllib.request.urlopen(urllib.request.Request(
+                f"http://127.0.0.1:8796{p}", data=json.dumps(b).encode(), method="POST",
+                headers={"Content-Type": "application/json", "X-Hub": "1"}), timeout=5)
+            d = g("/api/live")
+            self.assertEqual(len(d["agents"]), 3)
+            self.assertIn("live_notify", d["settings"])
+            self.assertEqual(json.loads(post("/api/live/settings", {"live_sound": False}).read())["live_sound"], False)
+            post("/api/live/event", {"agent": "codex", "event": "PermissionRequest", "sid": "z", "pid": 200})
+            hub.live.tick()
+            self.assertEqual(g("/api/live")["agents"][0]["state"], "waiting")
+            self.assertEqual(post("/api/live/jump", {"pid": 200}).status, 200)
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8796/api/live/jump", data=b'{"pid":200}',
+                                                              method="POST"), timeout=5)            # 没有 X-Hub 头
+        finally:
+            srv.shutdown(); srv.server_close()
+            self.live_mod.save_settings({"live_sound": True})
+
+
+class Quick(unittest.TestCase):
+    """随手问：归类、不当项目、开对话的命令、接口防护。"""
+
+    def test_1_resolve_and_not_project(self):
+        from hubcore import config, projects as hp, items as hi
+        q = Path(config.QUICK_DIR) / "2026-11-30"
+        q.mkdir(parents=True, exist_ok=True)
+        (Path(config.QUICK_DIR) / "AGENTS.md").write_text("# 随手问\n", encoding="utf-8")
+        db = hdb.connect()
+        res = hp.Resolver(db)
+        self.assertEqual(res.resolve(str(q)), "quick")                    # 有 AGENTS.md 也不当项目
+        self.assertEqual(res.seen["quick"]["name"], "随手问")
+        self.assertIsNone(hi.find_root_for(str(q)))                         # hub add 找不到项目根
+        self.assertFalse((Path(config.QUICK_DIR) / ".hub").exists())
+        indexer.scan(db)
+        self.assertTrue(db.execute("select 1 from projects where id='quick' and kind='quick'").fetchone())
+
+    def test_1b_outputs_discovered(self):
+        """随手问里生成的图等：当天子文件夹和根目录的自动收进「随手问」，算交付（进最近交付），每个文件一条。"""
+        from hubcore import config, items as hi
+        q = Path(config.QUICK_DIR)
+        (q / "2026-11-30").mkdir(parents=True, exist_ok=True)
+        (q / "assets").mkdir(parents=True, exist_ok=True)
+        for rel in ("2026-11-30/logo-a.png", "2026-11-30/logo-b.png", "说明.pdf", "assets/旧图.png"):
+            (q / rel).write_bytes(b"x")
+        (q / "AGENTS.md").write_text("# 随手问\n", encoding="utf-8")
+        db = hdb.connect()
+        indexer.scan(db)
+        mine = [it for it in hi.q_recent(db, "quick", 50, True)]
+        self.assertEqual(sorted(it["path"] for it in mine), ["2026-11-30/logo-a.png", "2026-11-30/logo-b.png", "说明.pdf"])
+        self.assertTrue(all(it["project"] == "随手问" and it["delivered"] for it in mine))
+        self.assertEqual(sorted(it["title"] for it in mine), ["logo-a", "logo-b", "说明"])
+        self.assertIn("2026-11-30/logo-a.png", [it["path"] for it in hi.q_recent(db, None, 200, True)])   # 全局最近交付里也有
+        it = next(x for x in mine if x["path"] == "说明.pdf")
+        self.assertEqual(hi.q_item(db, "quick", it["id"])["item"]["path"], "说明.pdf")
+        self.assertFalse((q / ".hub").exists())                             # 照旧不当项目、不写 .hub/
+        for rel in ("2026-11-30/logo-a.png", "2026-11-30/logo-b.png", "说明.pdf", "assets/旧图.png"):
+            (q / rel).unlink()
+
+    def test_2_command(self):
+        from hubcore import config
+        self.assertEqual(server.quick_command("claude", ""), "claude")
+        self.assertEqual(server.quick_command("agy", ""), "agy")
+        self.assertIsNone(server.quick_command("rm -rf /", "x"))
+        c = server.quick_command("agy", "第一行\n'引号' \"双引号\" $(echo 不该执行)")
+        self.assertTrue(c.startswith('agy -i "$(cat '))
+        f = Path(c.split("cat ", 1)[1].rsplit(")", 1)[0].strip("'"))
+        self.assertTrue(str(f).startswith(str(config.HUB_HOME)))          # 问题写在中台自己的目录，不进 temp
+        self.assertIn("$(echo 不该执行)", f.read_text(encoding="utf-8"))   # 原样当文字传，不在 shell 里展开
+        self.assertTrue(server.quick_command("codex", "你好").startswith('codex "$(cat '))
+
+    def test_3_api_rejects_unknown_agent(self):
+        srv, hub = server.serve(port=8795, initial_scan=False, live_interval=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8795/api/quick", data=b'{"agent":"bash","text":"x"}', method="POST",
+                                         headers={"Content-Type": "application/json", "X-Hub": "1"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(cm.exception.code, 400)
+            req = urllib.request.Request("http://127.0.0.1:8795/api/quick", data=b'{"agent":"claude"}', method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(req, timeout=5)                      # 没有 X-Hub 头：拒绝（防网页偷开终端）
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+class FakeWeb:
+    """假网页推送（代替 relay.Relay）：记下推了什么。"""
+    def __init__(self):
+        self.phoned, self.ready = [], True
+
+    def push_ready(self):
+        return self.ready
+
+    def push(self, title, body, pid=None, kind=None, level="active", url=None):
+        self.phoned.append((title, body, kind, level))
+
+
+class Phone(unittest.TestCase):
+    """推到手机（网页推送）：何时推、推什么；没有开通知的设备就不推；人在不在电脑前能读出来。"""
+
+    def test_1_presence(self):
+        from hubcore import presence
+        idle, locked = presence.presence()
+        self.assertIsInstance(idle, float)
+        self.assertIsInstance(presence.away(), bool)
+
+    def test_2_no_device_no_push(self):
+        from hubcore import live
+        L = live.Live(system=FakeSys(), clock=lambda: 1_800_000_000.0)
+        self.assertFalse(L.phone_ready())                                       # 没接网页推送
+        w = L.web = FakeWeb(); w.ready = False
+        self.assertFalse(L.phone_ready())                                       # 没有设备开通知
+        w.ready = True
+        self.assertTrue(L.phone_ready() and L.snapshot()["phone_ready"])
+
+    def test_3_live_pushes_what_and_when(self):
+        from hubcore import live, config
+        live.save_settings({"live_phone": True})
+        t = [1_800_000_000.0]
+        fs = FakeSys()
+        fs.ps = [{"pid": 101, "ppid": 1, "tty": "ttys001", "comm": "claude"}]
+        fs.tabs = {"ttys001"}
+        sd = Path(config.CLAUDE_SESSIONS); sd.mkdir(parents=True, exist_ok=True)
+        f = sd / "101.json"
+        st = lambda status: f.write_text(json.dumps({"sessionId": "c1", "status": status, "statusUpdatedAt": int(t[0] * 1000)}))
+        L = live.Live(system=fs, clock=lambda: t[0])
+        web = L.web = FakeWeb()
+        L._spawn = lambda fn: fn()
+        fs.phoned = web.phoned
+        try:
+            st("busy"); L.tick()
+            t[0] += 720; st("idle"); L.tick()
+            title, body, kind, level = fs.phoned[-1]
+            self.assertEqual((title, level), ("Claude 完成了", "active"))
+            self.assertIn("这一轮干了 12 分钟", body)
+            t[0] += 5; st("busy"); L.tick()
+            t[0] += 5; st("waiting"); L.tick()
+            self.assertEqual(fs.phoned[-1][0], "Claude 等你确认")
+            self.assertEqual(fs.phoned[-1][3], "timeSensitive")
+            n = len(fs.phoned)
+            fs.front, fs.sel, fs.idle = True, "ttys001", 30                    # 开着：标签在最前（Mac 不弹）手机也推
+            k = len(fs.sent)
+            t[0] += 5; st("busy"); L.tick(); t[0] += 5; st("idle"); L.tick()
+            self.assertEqual((len(fs.phoned), len(fs.sent)), (n + 1, k))
+            n = len(fs.phoned)
+            fs.front, fs.idle = False, 0
+            live.save_settings({"live_phone": False})                         # 关着、人在电脑前：先压着
+            t[0] += 5; st("busy"); L.tick(); t[0] += 5; st("idle"); L.tick()
+            self.assertEqual(len(fs.phoned), n)
+            self.assertTrue(fs.sent)                                          # Mac 通知照常
+            fs.idle = 130; t[0] += 5; L.tick()                                # 2 分钟没动：还没看 → 补推
+            self.assertEqual(len(fs.phoned), n + 1)
+            self.assertEqual(fs.phoned[-1][0], "Claude 完成了")
+            t[0] += 5; L.tick()                                               # 只补一次
+            self.assertEqual(len(fs.phoned), n + 1)
+            n = len(fs.phoned)
+            fs.idle = 0
+            t[0] += 5; st("busy"); L.tick(); t[0] += 5; st("waiting"); L.tick()   # 压着
+            t[0] += 5; st("busy"); L.tick()                                   # 你回复了：作废
+            fs.locked = True; t[0] += 5; L.tick()
+            self.assertEqual(len(fs.phoned), n)
+            t[0] += 5; st("idle"); L.tick()                                   # 已锁屏时完成：直接推
+            self.assertEqual(len(fs.phoned), n + 1)
+            fs.locked = False
+            n = len(fs.phoned)
+            t[0] += 5; st("busy"); L.tick(); t[0] += 5; st("idle"); L.tick()   # 压着
+            live.save_settings({"live_phone": True}); t[0] += 5; L.tick()     # 打开开关：立即补上
+            self.assertEqual(len(fs.phoned), n + 1)
+            self.assertTrue(fs.sent)                                          # Mac 通知照常
+        finally:
+            f.unlink(missing_ok=True)
+            live.save_settings({"live_phone": True})
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        shutil.rmtree(BASE, ignore_errors=True)
