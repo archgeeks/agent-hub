@@ -5,13 +5,12 @@
   --radius: 8px; --side: 268px;
   font-family: -apple-system, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
 }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #171716; --panel: #1f1f1d; --line: #33322f; --text: #e9e6df; --muted: #9c978d; --faint: #6c685f;
+/* 外观（2026-12-06）：<html data-theme="light|dark"> 由 theme.js 按「跟随系统 / 白天 / 夜晚」定；没定（脚本没跑）时是白天 */
+:root[data-theme=dark] { --bg: #171716; --panel: #1f1f1d; --line: #33322f; --text: #e9e6df; --muted: #9c978d; --faint: #6c685f;
     --accent: #e08a5c; --accent-soft: #3a2a20; --mark: #6b5a17; --code: #282725; }
-}
 * { box-sizing: border-box; }
 /* 告诉浏览器页面支持深浅两种配色：Windows 上的滚动条、表单控件跟着变暗；滚动条再统一成细的、跟主题色走 */
-:root { color-scheme: light dark; }
+:root { color-scheme: light; } :root[data-theme=dark] { color-scheme: dark; }
 /* 细滚动条只给有鼠标的电脑；手机（触屏）用系统自己的浮层滚动条：一旦写了 ::-webkit-scrollbar，
    iPhone 就改画这条常驻的宽条（网页终端右边那条，2026-12-04 用户嫌丑） */
 @media (hover: hover) and (pointer: fine) {
@@ -33,6 +32,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .search input { width: 100%; height: 34px; padding: 0 12px; border: 1px solid var(--line); border-radius: 17px;
   background: var(--bg); color: var(--text); font: inherit; outline: none; }
 .search input:focus { border-color: var(--accent); }
+.themebtn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; flex: none;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); }
+.themebtn:hover { color: var(--accent); border-color: var(--accent); }
 .scan { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
 
 .btn { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 4px 12px; font-size: 13px; }
@@ -105,7 +107,7 @@ h1, h2, h3 { overflow-wrap: anywhere; }
 .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 
 /* 会话阅读 */
-.reader { max-width: 900px; }
+.reader { max-width: 900px; margin: 0 auto; }   /* 宽度不变，在右栏里居中（2026-12-06 用户：收起侧栏后贴着浏览器左边） */
 .files { margin: 14px 0 6px; }
 .files summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .files ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
@@ -232,10 +234,8 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 /* ---------- 在线 agent ---------- */
 :root { --st-wait: #e0790b; --st-done: #2f6fd6; --st-work: #23995a; --st-idle: #9a958b;
   --st-wait-bg: #fff3e3; --st-done-bg: #eaf1fd; --st-work-bg: #eaf7ef; }
-@media (prefers-color-scheme: dark) {
-  :root { --st-wait: #f39a3d; --st-done: #6a9cf0; --st-work: #4cc283; --st-idle: #7d796f;
-    --st-wait-bg: #3a2914; --st-done-bg: #1c2739; --st-work-bg: #17301f; }
-}
+:root[data-theme=dark] { --st-wait: #f39a3d; --st-done: #6a9cf0; --st-work: #4cc283; --st-idle: #7d796f;
+  --st-wait-bg: #3a2914; --st-done-bg: #1c2739; --st-work-bg: #17301f; }
 .live { margin: -4px 0 22px; }
 .live-h { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .live-h h2 { margin: 0; }
@@ -261,7 +261,7 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
    状态不再占这三种颜色：等你确认 = 红（唯一要你动手的，脉动）；完成·未看 = 中性灰底 + ✓；干活中 = 边条加粗 + 底部流动条；空闲 = 边条变淡。
    --c 是状态字 / 按钮的颜色，--e 是左边条的颜色。 */
 .lc { --st-ask: #d6452b; --st-ask-bg: #fdecea; }
-@media (prefers-color-scheme: dark) { .lc { --st-ask: #f06a4f; --st-ask-bg: #3a1d18; } }
+[data-theme=dark] .lc { --st-ask: #f06a4f; --st-ask-bg: #3a1d18; }
 .lc.a-claude { --e: var(--a-claude); } .lc.a-codex { --e: var(--a-codex); } .lc.a-antigravity { --e: var(--a-antigravity); }
 .lc { border-left-color: var(--e, var(--st-idle)); }
 .lc.s-waiting { --c: var(--st-ask); background: var(--st-ask-bg); animation: lc-pulse 2s ease-in-out infinite; }
@@ -292,7 +292,7 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .lc-d { flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* 干活中：左边强调条、状态字、底部流动条都用这家 agent 的颜色（Antigravity 蓝、Claude 橙、Codex 绿），一眼看出谁在干活 */
 .lc { --a-claude: var(--claude); --a-codex: var(--codex); --a-antigravity: var(--antigravity); }
-@media (prefers-color-scheme: dark) { .lc { --a-claude: #e08a5c; --a-codex: #3fb27f; --a-antigravity: #6a9cf0; } }
+[data-theme=dark] .lc { --a-claude: #e08a5c; --a-codex: #3fb27f; --a-antigravity: #6a9cf0; }
 .lc.s-working .flow::after { background: linear-gradient(90deg, transparent, var(--c), transparent); }
 .lc-d code { font-size: 11.5px; background: var(--code); padding: 0 4px; border-radius: 3px; }
 .s-waiting .lc-d .tx { color: var(--st-ask); font-weight: 600; }
@@ -453,7 +453,7 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .tb.ticon { display: inline-flex; align-items: center; justify-content: center; padding: 4px 8px; color: var(--text); }
 .tv.tfull .tkeys, .tv.tfull .tinp { display: none; }
 .tv.tfull .tbox { padding-bottom: calc(env(safe-area-inset-bottom) + 4px); }
-/* 网页终端右边的滚动条（xterm 6 自己画的，固定 14px 宽）：触屏上滑动由 term.js 接管，「↓ 最新」管回到底部，不要这条 */
+/* 网页终端右边的滚动条（xterm 6 自己画的，宽度在 term.js 的 SB）：触屏上滑动由 term.js 接管，「↓ 最新」管回到底部，不要这条 */
 @media (pointer: coarse) { .tv .xterm-scrollable-element > .scrollbar.vertical { display: none !important; } }
 .tkeys { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; padding: 8px 10px 4px; background: var(--panel); border-top: 1px solid var(--line); }
 @media (max-width: 560px) { .tkeys { grid-template-columns: repeat(5, 1fr); } }
@@ -531,6 +531,11 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
   touch-action: pan-y; background: var(--bg); padding: 10px 12px 24px; }
 .trev .trev-top { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-bottom: 6px; text-align: center; }
 .trev .msgs { margin-top: 6px; }
+/* 回看打开时，底下按键和输入框也跟着 900px 居中（和上面的对话对齐） */
+.tv.trevon .tkeys, .tv.trevon .tinp { padding-left: max(10px, calc((100% - 900px) / 2)); padding-right: max(10px, calc((100% - 900px) / 2)); }
+/* 概览标尺（xterm 用来在滚动条上标搜索结果等，网页终端用不到）：整层不画，免得它的边框成一根竖线 */
+.tv .xterm-decoration-overview-ruler { display: none !important; }   /* xterm 切换主屏 / 整屏时会写行内 display，要压过它 */
+.trev > .trev-top, .trev > .msgs { max-width: 900px; margin-left: auto; margin-right: auto; }   /* 和会话页一样：900px 居中（2026-12-07 用户：电脑上满宽不好读） */
 .tv.trevon #trevb { background: var(--accent); color: #fff; border-color: var(--accent); }
 .tbar .tshort { display: none; }
 @media (max-width: 440px) { .tbar .tlong { display: none; } .tbar .tshort { display: inline; } }

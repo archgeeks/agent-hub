@@ -325,6 +325,7 @@ function menu() {
   const ok = C.sn && C.macOnline;
   m.innerHTML = `<div class="rm-st"><i class="${ok ? "ok" : ""}"></i>${escH(ok ? `${C.mac || "Mac"} 在线` : C.macOnline ? "连接中…" : "Mac 不在线")} · 这台：${escH(creds()?.name || "")}</div>
     <button data-a="push"><b>${PUSH_ON ? "关闭通知" : "开启通知"}</b><span>${PUSH_ON ? "已开：agent 等你确认、完成时推到这台设备" : "agent 等你确认、完成时推到这台设备" + (IOS && !STANDALONE ? "（iPhone 要先添加到主屏幕、从主屏幕打开）" : "")}</span></button>
+    <button data-a="theme"><b>外观：${{ auto: "跟随系统", light: "白天", dark: "夜晚" }[window.hubTheme ? hubTheme.get() : "auto"]}</b><span>点一下换：跟随系统 → 白天 → 夜晚（只改这台设备）</span></button>
     <button data-a="speed"><b>测速</b><span>测这台设备经中继连 Mac 的往返时间和上下行速度，看大视频卡不卡心里有数</span></button>
     <button data-a="lock"><b>锁定</b><span>退出登录：这台设备下次打开要重新输远程密码。手机借给别人、或不想让它一直登录时用；配对还在，不用重新扫码</span></button>`;
   document.body.appendChild(m);
@@ -336,6 +337,7 @@ function menu() {
     m.close();
     if (b.dataset.a === "push") return pushClick();
     if (b.dataset.a === "speed") return speedtest();
+    if (b.dataset.a === "theme") return document.getElementById("themeBtn")?.click();     // 同一个开关（theme.js），手机顶栏放不下它
     if (confirm("锁定这台设备？下次打开要重新输远程密码。")) { await idb.del("ks"); location.reload(); }
   };
 }

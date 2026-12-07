@@ -45,3 +45,5 @@ body.remote .dv-open, body.remote .rc-jump, body.remote #sumfile { display: none
 
 .rspeed .rs-b { padding: 8px 10px; font-size: 14px; line-height: 1.7; }
 .rspeed .rs-b p { margin: 8px 0 0; font-size: 12px; line-height: 1.6; }
+/* 外观开关：手机顶栏放不下，收进「⋯」菜单（电脑上还在顶栏） */
+@media (max-width: 760px) { #themeBtn { display: none; } }

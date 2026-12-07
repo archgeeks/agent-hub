@@ -24,7 +24,8 @@ HEAD = """<meta name="viewport" content="width=device-width, initial-scale=1, vi
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=5">
 <link rel="stylesheet" href="/hub/style.css">
-<link rel="stylesheet" href="/remote.css">"""
+<link rel="stylesheet" href="/remote.css">
+<script src="/hub/theme.js"></script>"""
 
 
 def build(out=DIST):
@@ -44,22 +45,22 @@ def build(out=DIST):
         host = re.sub(r"^https?://", "", url) if url.startswith("https://") else ""
         hd.write_text(hd.read_text(encoding="utf-8").replace("__RELAY_WSS__", f"wss://{host} " if host else ""), encoding="utf-8")
     (out / "hub").mkdir()
-    for name in HUB_SCRIPTS + ["style.css", "term.js"]:      # term.js：网页终端（模块，外壳按需 import）
+    for name in HUB_SCRIPTS + ["style.css", "term.js", "theme.js"]:   # theme.js：外观，<head> 里同步加载      # term.js：网页终端（模块，外壳按需 import）
         shutil.copy2(WEB / name, out / "hub" / name)
     (out / "vendor").mkdir(exist_ok=True)
     for name in TERM_VENDOR:                                  # xterm 和本机中台共用一份（web/vendor）
         shutil.copy2(WEB / "vendor" / name, out / "vendor" / name)
     html = (WEB / "index.html").read_text(encoding="utf-8")
     html = re.sub(r'<meta name="viewport"[^>]*>\n?', "", html)
+    html = re.sub(r'<script src="[^"]*"></script>\n?', "", html)          # 中台脚本外壳登录后再加载（theme.js 在下面的 HEAD 里重新加上）
     html = html.replace('<link rel="stylesheet" href="/style.css">',
                         HEAD.replace("__SCRIPTS__", json.dumps(["/hub/" + s for s in HUB_SCRIPTS])))
-    html = re.sub(r'<script src="[^"]*"></script>\n?', "", html)
     html = html.replace("</body>", '<script type="module" src="/remote.js"></script>\n</body>')
     (out / "index.html").write_text(html, encoding="utf-8")
     files = sorted(p for p in out.rglob("*") if p.is_file())
     ver = hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()[:12]
     shell = ["/", "/index.html", "/remote.js", "/remote.css", "/e2e.js", "/manifest.webmanifest", "/icon-192.png",
-             "/vendor/xterm.mjs", "/vendor/xterm.css", "/vendor/addon-fit.mjs"] + ["/hub/" + s for s in HUB_SCRIPTS + ["style.css", "term.js"]]
+             "/vendor/xterm.mjs", "/vendor/xterm.css", "/vendor/addon-fit.mjs"] + ["/hub/" + s for s in HUB_SCRIPTS + ["style.css", "term.js", "theme.js"]]
     sw = (APP / "sw.tmpl.js").read_text(encoding="utf-8").replace("__VERSION__", ver).replace("__SHELL__", json.dumps(shell))
     (out / "sw.js").write_text(sw, encoding="utf-8")
     return {"dir": str(out), "files": len(files) + 1, "version": ver}

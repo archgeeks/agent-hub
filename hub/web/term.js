@@ -9,6 +9,7 @@ const te = new TextEncoder();
 // 手机上两排各 5 个：上排数字 + Esc，下排方向键 + 回车（像键盘一样回车在右下）；⇧Tab（切模式，用得少）放顶栏右上
 const KEYS = [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["esc", "Esc"],
   ["left", "←"], ["up", "↑"], ["down", "↓"], ["right", "→"], ["enter", "回车"]];
+const SB = 6;                    // 网页终端滚动条宽度（px）
 const NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
 const escH = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 let cur = null;
@@ -38,7 +39,12 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   document.body.appendChild(v);
   history.pushState({ term: a.pid }, "", location.hash || "#/");
   const term = new Terminal({ fontSize: touch ? 12 : 13, fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace',
-    theme: { background: "#151514", foreground: "#e6e3dc" }, scrollback: 4000, disableStdin: touch, cursorBlink: false });
+    theme: { background: "#151514", foreground: "#e6e3dc", overviewRulerBorder: "#151514",   // 写 transparent 它不认、退回白色（2026-12-07 用户：右边一根白线）
+      scrollbarSliderBackground: "rgba(230,227,220,.16)", scrollbarSliderHoverBackground: "rgba(230,227,220,.30)", scrollbarSliderActiveBackground: "rgba(230,227,220,.42)" },
+    /* 右边滚动条：xterm 6 默认 14px 粗（2026-12-07 用户：Windows 上很难看）→ 6px、颜色调淡。宽度只能经 overviewRuler.width 设，
+       网页终端没有标记，那层概览标尺是空的；排版（FitAddon）也按这个宽度扣 */
+    overviewRuler: { width: SB },
+    scrollback: 4000, disableStdin: touch, cursorBlink: false });
   const fitter = new FitAddon(); term.loadAddon(fitter);
   term.open(v.querySelector("#term"));
   // 「适配屏宽」：手机默认开（终端临时改成手机的宽度）；电脑默认关（不动 Mac 上终端的大小）
@@ -78,8 +84,8 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   /* 「Mac 原宽」时终端只有 Mac 那么多列：在宽屏上居中，下面的按键和输入框跟它同宽居中（2026-12-06 用户：电脑上靠左一窄条很怪）。
      宽度取网页终端实际画出来的宽度；屏幕比它窄时照旧靠左、左右滑。「适配屏宽」时铺满。 */
   const center = () => {
-    const sc = v.querySelector(".xterm-screen"), need = sc ? sc.offsetWidth + 22 : 0;   // 加上右边滚动条（14px）和框的内边距
-    const on = !t.fit && need > 22 && v.clientWidth > need + 40;                          // 放不下就完全照旧
+    const sc = v.querySelector(".xterm-screen"), need = sc ? sc.offsetWidth + SB + 8 : 0;   // 加上右边滚动条和框的内边距
+    const on = !t.fit && sc && sc.offsetWidth > 0 && v.clientWidth > need + 40;                          // 放不下就完全照旧
     v.classList.toggle("tcenter", on);
     if (on) v.style.setProperty("--tw", need + "px");
   };

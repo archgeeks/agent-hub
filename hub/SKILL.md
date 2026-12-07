@@ -8,7 +8,7 @@ description: Agent Hub ｜ 数智中台（简称中台）——本机项目与�
 对外称「Agent Hub ｜ 数智中台」，口头简称「中台」。技术名（技能目录 studio-hub、命令 hub、数据目录 `~/.agents/hub/`、项目里的 `.hub/`、服务 com.agents.studio-hub）不随产品名变。
 架构、代码地图、继续开发的步骤见 `references/架构.md`；部署见仓库根目录的 DEPLOY.md；安全模型见 SECURITY.md。
 
-浏览器打开 http://127.0.0.1:8765/ （开机常驻）。命令 `~/.agents/skills/studio-hub/bin/hub`：
+浏览器打开 http://127.0.0.1:8765/ （开机常驻）。外观有白天 / 夜晚 / 跟随系统三档（顶栏右上按钮；手机远程在「⋯」里），每台设备各自记住。命令 `~/.agents/skills/studio-hub/bin/hub`：
 
 | 命令 | 作用 |
 |---|---|
