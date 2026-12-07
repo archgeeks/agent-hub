@@ -1,6 +1,6 @@
 /* 远程外壳：门（配对、密码）、状态、网页终端。中台本身的样式是 /hub/style.css。 */
 body.gated .top, body.gated .layout { visibility: hidden; }
-#gate { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: flex; align-items: flex-start; justify-content: center;
+#gate { position: fixed; inset: 0; z-index: 90; background: var(--bg); display: flex; align-items: flex-start; justify-content: center;
   overflow-y: auto; padding: calc(env(safe-area-inset-top) + 40px) 18px 40px; }
 .gbox { width: min(440px, 100%); }
 .gbrand { display: flex; align-items: baseline; gap: 8px; margin-bottom: 24px; }

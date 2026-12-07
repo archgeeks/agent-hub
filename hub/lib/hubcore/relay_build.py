@@ -13,7 +13,7 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[2]
 WEB, APP, DIST = SKILL / "web", SKILL / "relay" / "app", SKILL / "relay" / "dist"
-HUB_SCRIPTS = ["items.js", "quick.js", "app.js", "live.js", "newproj.js"]
+HUB_SCRIPTS = ["upload.js", "items.js", "quick.js", "app.js", "live.js", "newproj.js"]
 TERM_VENDOR = ["xterm.mjs", "xterm.css", "addon-fit.mjs"]
 HEAD = """<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#171716">

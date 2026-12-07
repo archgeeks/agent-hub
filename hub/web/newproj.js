@@ -131,7 +131,6 @@ function npSession(p) {
     <div class="qk-bar" style="margin-top:10px">
       <div class="qk-seg">${QK_AGENTS.map(([k, n]) => `<button class="qk-ag${k === lastAg ? " on" : ""}" data-ag="${k}"><span class="dot ${QK_DOT[k]}"></span>${n}</button>`).join("")}</div>
       <span class="spacer"></span>
-      <button class="btn" id="npUp" title="传到 input/，传完自动写进上面这句话">传文件</button>
       <button class="qk-send" id="npStart">开始</button>
     </div>
     <div class="sub np-hint">${REMOTE ? "会在 Mac 上新开 Terminal，开好后这里自动接上网页终端" : "会新开 Terminal 窗口，工作目录是项目文件夹"}</div>`);
@@ -145,10 +144,8 @@ function npSession(p) {
     agent = b.dataset.ag; localStorage.setItem("hub.quick.agent", agent);
     d.m.querySelectorAll(".qk-ag").forEach(x => x.classList.toggle("on", x === b));
   });
-  d.$("#npUp").onclick = () => npUpload(p.id, rels => {
-    ta.value = (ta.value.trim() ? ta.value.replace(/\s*$/, "\n") : "") + `我刚把这些文件放进了项目：${rels.join("、")}。\n`;
-    ta.focus(); save();
-  });
+  // 上传（2026-12-07 统一）：「+」、拖进弹窗、粘贴截图 → input/<日期>/，传完写进上面这句话（存草稿靠 input 事件）
+  if (window.hubUpload) window.hubUpload.attach({ host: d.$(".qk-bar"), ta, zone: d.$(".np"), pid: () => p.id });
   const start = async () => {
     const btn = d.$("#npStart"); if (btn.disabled) return;
     btn.disabled = true;

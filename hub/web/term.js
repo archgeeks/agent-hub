@@ -24,15 +24,22 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   if (!document.querySelector('link[href="/vendor/xterm.css"]')) {
     const l = document.createElement("link"); l.rel = "stylesheet"; l.href = "/vendor/xterm.css"; document.head.appendChild(l);
   }
+  if (cur && cur.pid === a.pid && cur.min) { cur.restore(); return cur; }      // 缩着的同一个终端：直接放大
   closeTerm();
   const where = a.project || (a.cwd || "").split("/").filter(Boolean).pop() || "";
+  // 成果去哪：正式项目 → 项目的成果页；随手问 → 随手问页（有「最近产出」）；其他没有
+  const pidp = a.project_id || "";
+  const outs = pidp === "quick" ? "#/quick" : pidp && !pidp.startsWith("bucket:") ? `#/p/${encodeURIComponent(pidp)}?tab=items` : "";
   const v = document.createElement("div"); v.className = "tv";
   v.innerHTML = `<header class="tbar"><button class="tb" id="tback" aria-label="返回">‹<span class="tlong"> 返回</span></button>
       <span class="tag2"><i class="tdot ${a.agent}"></i>${NAME[a.agent] || a.agent}</span><b class="tw">${escH(where)}</b>
       <span class="tsp"></span>${a.key ? `<button class="tb ticon" id="trevb" title="回看：这段会话说过的话，用原生滚动看（不用离开终端）；再点一下回到实时画面" aria-label="回看">${ICON_REV}</button>` : ""}${extra.map((x, i) => `<button class="tb" data-x="${i}" title="${escH(x.title || "")}">${escH(x.label)}</button>`).join("")}
       <button class="tb ticon" id="tfull" title="全屏看终端（收起下面的按键和输入框）" aria-label="全屏"></button>
       <button class="tb" data-k="shift-tab" title="Shift+Tab：切换模式（如 Claude 的自动接受 / 计划模式）">⇧Tab</button>
-      <button class="tb" id="tfit" title="按这块屏幕的宽度排版（这时 Mac 上的窗口会跟着变窄；离开这个页面、切到后台或回到 Mac 一动键盘就恢复）"></button></header>
+      <button class="tb" id="tfit" title="按这块屏幕的宽度排版（这时 Mac 上的窗口会跟着变窄；离开这个页面、切到后台或回到 Mac 一动键盘就恢复）"></button>${outs ? `
+      <button class="tb" id="touts" title="看这个项目的成果：终端缩成右下角的悬浮条（连接不断），点它回来">成果</button>` : ""}
+      <button class="tb tdanger" id="tquit" title="关闭会话：像在终端里按两下 Ctrl+C 让它退出，再关掉 Mac 上的 Terminal 窗口（会先确认）">关闭会话</button>
+      <button class="tb ticon" id="tmore" aria-label="更多" title="更多">⋯</button></header>
     <div class="tbox" id="tbox"><div id="term"></div></div>
     <div class="tkeys">${KEYS.map(([k, l]) => `<button data-k="${k}">${l}</button>`).join("")}</div>
     <div class="tinp"><textarea id="ttxt" rows="1" placeholder="要发给它的话${touch ? "" : "（⌘↩ / Ctrl↩ 发送）"}"></textarea><button class="btn primary" id="tgo">发送</button></div>`;
@@ -81,6 +88,8 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
     return out;
   }
   const ta = v.querySelector("#ttxt");
+  // 上传（2026-12-07）：「+」选文件、拖到终端页面任何地方、粘贴截图 → 项目的 input/<日期>/，传完在输入框写一句
+  if (window.hubUpload) t.upl = window.hubUpload.attach({ host: v.querySelector(".tinp"), ta, zone: v, pid: () => a.project_id, cwd: () => a.cwd });
   /* 「Mac 原宽」时终端只有 Mac 那么多列：在宽屏上居中，下面的按键和输入框跟它同宽居中（2026-12-06 用户：电脑上靠左一窄条很怪）。
      宽度取网页终端实际画出来的宽度；屏幕比它窄时照旧靠左、左右滑。「适配屏宽」时铺满。 */
   const center = () => {
@@ -111,6 +120,7 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
     else if (h.t === "out") { draw(t.claude ? clearWithScrollback(b) : b); if (t.wheelBusy) { t.wheelBusy = false; clearTimeout(t.wheelTimer); flushWheel(); } }
     else if (h.t === "size") term.resize(h.cols, h.rows);
     else if (h.t === "closed" && !t.closing) io.say("终端已断开");
+    else if (h.t === "sent" && t.onSent) t.onSent(h);
   };
   if (!touch) term.onData(d => send({ t: "input" }, te.encode(d)));
 
@@ -270,22 +280,111 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   fullBtn.onclick = () => setFull(!t.full);
   v.querySelector("#tfit").onclick = () => { t.fit = !t.fit; localStorage.setItem("hub.fit", t.fit ? "1" : "0"); fitLabel(); center();   // 先改排版再量宽度
     if (!t.snap) send({ t: "resize", size: t.fit ? measure() : null }); };
+  /* 看成果（2026-12-07 用户要）：不开新标签页（iPhone 主屏幕 App 开新标签会跳到 Safari、要重新配对；远程多一个标签就多一条加密连接），
+     而是把终端缩成右下角的悬浮条：连接不断、输出照收、输入框里的字还在；页面转到成果，点悬浮条回到终端。 */
+  t.min = false;
+  t.minimize = () => {
+    if (t.min || !outs) return;
+    t.min = true; v.hidden = true; ta.blur();
+    const pill = document.createElement("button"); pill.className = "tpill";
+    pill.innerHTML = `<i class="tdot ${a.agent}"></i><span>回到终端</span><b>${escH(NAME[a.agent] || a.agent)} · ${escH(where)}</b>`;
+    pill.title = "回到刚才的遥控终端";
+    pill.onclick = () => t.restore();
+    document.body.appendChild(pill); t.pill = pill;
+    history.replaceState(null, "", location.hash || "#/");   // 打开终端时那条记录去掉「终端」标记：回来后按返回才关得掉
+    location.hash = outs;                    // 下面的 popstate 看到 t.min 不会关终端
+  };
+  t.restore = () => {
+    if (!t.min) return;
+    t.min = false; v.hidden = false; if (t.pill) { t.pill.remove(); t.pill = null; }
+    history.pushState({ term: a.pid }, "", location.hash || "#/");      // 返回键又是「关掉终端」
+    if (!t.snap && t.fit) send({ t: "resize", size: measure() });     // 缩着时没量（量出来是 0）
+    requestAnimationFrame(() => { center(); t.upd && t.upd(); });
+  };
+  const outsBtn = v.querySelector("#touts"); if (outsBtn) outsBtn.onclick = () => t.minimize();
+  // 关闭会话（2026-12-07）：确认框和执行在 live.js 的 liveClose（首页卡片共用）；关掉后网页终端也退出
+  const quit = () => window.liveClose ? window.liveClose(a.pid, () => { if (cur === t) history.back(); }) : io.say("这个页面关不了会话");
+  v.querySelector("#tquit").onclick = quit;
+  // 手机顶栏放不下：「成果」「适配 / 原宽」收进「⋯」（电脑上直接显示，没有「⋯」）
+  v.querySelector("#tmore").onclick = ev => {
+    ev.stopPropagation();
+    let m = v.querySelector(".tmenu"); if (m) return m.remove();
+    m = document.createElement("div"); m.className = "tmenu";
+    m.innerHTML = (outs ? `<button data-m="outs"><b>成果</b><span>看这个项目交付的成果，终端缩成悬浮条，点它回来</span></button>` : "")
+      + `<button data-m="fit"><b>${t.fit ? "改回 Mac 原宽" : "适配屏宽"}</b><span>${t.fit ? "现在按手机宽度排版；改回 Mac 窗口原来的宽度（要左右滑）" : "按手机宽度排版（Mac 上的窗口会跟着变窄，离开后恢复）"}</span></button>`
+      + `<button data-m="quit" class="tm-danger"><b>关闭会话</b><span>像按两下 Ctrl+C 让它退出，再关掉 Mac 上的终端窗口（会先确认）</span></button>`;
+    m.onclick = e => { const b = e.target.closest("[data-m]"); if (!b) return; m.remove();
+      if (b.dataset.m === "outs") t.minimize(); else if (b.dataset.m === "quit") quit(); else v.querySelector("#tfit").click(); };
+    v.appendChild(m);
+    const off = e => { if (!m.contains(e.target)) { m.remove(); document.removeEventListener("click", off, true); } };
+    setTimeout(() => document.addEventListener("click", off, true), 0);
+  };
   v.querySelector(".tkeys").onclick = ev => { const k = ev.target.closest("button"); if (k) send({ t: "keys", keys: [k.dataset.k] }); };
   v.querySelector(".tbar").addEventListener("click", ev => {
     const k = ev.target.closest("[data-k]"); if (k) return send({ t: "keys", keys: [k.dataset.k] });
     const x = ev.target.closest("[data-x]"); if (x) extra[+x.dataset.x].onClick();
   });
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; };
-  const go = () => { const s = ta.value; if (!s.trim()) return; send({ t: "text", text: s, submit: true }); ta.value = ""; grow(); };
-  ta.oninput = grow;
-  ta.onkeydown = ev => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); go(); } };
+  /* 防丢字（2026-12-07 用户：网络一抖点了发送，字没了也没送到 Mac，只能重打）：
+     ① 草稿：边打边存在这台设备（按终端分），返回、刷新、关页面再打开都在；
+     ② 发送待确认：点发送后这段先记成「待确认」，等 Mac 的回执（带编号 tid）；送失败或 10 秒没回执 → 放回输入框；
+        页面在等回执时被关掉，下次打开这个终端也放回去；
+     ③ 历史：电脑上空输入框按 ↑ / ↓ 翻最近发过的话（所有终端共用，最多 30 条）。存 7 天。 */
+  const BK = "hub.term.box", HK = "hub.term.hist", k = String(a.pid), WAIT = 10000;
+  const rd = key => { try { return JSON.parse(localStorage.getItem(key)) || null; } catch { return null; } };
+  const keep = fn => {
+    const all = rd(BK) || {}, e = all[k] || { d: "", p: [] }; fn(e); e.ts = Date.now();
+    if (!e.d && !e.p.length) delete all[k]; else all[k] = e;
+    for (const x in all) if (Date.now() - (all[x].ts || 0) > 7 * 864e5) delete all[x];
+    try { localStorage.setItem(BK, JSON.stringify(all)); } catch {}
+  };
+  const putBack = text => { ta.value = ta.value.trim() ? text.replace(/\s*$/, "\n") + ta.value : text; grow(); keep(e => { e.d = ta.value; }); };
+  { const e = (rd(BK) || {})[k];              // 打开时：上次没确认送到的 + 草稿
+    if (e) {
+      const lost = (e.p || []).map(x => x.text);
+      ta.value = [...lost, e.d].filter(x => x && x.trim()).join("\n");
+      keep(x => { x.p = []; x.d = ta.value; });
+      if (lost.length) io.say("上次发的话没确认送到 Mac，已放回输入框：先看看 agent 收到没有，再决定要不要重发");
+      requestAnimationFrame(grow);
+    } }
+  const timers = {};
+  t.onSent = h => {                           // Mac 的回执（远程经中继、本机经接口，都走 onMessage）
+    if (!h.tid) return;
+    clearTimeout(timers[h.tid]); delete timers[h.tid];
+    let mine = null; keep(e => { mine = e.p.find(x => x.id === h.tid); e.p = e.p.filter(x => x.id !== h.tid); });
+    if (h.ok) { if (!mine) io.say("刚才放回输入框的那段其实已经送到了，不用再发"); return; }
+    if (mine) { putBack(mine.text); io.say(`没送到 Mac${h.error ? "（" + h.error + "）" : ""}，内容已放回输入框`); }
+  };
+  const go = () => {
+    const s = ta.value; if (!s.trim()) return;
+    const tid = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    keep(e => { e.p.push({ id: tid, text: s }); e.d = ""; });
+    const hist = (rd(HK) || []).filter(x => x !== s); hist.unshift(s); try { localStorage.setItem(HK, JSON.stringify(hist.slice(0, 30))); } catch {}
+    hi = -1;
+    send({ t: "text", text: s, submit: true, tid }); ta.value = ""; grow();
+    timers[tid] = setTimeout(() => {
+      delete timers[tid];
+      let mine = null; keep(e => { mine = e.p.find(x => x.id === tid); e.p = e.p.filter(x => x.id !== tid); });
+      if (mine && cur === t) { putBack(mine.text); io.say("10 秒没收到 Mac 的回执，内容已放回输入框（可能没送到；先看看终端里有没有，再决定重发）"); }
+    }, WAIT);
+  };
+  let hi = -1;
+  ta.oninput = () => { grow(); hi = -1; keep(e => { e.d = ta.value; }); };
+  ta.onkeydown = ev => {
+    if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); go(); return; }
+    if (touch || ev.isComposing || (ev.key !== "ArrowUp" && ev.key !== "ArrowDown")) return;
+    const hist = rd(HK) || [];
+    if (!hist.length || (ta.value && (hi < 0 || ta.value !== hist[hi]))) return;     // 只在空框或正在翻历史时接管
+    const n = ev.key === "ArrowUp" ? Math.min(hi + 1, hist.length - 1) : hi - 1;
+    ev.preventDefault(); hi = n; ta.value = n < 0 ? "" : hist[n]; grow(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  };
   v.querySelector("#tgo").onclick = go;
   v.querySelector("#tback").onclick = () => history.back();
-  t.onResize = () => { center(); const w = box.clientWidth; if (!t.snap && t.fit && Math.abs(w - t.width) > 20) { t.width = w; send({ t: "resize", size: measure() }); } };
+  t.onResize = () => { if (t.min) return; center(); const w = box.clientWidth; if (!t.snap && t.fit && Math.abs(w - t.width) > 20) { t.width = w; send({ t: "resize", size: measure() }); } };
   // 全屏 / 恢复、键盘弹起收起都会改高度（只看行数，宽度变化由 onResize 管）：按行数变化去要新大小（宽度没变时上面那条不会触发）
-  if (window.ResizeObserver) { let rows = 0; new ResizeObserver(() => { if (t.snap || !t.fit) return; const m = measure(); if (rows && m.rows !== rows && cur === t) send({ t: "resize", size: m }); rows = m.rows; }).observe(box); }
+  if (window.ResizeObserver) { let rows = 0; new ResizeObserver(() => { if (t.snap || !t.fit || t.min) return; const m = measure(); if (rows && m.rows !== rows && cur === t) send({ t: "resize", size: m }); rows = m.rows; }).observe(box); }
   // 切到后台：把大小还给 Mac（手机锁屏、切走时 Mac 那边不再一直窄着）；回来再要
-  t.onVis = () => { if (t.snap || !t.fit) return; send({ t: "resize", size: document.hidden ? null : measure() }); };
+  t.onVis = () => { if (t.snap || !t.fit || t.min) return; send({ t: "resize", size: document.hidden ? null : measure() }); };
   addEventListener("resize", t.onResize);
   document.addEventListener("visibilitychange", t.onVis);
   t.close = closeTerm;
@@ -299,7 +398,8 @@ export function closeTerm() {
   if (!t.snap) t.io.send({ t: "detach", pid: t.pid });
   removeEventListener("resize", t.onResize);
   document.removeEventListener("visibilitychange", t.onVis);
+  if (t.pill) t.pill.remove();
   t.term.dispose(); t.v.remove(); cur = null;
   if (t.onClose) t.onClose();
 }
-addEventListener("popstate", ev => { if (cur && !(ev.state && ev.state.term === cur.pid)) closeTerm(); });
+addEventListener("popstate", ev => { if (cur && !cur.min && !(ev.state && ev.state.term === cur.pid)) closeTerm(); });

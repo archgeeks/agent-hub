@@ -221,7 +221,7 @@ async function onFrame(u) {
   C.inSeq = h.seq;
   if (h.t === "hello") { C.sn = h.sn; C.mac = h.mac; status(); online(); return; }
   if (h.t === "http") return onHttp(h, b);
-  if (h.t === "sent" && !h.ok) say("没送进去：" + (h.error || ""));
+  if (h.t === "sent" && !h.ok && !h.tid) say("没送进去：" + (h.error || ""));   // 带 tid 的是文字：网页终端自己提示并放回输入框
   if (h.t === "error") say(h.msg || "出错了");
   if (C.term) C.term.onMessage(h, b);
 }

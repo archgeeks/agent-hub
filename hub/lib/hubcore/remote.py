@@ -351,6 +351,11 @@ class Wrapper:
                     time.sleep(SUBMIT_GAP)
                     self._inject(b"\r")
                 return {"ok": True, "paste": self.paste}
+            if op == "quit":                 # 中台「关闭会话」（2026-12-07 用户定）：像在终端里连按两下 Ctrl+C
+                self._inject(b"\x03")
+                time.sleep(0.35)
+                self._inject(b"\x03")
+                return {"ok": True}
         return {"ok": False, "error": "op"}
 
     def _client(self, c):

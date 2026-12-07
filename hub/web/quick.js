@@ -45,11 +45,11 @@ async function viewQuick() {
 
   const ta = $("#qkText");
   let agent = lastAg;
-  const draft = sessionStorage.getItem("hub.quick.draft");
+  const draft = localStorage.getItem("hub.quick.draft");
   if (draft) ta.value = draft;
   const sync = () => { $("#qkSendTx").textContent = ta.value.trim() ? "发送" : "开空白对话"; };
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight + 2, 320) + "px"; };
-  ta.oninput = () => { sessionStorage.setItem("hub.quick.draft", ta.value); grow(); sync(); };
+  ta.oninput = () => { localStorage.setItem("hub.quick.draft", ta.value); grow(); sync(); };
   grow(); sync(); ta.focus();
   // 三个按钮只是选 agent；开窗口靠右下角按钮或 ⌘↩
   $("#main").querySelectorAll(".qk-ag").forEach(b => b.onclick = () => {
@@ -64,13 +64,15 @@ async function viewQuick() {
     btn.disabled = true;
     try {
       await api("/api/quick", { agent, text });
-      sessionStorage.removeItem("hub.quick.draft");
+      localStorage.removeItem("hub.quick.draft");
       toast(`已在新窗口打开 ${QK_AGENTS.find(a => a[0] === agent)[1]}${text ? "，问题已带上" : ""}`);
       ta.value = ""; grow(); sync();
     } catch (e) { toast("没打开：" + e.message); }
     btn.disabled = false;
   };
   $("#qkSend").onclick = launch;
+  // 上传（2026-12-07）：放随手问文件夹的 input/<日期>/，传完写进问题里
+  if (window.hubUpload) window.hubUpload.attach({ host: $("#main").querySelector(".qk-bar"), ta, zone: $("#main").querySelector(".qk"), pid: () => "quick" });
   ta.onkeydown = e => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); launch(); }
   };

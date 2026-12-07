@@ -4,7 +4,7 @@
   记进 settings.json 的 made_projects，还没有会话也出现在中台。
 - 位置：远程只能从白名单父目录里选（~/Projects + 现有正式项目所在的父目录）；本机还可以在访达里选任意目录。
   都不能在受保护位置（桌面、文稿、下载、资源库）、配置目录、临时目录、随手问里，也不能套在别的项目里面。
-- 上传：分块（每块 ≤ 1MB），默认放 input/；同名不覆盖，自动加「 (2)」；单个文件上限 UPLOAD_MAX。
+- 上传：分块（每块 ≤ 1MB），放 input/<日期>/（如 input/20261207）；同名不覆盖，自动加「 (2)」；单个文件上限 UPLOAD_MAX。
 """
 import os
 import re
@@ -137,6 +137,15 @@ def _free_name(d, name):
     return cand
 
 
+def dated_input(day=None):
+    """上传放 input/<日期>（如 input/20261207，2026-12-07 用户定）。day 由页面给（一批文件跨了午夜也放同一个文件夹），
+    不合格式就用今天。"""
+    day = str(day or "")
+    if not re.fullmatch(r"20\d{6}", day):
+        day = time.strftime("%Y%m%d")
+    return f"{INPUT_DIR}/{day}"
+
+
 def upload(root, name, up, off, total, data, sub=INPUT_DIR):
     """收一块。up 是这次上传的编号（页面生成）；最后一块到齐后改成正式文件名。返回 {done, got, rel?}。"""
     name = clean_name(os.path.basename(str(name or "")), "文件名")
@@ -166,16 +175,21 @@ def upload(root, name, up, off, total, data, sub=INPUT_DIR):
 
 
 def clean_parts(root, days=1):
-    """没传完丢下的 .part：一天后删。"""
-    d = os.path.join(root, INPUT_DIR)
+    """没传完丢下的 .part：一天后删（input/ 和下面的日期文件夹）。"""
+    base = os.path.join(root, INPUT_DIR)
     cut = time.time() - days * 86400
     try:
-        for f in os.listdir(d):
-            p = os.path.join(d, f)
-            if f.startswith(".") and f.endswith(".part") and os.path.getmtime(p) < cut:
-                os.remove(p)
+        dirs = [base] + [os.path.join(base, x) for x in os.listdir(base) if os.path.isdir(os.path.join(base, x))]
     except OSError:
-        pass
+        return
+    for d in dirs:
+        try:
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                if f.startswith(".") and f.endswith(".part") and os.path.getmtime(p) < cut:
+                    os.remove(p)
+        except OSError:
+            pass
 
 
 # ---------- 移除项目（2026-12-05 用户定） ----------

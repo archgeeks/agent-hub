@@ -5,15 +5,20 @@ const V = "hub-__VERSION__";
 /* 卡片封面（/api/cover/…?v=版本，长边 640 的小 JPEG）：版本在地址里，内容不会变 → 先用本机缓存，没有再经加密通道取。
    只存最近 COV_MAX 张（约 50–100KB 一张，封顶几十 MB），多了先删最早放进去的；网页更新换版本时不清它。 */
 const COV = "hub-cov", COV_MAX = 400;
+/* PDF 页图（/f/…?page=N&w=…&v=版本，JPEG 一页约 0.15MB）：同理先用本机缓存（2026-12-07 用户定：烂网络下看过的页别再走网络）。
+   版本是 PDF 的修改时间 + 大小，改过的 PDF 地址就变了，旧页不会被拿来用；只存最近 PDF_MAX 页（约 45MB），多了先删最早的。
+   Mac 那边也缓存着转好的页（省重转），两边各管一件事。 */
+const PDFC = "hub-pdf", PDF_MAX = 300;
 const SHELL = __SHELL__;
 self.addEventListener("install", e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).catch(() => {})); self.skipWaiting(); });
 self.addEventListener("activate", e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V && k !== COV).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V && k !== COV && k !== PDFC).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 self.addEventListener("fetch", e => {
   const u = new URL(e.request.url);
   if (u.origin !== location.origin || u.pathname.startsWith("/ws/")) return;
-  if (u.pathname.startsWith("/api/cover/") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cover(e));
+  if (u.pathname.startsWith("/api/cover/") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, COV, COV_MAX, "image/jpeg"));
+  if (u.pathname.startsWith("/f/") && u.searchParams.get("page") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, PDFC, PDF_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/api/") || u.pathname.startsWith("/f/")) return e.respondWith(viaPage(e));
   if (e.request.method !== "GET") return;
   e.respondWith(fetch(e.request).then(r => {
@@ -21,21 +26,21 @@ self.addEventListener("fetch", e => {
     return r;
   }).catch(() => caches.match(e.request).then(r => r || caches.match("/index.html"))));
 });
-async function cover(e) {
-  const c = await caches.open(COV), key = new Request(e.request.url);
+async function cached(e, name, max, type) {      // 地址里带版本、内容不会变的东西：本机有就用，没有经加密通道取了存下
+  const c = await caches.open(name), key = new Request(e.request.url);
   const hit = await c.match(key);
   if (hit) return hit;
   const r = await viaPage(e);
   if (r.status === 200) {
-    const b = await r.arrayBuffer(), h = { "Content-Type": r.headers.get("Content-Type") || "image/jpeg" };
-    e.waitUntil(c.put(key, new Response(b, { headers: h })).then(() => trim(c)).catch(() => {}));
+    const b = await r.arrayBuffer(), h = { "Content-Type": r.headers.get("Content-Type") || type };
+    e.waitUntil(c.put(key, new Response(b, { headers: h })).then(() => trim(c, max)).catch(() => {}));
     return new Response(b, { status: 200, headers: h });
   }
   return r;
 }
-async function trim(c) {
+async function trim(c, max) {
   const ks = await c.keys();                       // 按放进去的先后排
-  if (ks.length > COV_MAX) await Promise.all(ks.slice(0, ks.length - COV_MAX).map(k => c.delete(k)));
+  if (ks.length > max) await Promise.all(ks.slice(0, ks.length - max).map(k => c.delete(k)));
 }
 async function viaPage(e) {
   const req = e.request;

@@ -63,7 +63,7 @@ def push_box(s_key):
 
 # 远程能调的中台接口（用户定 2026-12-04）：配对 / 撤销、在 Mac 屏幕上弹窗的（访达、本机程序、跳 Terminal、测试通知）不在里面
 ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|live|live/screen|(project|session|item|thumb|cover)/.+)$")
-ALLOW_POST = re.compile(r"^/api/(speedtest|scan|live/settings|live/send|summarize|project/summaries|item/status|item/comment|resume|quick"
+ALLOW_POST = re.compile(r"^/api/(speedtest|scan|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick"
                         r"|project/confirm|project/ignore|project/new|project/session|upload|project/remove|project/remove-info|project/restore)$")
 
 
@@ -344,11 +344,13 @@ def _pdf_pages(src):
 
 
 def _pdf_page(src, page, width):
-    out = _cache(src, f"p{page}w{width}", "png")
+    """一页出图。JPEG（质量 85）：图多的页 2000px 宽 PNG 约 3.8MB、JPEG 约 0.2MB（2026-12-07 实测），
+    烂网络下 PNG 取到十几页后面就全空白（用户反馈）。"""
+    out = _cache(src, f"p{page}w{width}q85", "jpg")
     if not out.exists():
         stem = str(out)[:-4]
-        subprocess.run([_tool("pdftoppm"), "-f", str(page), "-l", str(page), "-singlefile", "-png", "-scale-to-x", str(width),
-                        "-scale-to-y", "-1", src, stem], capture_output=True, timeout=180)
+        subprocess.run([_tool("pdftoppm"), "-f", str(page), "-l", str(page), "-singlefile", "-jpeg", "-jpegopt", "quality=85",
+                        "-scale-to-x", str(width), "-scale-to-y", "-1", src, stem], capture_output=True, timeout=180)
     if not out.exists():
         raise RuntimeError("PDF 这一页出不来")
     return out.read_bytes()
@@ -774,7 +776,9 @@ class Relay:
             res = self.live.send(pid if isinstance(pid, int) else 0, keys=head.get("keys") if t == "keys" else None,
                                  text=head.get("text") if t == "text" else None, submit=bool(head.get("submit")),
                                  via=f"relay:{name}")
-            self.send(d, {"t": "sent", "pid": pid, "ok": bool(res.get("ok")), "error": res.get("error")})
+            tid = head.get("tid")                              # 页面给这段文字的编号：回执带回去，页面才知道哪段送到了（2026-12-07）
+            self.send(d, {"t": "sent", "pid": pid, "ok": bool(res.get("ok")), "error": res.get("error"),
+                          **({"tid": str(tid)[:40]} if tid else {})})
 
     def _login(self, d, rec, devs, env):
         """用远程密码登录：解得开 = 密码对 → 发会话钥匙；解不开记一次错，连错 MAX_FAILS 次锁死。"""
@@ -854,7 +858,8 @@ class Relay:
                     status, hdrs, data = 200, {"ct": "application/octet-stream"}, os.urandom(n)
             elif path.startswith("/f/"):
                 status, hdrs, data = self._file(path, hin)
-                if hin.get("orig") or "orig=1" in path:
+                rg = hin.get("range") or ""
+                if (hin.get("orig") or "orig=1" in path) and (not rg or rg.startswith("bytes=0-")):   # 分块取原件：只在第一块记一笔
                     _log(f"file orig via=relay:{name} {len(data)} 字节")
             else:
                 status, ct, data = self.api(method, path, body or None)
@@ -886,10 +891,11 @@ class Relay:
         size, kind = os.path.getsize(f), hitems.kind_of(f)
         ct = mimetypes.guess_type(f)[0] or "application/octet-stream"
         if kind == "pdf" and q.get("pages"):
-            return 200, {"ct": "application/json"}, json.dumps({"pages": _pdf_pages(f), "size": size}).encode()
+            v = f"{int(os.path.getmtime(f))}-{size}"     # 版本：页图地址带上它，浏览器缓存才不会拿旧页冒充改过的 PDF（2026-12-07）
+            return 200, {"ct": "application/json"}, json.dumps({"pages": _pdf_pages(f), "size": size, "v": v}).encode()
         if kind == "pdf" and q.get("page"):
             w = min(3000, max(400, int((q.get("w") or ["1600"])[0])))
-            return 200, {"ct": "image/png"}, _pdf_page(f, int(q["page"][0]), w)
+            return 200, {"ct": "image/jpeg"}, _pdf_page(f, int(q["page"][0]), w)
         if kind == "video" and not q.get("orig"):
             if q.get("vprep"):                           # 页面问：预览版好了没（小视频直接放原片）
                 if size <= VIDEO_PV_MIN:

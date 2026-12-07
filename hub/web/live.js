@@ -51,8 +51,10 @@ function lvCard(e, now) {
     e.remote ? `<span class="tag rc-tag" title="经 hub run 启动：可以在中台看屏幕、送按键和文字">可遥控</span>` : "",
   ].join("");
   const cold = e.state === "idle" && e.last_reply && e.last_reply + e.ttl_min * 60 < now;
-  return `<div class="lc s-${e.state} a-${e.agent}${cold ? " cold" : ""}${e.guess ? " guess" : ""}${e.jumpable ? "" : " nojump"}" data-pid="${e.pid}"
+  /* 关闭会话（2026-12-07 用户定）：电脑上鼠标移到卡片上右上角出现 ✕；手机上左滑卡片露出垃圾桶；都要二次确认 */
+  return `<div class="lcw"><button class="lc-del" data-pid="${e.pid}" aria-label="关闭会话" title="关闭会话">${LV_TRASH}<span>关闭</span></button><div class="lc s-${e.state} a-${e.agent}${cold ? " cold" : ""}${e.guess ? " guess" : ""}${e.jumpable ? "" : " nojump"}" data-pid="${e.pid}"
       role="button" tabindex="0" title="${e.jumpable ? "跳到这个终端标签" : "不在 Terminal.app 里，无法跳转"}">
+    <button class="lc-x" data-pid="${e.pid}" aria-label="关闭会话" title="关闭会话（像在终端里按两下 Ctrl+C，再关掉窗口）">${LV_X}</button>
     <div class="lc-top"><span class="pill"><i class="led"></i>${e.guess ? "可能在等你" : LV_STATE[e.state]}</span>
       <span class="badge"><span class="dot ${e.agent}"></span>${LV_NAME[e.agent] || e.agent}</span></div>
     <div class="lc-p">${esc(where)}</div>
@@ -61,8 +63,41 @@ function lvCard(e, now) {
       <span class="rg">${showRing ? lvRing(e, now) : ""}</span></div>
     <div class="lc-act">${e.project_id ? `<a href="#/p/${enc(e.project_id)}" class="lk" title="打开「${esc(where)}」的项目页：成果、会话都在那里">转到项目</a>` : ""}${e.key ? `<a href="#/s/${enc(e.key)}" class="lk">会话记录</a>` : ""}${e.remote ? `<button class="rc-open" data-pid="${e.pid}" title="看屏幕、送按键和文字">遥控</button>` : ""}<span class="go">${e.jumpable ? "跳过去 ↗" : "不在 Terminal"}</span></div>
     ${e.state === "working" ? `<i class="flow"></i>` : ""}
-  </div>`;
+  </div></div>`;
 }
+
+const LV_X = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>';
+const LV_TRASH = '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5h13M8 5.5V3.8h4v1.7M5.2 5.5l.8 11h8l.8-11M8.5 8.5v5M11.5 8.5v5"/></svg>';
+
+/* 关闭会话：先二次确认（在干活时提醒会打断），再请 Mac 像按两下 Ctrl+C 一样让 CLI 退出、关掉它的 Terminal 窗口 */
+function liveClose(pid, after) {
+  const e = LIVE.data && LIVE.data.agents.find(x => x.pid === +pid);
+  if (!e) return toast("这个 agent 已经不在了");
+  if (document.querySelector(".np-mask.lc-confirm")) return;          // 已经弹着一个了：不叠
+  const where = e.project || (e.cwd || "").split("/").filter(Boolean).pop() || "";
+  const d = npModal("关闭会话", `
+    <p style="margin:2px 0 8px"><b>${esc(LV_NAME[e.agent] || e.agent)}</b> · ${esc(where)}${e.title ? ` · ${esc(e.title)}` : ""}</p>
+    ${e.state === "working" ? `<p class="lc-warn">它正在干活：关闭会打断手上的任务，可能停在改了一半的地方。</p>` : ""}
+    <p class="sub" style="margin:0">会像在终端里按两下 Ctrl+C 一样让它退出，再关掉它的 Terminal 窗口。会话记录不会丢，之后可以在中台「继续会话」接着聊。</p>
+    <div class="np-b"><span class="spacer"></span><button class="btn" id="lcNo">取消</button><button class="btn danger" id="lcGo">关闭会话</button></div>`);
+  d.m.classList.add("lc-confirm");
+  d.$("#lcNo").onclick = d.close;
+  d.$("#lcGo").focus();
+  d.$("#lcGo").onclick = async () => {
+    const b = d.$("#lcGo"); if (b.disabled) return;
+    b.disabled = true; b.textContent = "关闭中…";
+    try {
+      const r = await api("/api/live/close", { pid: +pid });
+      d.close();
+      toast(r.tab === "closed" ? (r.forced ? "已关闭（Ctrl+C 没让它退出，发了结束信号）" : "已关闭会话和终端窗口")
+        : r.tab === "multi" ? "已退出；这个窗口里还有别的标签，Terminal 不让脚本单关一个标签，标签留着"
+        : "已退出 CLI；终端窗口没找到或还有程序在跑，没关");
+      if (after) after();
+      setTimeout(liveFetch, 300);
+    } catch (x) { toast("没关掉：" + x.message); b.disabled = false; b.textContent = "关闭会话"; }
+  };
+}
+window.liveClose = liveClose;
 
 function lvToggles(s, phone) {
   const t = (k, label, tip) => `<button class="tg${s[k] ? " on" : ""}" data-k="${k}" title="${tip}">${label}</button>`;
@@ -106,6 +141,12 @@ function liveRender() {
   if (focused) { const el = box.querySelector(`.lc[data-pid="${focused}"]`); if (el) el.focus(); }
 }
 
+const LV_SWIPE = 84;
+function lvSwipe(w) {               // 同一时间只开一张
+  if (LIVE.swiped && LIVE.swiped !== w) LIVE.swiped.classList.remove("swiped");
+  LIVE.swiped = w; if (w) w.classList.add("swiped");
+}
+
 async function liveJump(pid) {
   try { await api("/api/live/jump", { pid: +pid }); liveFetch(); }
   catch (e) { toast(e.message); }
@@ -124,12 +165,40 @@ function liveBind() {
       catch (e) { toast("失败：" + e.message); }
       return;
     }
+    const x = ev.target.closest(".lc-x, .lc-del");
+    if (x) { ev.stopPropagation(); lvSwipe(null); return liveClose(+x.dataset.pid); }
+    if (ev.target.closest(".lcw.swiped")) { ev.preventDefault(); return lvSwipe(null); }
     if (ev.target.closest("a")) return;
     const rc = ev.target.closest(".rc-open");
     if (rc) { rcOpen(+rc.dataset.pid); return; }
     const c = ev.target.closest(".lc");
     if (c && !c.classList.contains("nojump")) liveJump(c.dataset.pid);
   });
+  /* 手机左滑卡片：跟手左移，过一半松手就停在露出垃圾桶的位置；竖着滑照常翻页面 */
+  if (matchMedia("(pointer: coarse)").matches) {
+    let w = null, x0 = 0, y0 = 0, dx = 0, mode = "";
+    box.addEventListener("touchstart", ev => {
+      const c = ev.target.closest(".lcw"); w = c; mode = ""; dx = 0;
+      if (!c || ev.touches.length !== 1) { w = null; return; }
+      x0 = ev.touches[0].clientX; y0 = ev.touches[0].clientY;
+      if (LIVE.swiped && LIVE.swiped !== c) lvSwipe(null);
+    }, { passive: true });
+    box.addEventListener("touchmove", ev => {
+      if (!w) return;
+      const mx = ev.touches[0].clientX - x0, my = ev.touches[0].clientY - y0;
+      if (!mode) { if (Math.abs(mx) < 8 && Math.abs(my) < 8) return; mode = Math.abs(mx) > Math.abs(my) ? "h" : "v"; }
+      if (mode !== "h") return;
+      ev.preventDefault();
+      const base = w.classList.contains("swiped") ? -LV_SWIPE : 0;
+      dx = Math.max(-LV_SWIPE - 20, Math.min(0, base + mx));
+      w.classList.add("dragging"); w.querySelector(".lc").style.transform = `translateX(${dx}px)`;
+    }, { passive: false });
+    box.addEventListener("touchend", () => {
+      if (!w || mode !== "h") { w = null; return; }
+      w.classList.remove("dragging"); w.querySelector(".lc").style.transform = "";
+      lvSwipe(dx < -LV_SWIPE / 2 ? w : null); w = null;
+    }, { passive: true });
+  }
   box.addEventListener("keydown", ev => {
     if (ev.target.closest(".rc-open, a")) return;
     const c = ev.target.closest(".lc");
@@ -221,8 +290,10 @@ async function rcOpen(pid) {
       else if (h.t === "input") post("input", { data: b64e(b) });
       else if (h.t === "resize") post("resize", { size: h.size });
       else if (h.t === "keys" || h.t === "text") {
-        try { await api("/api/live/send", { pid: h.pid, ...(h.t === "keys" ? { keys: h.keys } : { text: h.text, submit: !!h.submit }) }); }
-        catch (x) { toast("没送进去：" + x.message); }
+        // 回执交给网页终端（和远程一样）：文字没送到时它把内容放回输入框
+        try { const r = await api("/api/live/send", { pid: h.pid, ...(h.t === "keys" ? { keys: h.keys } : { text: h.text, submit: !!h.submit }) });
+          t && t.onMessage({ t: "sent", pid: h.pid, tid: h.tid, ok: r.ok !== false, error: r.error }); }
+        catch (x) { if (h.t === "keys") toast("没送进去：" + x.message); t && t.onMessage({ t: "sent", pid: h.pid, tid: h.tid, ok: false, error: x.message }); }
       } else if (h.t === "screen") {
         try { const r = await api(`/api/live/screen?pid=${h.pid}`); t && t.onMessage({ t: "screen", pid: h.pid, ok: r.ok, text: r.text }); }
         catch { t && t.onMessage({ t: "screen", pid: h.pid, ok: false }); }

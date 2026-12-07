@@ -15,6 +15,7 @@
 import glob
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -124,6 +125,56 @@ return ""''') == "ok"
 
     def runs(self):
         return remote.runs()
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def signal(self, pid, sig):
+        try:
+            os.kill(pid, sig)
+            return True
+        except OSError:
+            return False
+
+    def close_tab(self, tty):
+        """agent 退出后关掉它所在的 Terminal 标签。AppleScript 关不了单个标签、只能关窗口（2026-12-07 实测）：
+        窗口里只有这一个标签、且标签里已没有程序在跑（busy = false）才关窗口，不会弹「要终止进程吗」；
+        窗口里还有别的标签：让这个标签的 shell 退出（标签留着，显示进程已完成）。返回 closed / multi / busy / none。"""
+        q = "/dev/" + tty
+        try:
+            return self._close_tab(q)
+        except Exception:
+            return "none"
+
+    def _close_tab(self, q):
+        out = _osa(f'''if application "Terminal" is not running then return "none"
+tell application "Terminal"
+ repeat with w in windows
+  repeat with t in tabs of w
+   if tty of t is "{q}" then
+    repeat 30 times
+     if not (busy of t) then exit repeat
+     delay 0.1
+    end repeat
+    if busy of t then return "busy"
+    if (count of tabs of w) > 1 then
+     do script "exit" in t
+     return "multi"
+    end if
+    close w
+    return "closed"
+   end if
+  end repeat
+ end repeat
+end tell
+return "none"''', timeout=15)
+        return out or "none"
 
     def tty_out(self, tty):
         """终端最后一次有输出的时间（/dev/ttysNNN 的修改时间随写入更新）；读不到返回 None。"""
@@ -261,6 +312,7 @@ class Live:
         self.sys = system or System()
         self.lookup = lookup or (lambda key, cwd, agent: {"key": key})
         self.clock = clock
+        self.sleep = time.sleep          # 关闭会话时等它退出；测试里换成假的
         self.notify_enabled = notify_enabled
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -813,6 +865,47 @@ class Live:
             self.seen[pid] = max(self.seen.get(pid, 0), self.clock())     # 你在操作它：之前的「完成」算看过
             self.wake.set()
         return res
+
+    def close(self, pid, via="web"):
+        """关闭会话（2026-12-07 用户定）：像在终端里连按两下 Ctrl+C 让 CLI 退出，再关掉它的 Terminal 标签。
+        经 hub run 的从包装送 Ctrl+C；其他的给进程发中断信号（等同 Ctrl+C）。用户观察 3 秒内就退出：等 5 秒，
+        中途没退再按一次；还没退发结束信号（各家 CLI 收到会照常保存会话再退出）再等 3 秒；仍没退就报告，不强杀。"""
+        e, run = self._entry(pid), self.runs.get(pid)
+        if not e:
+            return {"ok": False, "error": "这个 agent 已经不在了"}
+
+        def ctrl_c():
+            if run:
+                try:
+                    return bool(self.sys.send(run["sock"], {"op": "quit"}).get("ok"))
+                except Exception:
+                    pass
+            ok = self.sys.signal(pid, signal.SIGINT)
+            self.sleep(0.35)
+            return self.sys.signal(pid, signal.SIGINT) or ok
+
+        def gone(sec):
+            end = self.clock() + sec
+            while self.clock() < end:
+                if not self.sys.alive(pid):
+                    return True
+                self.sleep(0.2)
+            return not self.sys.alive(pid)
+
+        ctrl_c()
+        forced = False
+        if not gone(2.5):
+            ctrl_c()                      # 正在干活时第一下 Ctrl+C 只是打断，再按一次
+            if not gone(2.5):
+                forced = True
+                self.sys.signal(pid, signal.SIGTERM)
+                if not gone(3):
+                    _log(f"close via={via} pid={pid} agent={e['agent']} 没退出", "remote.log")
+                    return {"ok": False, "error": "按了 Ctrl+C、又发了结束信号，agent 还是没退出：到 Mac 上看看"}
+        tab = self.sys.close_tab(e["tty"]) if e.get("tty") else "none"
+        _log(f"close via={via} pid={pid} agent={e['agent']} forced={forced} tab={tab}", "remote.log")
+        self.wake.set()
+        return {"ok": True, "forced": forced, "tab": tab}
 
     def jump(self, pid):
         e = self._entry(pid)

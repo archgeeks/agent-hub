@@ -63,6 +63,15 @@ def _project_root(db, pid):
     return r["root"]
 
 
+def _upload_root(db, pid):
+    """上传能去的地方：正式项目，或随手问的文件夹（2026-12-07 用户：随手问新会话也要能传文件）。"""
+    if pid == "quick":
+        root = str(config.QUICK_DIR)
+        os.makedirs(root, exist_ok=True)
+        return root
+    return _project_root(db, pid)
+
+
 def cover_job(db, pid, iid):
     """封面要的 (项目根, 项目编号, 成果)；查库在锁里，生成在锁外。"""
     r = db.execute("select i.data, p.root from items i join projects p on p.id=i.pid where i.pid=? and i.id=?", (pid, iid)).fetchone()
@@ -312,6 +321,9 @@ def make_handler(hub, port, file_port=None):
                     elif t == "detach":
                         a.stop()
                     return self._send(200, {"ok": True})
+                if path == "/api/live/close":         # 关闭会话：Ctrl+C 让 CLI 退出，再关它的 Terminal 标签（要页面上二次确认）
+                    r = hub.live.close(int(body.get("pid") or 0), via=body.get("via") or "web")
+                    return self._send(200 if r.get("ok") else 400, r)
                 if path == "/api/live/send":
                     r = hub.live.send(int(body.get("pid") or 0), keys=body.get("keys"), text=body.get("text"),
                                       submit=bool(body.get("submit")))
@@ -445,15 +457,17 @@ def make_handler(hub, port, file_port=None):
             if n > hcreate.CHUNK_MAX:
                 return self._send(400, {"error": "分块太大"})
             data = self.rfile.read(n)
-            root = hub.query(_project_root, q.get("pid", ""))
+            root = hub.query(_upload_root, q.get("pid", ""))
             if not root:
-                return self._send(400, {"error": "只能传到正式项目里"})
+                return self._send(400, {"error": "只能传到正式项目或随手问里"})
             try:
-                r = hcreate.upload(root, q.get("name"), q.get("up"), int(q.get("off", "0")), int(q.get("total", "-1")), data)
+                r = hcreate.upload(root, q.get("name"), q.get("up"), int(q.get("off", "0")), int(q.get("total", "-1")), data,
+                                   sub=hcreate.dated_input(q.get("day")))
             except (hcreate.Refuse, ValueError) as e:
                 return self._send(400, {"error": str(e)})
             if r["done"]:
                 hcreate.clean_parts(root)
+                r["root"] = root
             return self._send(200, r)
 
         def _stream(self, pid, q):

@@ -462,6 +462,30 @@ class Remote(unittest.TestCase):
         log = (Path(config.HUB_HOME) / "logs" / "remote.log").read_text()
         self.assertIn("keys=2", log)
         self.assertNotIn("继续干", log)                                           # 日志只记字数，不记内容
+        # 关闭会话（2026-12-07）：经包装送两下 Ctrl+C → 退出 → 关它的 Terminal 窗口；不是经包装的发中断信号；不退出就报告
+        t = [0.0]
+        L.clock, L.sleep = (lambda: t[0]), (lambda d: t.__setitem__(0, t[0] + d))
+        fs.dead, fs.sigs, fs.closed = set(), [], []
+        fs.alive = lambda pid: pid not in fs.dead
+        fs.signal = lambda pid, sig: fs.sigs.append((pid, sig)) or True
+        fs.close_tab = lambda tty: fs.closed.append(tty) or "closed"
+        fs.sends = []
+        real_send = fs.send
+        fs.send = lambda sock, req: (fs.dead.add(501) if req.get("op") == "quit" else None) or real_send(sock, req)
+        r = L.close(501)
+        self.assertEqual((r["ok"], r["forced"], r["tab"]), (True, False, "closed"))
+        self.assertEqual((fs.sends, fs.closed, fs.sigs), ([("/x.sock", {"op": "quit"})], ["ttys010"], []))
+        import signal as S
+        r = L.close(600)                                                         # 不退：两轮 Ctrl+C（中断信号）+ 结束信号，仍不退 → 报告
+        self.assertFalse(r["ok"])
+        self.assertEqual([g for _, g in fs.sigs], [S.SIGINT, S.SIGINT, S.SIGINT, S.SIGINT, S.SIGTERM])
+        self.assertEqual(fs.closed, ["ttys010"])                                 # 没退就不关窗口
+        fs.sigs.clear()
+        fs.signal = lambda pid, sig: (fs.dead.add(pid) if sig == S.SIGTERM else None) or fs.sigs.append((pid, sig)) or True
+        r = L.close(600)                                                         # 结束信号后退出：算关掉了，标「强制」
+        self.assertEqual((r["ok"], r["forced"]), (True, True))
+        self.assertFalse(L.close(999)["ok"])
+        self.assertIn("close via=web pid=501", (Path(config.HUB_HOME) / "logs" / "remote.log").read_text())
 
 
 class RelayLink(unittest.TestCase):
@@ -563,6 +587,10 @@ class RelayLink(unittest.TestCase):
         self.dev_send(d, ks, {"t": "keys", "sn": sn, "seq": 4, "pid": 501, "keys": ["2"]})
         self.assertEqual([h["ok"] for h, _ in self.mac_msgs(d, ks)], [False, True])
         self.assertEqual(self.fs.sends, [("/x.sock", {"op": "keys", "keys": ["2"]})])
+        self.sent.clear()                                                             # 文字带 tid：回执原样带回（页面靠它放回没送到的字）
+        self.dev_send(d, ks, {"t": "text", "sn": sn, "seq": 5, "pid": 501, "text": "你好", "submit": True, "tid": "abc123"})
+        h, _ = self.mac_msgs(d, ks)[-1]
+        self.assertEqual((h["t"], h.get("tid")), ("sent", "abc123"))
         self.R.revoke(d)
         self.assertNotIn(d, self.relay_mod._load(self.relay_mod.DEVS, {}))
         self.assertEqual(self.relay_mod.parse(self.sent[-1])[0], {"ctl": "revoke", "d": d})
@@ -1157,19 +1185,26 @@ class NewProject(unittest.TestCase):
             self.assertEqual(code, 200, r2)
             # 分块上传：两块拼成一个文件，同名再传一次变「 (2)」；顺序错了拒绝；超大拒绝
             body = b"x" * 700 + b"y" * 300
+            # 放 input/<日期>/（页面给 day，一批跨午夜也同一个文件夹；格式不对用今天）
             for up in ("upAAAA01", "upAAAA02"):
-                c1, a = self.req(f"/api/upload?pid={pid}&name=a.txt&up={up}&off=0&total=1000", raw=body[:700], remote=True)
+                c1, a = self.req(f"/api/upload?pid={pid}&name=a.txt&up={up}&off=0&total=1000&day=20261207", raw=body[:700], remote=True)
                 self.assertEqual((c1, a["done"]), (200, False))
-                c2, b = self.req(f"/api/upload?pid={pid}&name=a.txt&up={up}&off=700&total=1000", raw=body[700:], remote=True)
+                c2, b = self.req(f"/api/upload?pid={pid}&name=a.txt&up={up}&off=700&total=1000&day=20261207", raw=body[700:], remote=True)
                 self.assertTrue(b["done"])
-            self.assertEqual(b["rel"], "input/a (2).txt")
-            self.assertEqual(open(os.path.join(root, "input", "a.txt"), "rb").read(), body)
+            self.assertEqual(b["rel"], "input/20261207/a (2).txt")
+            self.assertEqual(b["root"], root)
+            self.assertEqual(open(os.path.join(root, "input", "20261207", "a.txt"), "rb").read(), body)
+            today = time.strftime("%Y%m%d")
+            self.assertEqual(self.req(f"/api/upload?pid={pid}&name=d.txt&up=upFFFF01&off=0&total=1&day=..%2Fx", raw=b"1")[1].get("rel"), f"input/{today}/d.txt")
             self.assertEqual(self.req(f"/api/upload?pid={pid}&name=b.txt&up=upBBBB01&off=5&total=10", raw=b"12345")[0], 400)
             self.assertEqual(self.req(f"/api/upload?pid={pid}&name=c.txt&up=upCCCC01&off=0&total={300 << 20}", raw=b"1")[0], 400)
-            self.assertEqual(self.req(f"/api/upload?pid={pid}&name=..%2F..%2Fx.txt&up=upDDDD01&off=0&total=1", raw=b"1")[1].get("rel"), "input/x.txt")
-            self.assertEqual(self.req("/api/upload?pid=quick&name=a&up=upEEEE01&off=0&total=1", raw=b"1")[0], 400)   # 随手问不收
+            self.assertEqual(self.req(f"/api/upload?pid={pid}&name=..%2F..%2Fx.txt&up=upDDDD01&off=0&total=1", raw=b"1")[1].get("rel"), f"input/{today}/x.txt")
+            c, q = self.req("/api/upload?pid=quick&name=a.txt&up=upEEEE01&off=0&total=1&day=20261207", raw=b"1", remote=True)   # 随手问也收（2026-12-07）
+            self.assertEqual((c, q.get("rel")), (200, "input/20261207/a.txt"))
+            self.assertEqual(self.req("/api/upload?pid=bucket:misc&name=a&up=upEEEE02&off=0&total=1", raw=b"1")[0], 400)
             self.assertEqual(self.req("/api/project/pick", {}, remote=True)[0], 403)
             self.assertTrue(relay.allowed("POST", "/api/upload?pid=x&off=0"))
+            self.assertTrue(relay.allowed("POST", "/api/live/close"))
             self.assertTrue(relay.allowed("POST", "/api/project/new"))
             self.assertFalse(relay.allowed("POST", "/api/project/pick"))
             self.assertEqual(self.req("/api/project/session", {"pid": "quick", "agent": "claude"})[0], 400)

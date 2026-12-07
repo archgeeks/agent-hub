@@ -23,60 +23,145 @@ const REMOTE = !!window.HUB_REMOTE;
 document.addEventListener("click", e => { const el = e.target.closest("[data-tog]"); if (el) el.classList.toggle(el.dataset.tog); });
 document.addEventListener("error", e => { if (e.target && e.target.dataset && e.target.dataset.gone) e.target.remove(); }, true);
 const origBtn = u => REMOTE ? `<button class="btn" data-orig="${esc(u + (u.includes("?") ? "&" : "?") + "orig=1")}">取原件</button>` : "";
-/* 取原件（2026-12-06 改）：原来是 <a download> 让浏览器自己下载。实测 Windows Chrome 的下载不经 Service Worker，
-   直接打到中继拿到 404（下成「xxx.txt / 未发现文件」）；iPhone 上点了没反应还卡。
-   改成页面自己经加密通道取回（按钮上显示进度），再交给浏览器保存：
-   手机能分享文件的（iPhone）弹分享面板 →「存储到文件」；其他用 blob 链接下载。 */
-const origSaved = new WeakMap();            // 按钮 → 已取回的文件（分享要「手指刚点过」，取得久了就得再点一下）
-async function origSave(btn, f) {
-  const share = matchMedia("(pointer: coarse)").matches && navigator.canShare && navigator.canShare({ files: [f] });
-  if (share) {
-    try { await navigator.share({ files: [f] }); return true; }
-    catch (e) { if (e.name === "AbortError") return true; if (e.name !== "NotAllowedError") toast("分享没成：" + e.message); else return false; }
-  }
+/* 取原件（2026-12-07 改为分块续传）：页面自己经加密通道按 1MB 一块（Range）取，取完再交给浏览器保存。
+   - 原来整份一次传：40MB 经烂网络传到一半连接一断就前功尽弃（用户反馈：总在 50% 左右失败）；
+     整份一口气塞进中继还会把心跳堵在后面，反倒触发断线重连。
+   - 现在：一块失败只重取这一块，等连上了接着取；不设总时限、不放弃，直到取完或你点 ✕。
+   - 进度在顶部的下载条里（离开这一页也接着取）；电脑取完直接下载，手机点「保存」弹分享面板（存储到文件）。
+   - 原来的 <a download> 在 Windows Chrome 上不经 Service Worker、下到中继的 404（2026-12-06）。 */
+const DL = new Map();                        // 地址 → 正在取 / 取完待保存的任务
+const DL_CHUNK = 1 << 20;
+const mb = n => (n / 1048576).toFixed(n >= 10 * 1048576 ? 0 : 1);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+/* 手机取完给「保存」：直接下载。iPhone 主屏幕 App 里网页下不了文件（硬下会卡在预览里退不出来），走分享面板、选「存储到文件」。
+   曾加过单独的「分享」按钮（2026-12-07），实测 iPhone 网页分享 PDF 时面板里没有微信（系统按 App 的分享扩展声明筛掉了），
+   而先存到「文件」再分享就有；分享按钮和保存弹的是同一个面板，用户定去掉。 */
+const DL_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const DL_STANDALONE = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+async function origShare(f) {
+  if (!(navigator.canShare && navigator.canShare({ files: [f] }))) { toast("这个浏览器不能直接分享文件：先「保存」，再从文件里分享"); return false; }
+  try { await navigator.share({ files: [f] }); return true; }
+  catch (e) { if (e.name === "AbortError") return false; toast(e.name === "NotAllowedError" ? "再点一下分享" : "分享没成：" + e.message); return false; }
+}
+async function origSave(f) {
+  if (DL_IOS && DL_STANDALONE) return origShare(f);
   const a = document.createElement("a"), url = URL.createObjectURL(f);
   a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
   return true;
 }
-document.addEventListener("click", async e => {
+function dlBox() {
+  let q = document.querySelector(".dlq");
+  if (!q) { q = document.createElement("div"); q.className = "dlq"; document.body.appendChild(q); }
+  return q;
+}
+function dlStart(url) {
+  const name = decodeURIComponent(new URL(url, location.href).pathname.split("/").pop() || "file");
+  const job = { url, name, got: 0, total: 0, parts: [], stop: false, file: null };
+  DL.set(url, job);
+  const row = document.createElement("div"); row.className = "dlj";
+  row.innerHTML = `<div class="dlj-h"><b title="${esc(name)}">${esc(name)}</b><span class="dlj-s">准备取原件…</span><button class="dlj-x" title="取消">✕</button></div><div class="dlj-p"><i></i></div>`;
+  dlBox().appendChild(row);
+  const st = row.querySelector(".dlj-s"), bar = row.querySelector(".dlj-p i");
+  const done = () => { row.remove(); DL.delete(url); const q = document.querySelector(".dlq"); if (q && !q.children.length) q.remove(); };
+  row.querySelector(".dlj-x").onclick = () => { if (!job.file && !confirm(`不取「${name}」了？已取的 ${mb(job.got)} MB 会丢掉`)) return; job.stop = true; done(); };
+  (async () => {
+    let tries = 0, type = "application/octet-stream", t0 = performance.now(), g0 = 0;
+    while (!job.stop && (!job.total || job.got < job.total)) {
+      try {
+        const r = await fetch(url, { headers: { Range: `bytes=${job.got}-${job.got + DL_CHUNK - 1}` }, cache: "no-store" });
+        if (r.status === 404 || r.status === 400) { const j = await r.json().catch(() => ({})); throw Object.assign(new Error(j.error || "文件不在了"), { fatal: true }); }
+        if (r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
+        const b = new Uint8Array(await r.arrayBuffer());
+        type = (r.headers.get("Content-Type") || type).split(";")[0];
+        if (r.status === 200) { job.parts = [b]; job.got = job.total = b.length; break; }     // 没按片段给：就是整份
+        const m = (r.headers.get("Content-Range") || "").match(/\/(\d+)$/);
+        job.total = m ? +m[1] : job.total;
+        if (!b.length && job.got < job.total) throw new Error("空的一块");
+        job.parts.push(b); job.got += b.length; tries = 0;
+        const now = performance.now(), sp = now - t0 > 1500 ? (job.got - g0) / ((now - t0) / 1000) : 0;
+        if (now - t0 > 6000) { t0 = now; g0 = job.got; }
+        bar.style.width = (job.total ? job.got / job.total * 100 : 0) + "%";
+        st.textContent = `${job.total ? Math.floor(job.got * 100 / job.total) : 0}% · ${mb(job.got)}/${mb(job.total)} MB${sp ? ` · ${mb(sp)} MB/s` : ""}`;
+        if (!job.total) break;
+      } catch (e) {
+        if (job.stop) return;
+        if (e.fatal) { st.textContent = "取不了：" + e.message; row.classList.add("bad"); return; }
+        tries++;
+        const wait = Math.min(15000, 1000 * 2 ** Math.min(tries - 1, 4));     // 1、2、4、8、15 秒；取到一块就归零
+        st.textContent = `网络不好，${Math.round(wait / 1000)} 秒后重试 · 已取 ${mb(job.got)}/${job.total ? mb(job.total) : "?"} MB`;
+        row.classList.add("retry"); await sleep(wait); row.classList.remove("retry");
+      }
+    }
+    if (job.stop) return;
+    job.file = new File(job.parts, job.name, { type }); job.parts = [];
+    bar.style.width = "100%"; row.classList.add("ok");
+    if (matchMedia("(pointer: coarse)").matches) {        // 手机：分享面板要「手指刚点过」，给按钮；保存、分享都能点，点 ✕ 才收起
+      st.innerHTML = `<span>取到了 ${mb(job.file.size)} MB</span><button class="btn primary dlj-save">保存</button>`;
+      st.querySelector(".dlj-save").onclick = async () => { if (await origSave(job.file) && !(DL_IOS && DL_STANDALONE)) toast("已保存到下载"); };
+    } else { st.textContent = "取到了，正在保存…"; if (await origSave(job.file)) done(); }
+  })();
+}
+document.addEventListener("click", e => {
   const btn = e.target.closest("[data-orig]"); if (!btn) return;
   e.preventDefault();
-  const got = origSaved.get(btn);
-  if (got) { if (await origSave(btn, got)) { btn.textContent = "取原件"; origSaved.delete(btn); } return; }
-  if (btn.disabled) return;
-  btn.disabled = true; const label = btn.textContent; btn.textContent = "取原件…";
-  try {
-    const r = await fetch(btn.dataset.orig);
-    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || "HTTP " + r.status); }
-    const total = +r.headers.get("Content-Length") || 0, parts = []; let n = 0;
-    const rd = r.body && r.body.getReader();
-    if (rd) for (;;) {
-      const { done, value } = await rd.read(); if (done) break;
-      parts.push(value); n += value.length;
-      btn.textContent = total ? `取原件 ${Math.floor(n * 100 / total)}%` : `取原件 ${(n / 1048576).toFixed(1)}MB`;
-    } else parts.push(new Uint8Array(await r.arrayBuffer()));
-    const cd = r.headers.get("Content-Disposition") || "", m = cd.match(/filename\*=UTF-8''([^;]+)/);
-    const name = m ? decodeURIComponent(m[1]) : decodeURIComponent(new URL(btn.dataset.orig, location.href).pathname.split("/").pop() || "file");
-    const f = new File(parts, name, { type: (r.headers.get("Content-Type") || "application/octet-stream").split(";")[0] });
-    btn.disabled = false;
-    if (await origSave(btn, f)) btn.textContent = label;
-    else { origSaved.set(btn, f); btn.textContent = "已取到，点这里保存"; }
-  } catch (x) { toast("取原件没成：" + x.message); btn.textContent = label; btn.disabled = false; }
+  const u = btn.dataset.orig;
+  if (DL.has(u)) return toast("已经在取了，看顶部的下载条");
+  dlStart(u);
 });
-const remoteHtml = thumb => `<div class="panel"><p>网页成果要在隔离环境里运行（它的脚本不能碰到中台），远程打开这一步还没做；先看封面，或回 Mac 上打开。</p>${thumb ? `<img class="rthumb" src="${thumb}" data-gone="1">` : ""}</div>`;
+/* PDF 逐页看（2026-12-07 改）：烂网络下浏览器一次发一堆页图请求、PNG 又大，取到十几页后面全空白（用户反馈）。
+   现在：页图是 JPEG（Mac 那边出、Mac 也缓存着免得重转）；看过的页存在本设备（Service Worker，带版本），再开不走网络；最多同时取 2 页，先取屏幕上看得到的，再按页码往下；
+   取不到的页显示「重试中」、过几秒自动再取，不放弃；占位按第一页的长宽比，页面不跳。 */
 async function pdfPages(el) {
   const u = el.dataset.u;
-  let n = 0, size = 0, err = "";
-  try { const r = await fetch(u + "?pages=1"), j = await r.json(); n = r.ok ? j.pages : 0; size = j.size || 0; err = j.error || ""; } catch (e) { err = e.message; }
+  let n = 0, size = 0, err = "", ver = "";
+  for (let k = 0; ; k++) {           // 页数也要能等：网络不好时多试几次
+    try { const r = await fetch(u + "?pages=1", { cache: "no-store" }), j = await r.json(); n = r.ok ? j.pages : 0; size = j.size || 0; err = j.error || ""; ver = j.v || ""; if (r.ok || r.status < 500) break; }
+    catch (e) { err = e.message; }
+    if (k >= 5 || !el.isConnected) break;
+    el.innerHTML = `<div class="panel sub">网络不好，正在重试取页数（第 ${k + 1} 次）…</div>`; await sleep(2000 * (k + 1));
+  }
   if (!n) {          // 出不了页图：小的直接显示原 PDF，大的给取原件
     el.innerHTML = size && size <= 10 * 1024 * 1024 ? `<iframe class="vframe" src="${u}"></iframe>`
       : `<div class="panel">逐页预览出不来（${esc(err || "原因不明")}），可以点上面「取原件」。</div>`;
     return;
   }
-  const w = Math.min(2400, Math.ceil(el.clientWidth * (window.devicePixelRatio || 1) / 400) * 400 || 1600);
-  el.innerHTML = `<div class="sub" style="margin-bottom:6px">共 ${n} 页（逐页按需取，点页面放大）</div>` +
-    Array.from({ length: Math.min(n, 800) }, (_, i) => `<div class="pg"><img loading="lazy" alt="第 ${i + 1} 页" src="${u}?page=${i + 1}&w=${w}" data-tog="zoom"><span>${i + 1}</span></div>`).join("");
+  /* 页图宽度只取三档（2026-12-07 用户定：预览 1536 够了）：屏幕要多少取最近的一档，档位少，浏览器缓存才容易命中 */
+  const need = (el.clientWidth || 900) * (window.devicePixelRatio || 1), w = need <= 800 ? 768 : need <= 1200 ? 1152 : 1536;
+  const N = Math.min(n, 800);
+  el.innerHTML = `<div class="sub" style="margin-bottom:6px">共 ${n} 页（看到哪页取哪页，点页面放大）</div>` +
+    Array.from({ length: N }, (_, i) => `<div class="pg" data-p="${i + 1}"><div class="pg-ph">第 ${i + 1} 页</div><span>${i + 1}</span></div>`).join("");
+  const want = new Set(), vis = new Set(); let active = 0;
+  const near = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { want.add(+e.target.dataset.p); near.unobserve(e.target); } pump(); }, { rootMargin: "1500px 0px" });
+  const seen = new IntersectionObserver(es => { for (const e of es) (e.isIntersecting ? vis.add : vis.delete).call(vis, +e.target.dataset.p); pump(); });
+  el.querySelectorAll(".pg").forEach(p => { near.observe(p); seen.observe(p); });
+  function pump() {
+    if (!el.isConnected) { near.disconnect(); seen.disconnect(); return; }
+    while (active < 2 && want.size) {
+      const v = [...want].filter(p => vis.has(p)), p = Math.min(...(v.length ? v : [...want]));
+      want.delete(p); active++;
+      load(p).finally(() => { active--; pump(); });
+    }
+  }
+  async function load(p) {
+    const pg = el.querySelector(`.pg[data-p="${p}"]`), ph = pg.querySelector(".pg-ph");
+    ph.textContent = `第 ${p} 页 · 取中…`;
+    for (let k = 1; el.isConnected; k++) {
+      try {
+        const r = await fetch(`${u}?page=${p}&w=${w}${ver ? "&v=" + encodeURIComponent(ver) : ""}`);   // 带版本：远程的 Service Worker 按它缓存在本设备
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        const b = await r.blob(); if (!b.size) throw new Error("空的");
+        const img = new Image(); img.alt = `第 ${p} 页`; img.dataset.tog = "zoom";
+        img.src = URL.createObjectURL(b); await img.decode().catch(() => {});
+        if (img.naturalWidth && !el.style.getPropertyValue("--ar")) el.style.setProperty("--ar", `${img.naturalWidth} / ${img.naturalHeight}`);
+        ph.replaceWith(img); return;
+      } catch (e) {
+        const wait = Math.min(15000, 1500 * 2 ** Math.min(k - 1, 3));
+        ph.textContent = `第 ${p} 页 · 网络不好，${Math.round(wait / 1000)} 秒后重试（第 ${k} 次）`; ph.classList.add("retry");
+        await sleep(wait); ph.classList.remove("retry"); ph.textContent = `第 ${p} 页 · 取中…`;
+      }
+    }
+  }
 }
 /* 远程看视频（2026-12-05）：大视频先问 Mac 要 720p 预览版（没有就在 Mac 上现转，这里显示进度）；也可以直接看原片（按片段边收边播） */
 const mbs = n => n >= 1048576 ? (n / 1048576).toFixed(n >= 104857600 ? 0 : 1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
