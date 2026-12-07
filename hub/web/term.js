@@ -75,8 +75,18 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
     return out;
   }
   const ta = v.querySelector("#ttxt");
+  /* 「Mac 原宽」时终端只有 Mac 那么多列：在宽屏上居中，下面的按键和输入框跟它同宽居中（2026-12-06 用户：电脑上靠左一窄条很怪）。
+     宽度取网页终端实际画出来的宽度；屏幕比它窄时照旧靠左、左右滑。「适配屏宽」时铺满。 */
+  const center = () => {
+    const sc = v.querySelector(".xterm-screen"), need = sc ? sc.offsetWidth + 22 : 0;   // 加上右边滚动条（14px）和框的内边距
+    const on = !t.fit && need > 22 && v.clientWidth > need + 40;                          // 放不下就完全照旧
+    v.classList.toggle("tcenter", on);
+    if (on) v.style.setProperty("--tw", need + "px");
+  };
+  term.onResize(() => { center(); requestAnimationFrame(center); });
+  t.center = center;
   const fitLabel = () => { v.querySelector("#tfit").innerHTML = t.fit ? '<span class="tlong">适配屏宽</span><span class="tshort">适配</span>' : '<span class="tlong">Mac 原宽</span><span class="tshort">原宽</span>'; };   // 手机上用短的，把位置留给项目名
-  fitLabel();
+  fitLabel(); requestAnimationFrame(center);
   t.attach = () => { if (t.snap) return; t.width = v.querySelector("#tbox").clientWidth; send({ t: "attach", ...(t.fit ? { size: measure() } : {}) }); };
   t.onMessage = (h, b) => {
     if (h.pid !== t.pid) return;
@@ -138,7 +148,29 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
       };
       fling = requestAnimationFrame(step);
     }, { passive: true });
-    box.addEventListener("click", () => { if (!moved && !t.full) ta.focus(); moved = false; });   // 点一下（没滑）= 到下面输入框打字
+    /* 点一下（没滑）：程序开了鼠标跟踪（Claude Code 就是）时 = 在那一格点一下鼠标，像电脑上用鼠标点一样
+       （2026-12-06 用户：iPhone 上点 Claude Code 画的「Jump to bottom」没反应，Windows 用鼠标点有效）；
+       没开鼠标跟踪时照旧 = 到下面输入框打字。 */
+    box.addEventListener("click", e => {
+      const was = moved; moved = false; if (was) return;
+      if (tapClick(e.clientX, e.clientY)) return;
+      if (!t.full) ta.focus();
+    });
+  }
+  function tapClick(cx, cy) {
+    const mode = term.modes && term.modes.mouseTrackingMode;
+    if (!mode || mode === "none") return false;
+    const sc = box.querySelector(".xterm-screen"); if (!sc) return false;
+    const r = sc.getBoundingClientRect();
+    if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return false;
+    const x = Math.min(term.cols, Math.floor((cx - r.left) / (r.width / term.cols)) + 1);
+    const y = Math.min(term.rows, Math.floor((cy - r.top) / (r.height / term.rows)) + 1);
+    const enc = term._core?.coreMouseService?.activeEncoding || "SGR";
+    const seq = enc === "DEFAULT"
+      ? "\x1b[M" + String.fromCharCode(32, 32 + x, 32 + y) + (mode === "x10" ? "" : "\x1b[M" + String.fromCharCode(35, 32 + x, 32 + y))
+      : `\x1b[<0;${x};${y}M` + (mode === "x10" ? "" : `\x1b[<0;${x};${y}m`);
+    send({ t: "input" }, te.encode(seq));
+    return true;
   }
   t.wheelAcc = 0;
   t.scroll = scroll;
@@ -230,7 +262,7 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   };
   setFull(false);
   fullBtn.onclick = () => setFull(!t.full);
-  v.querySelector("#tfit").onclick = () => { t.fit = !t.fit; localStorage.setItem("hub.fit", t.fit ? "1" : "0"); fitLabel();
+  v.querySelector("#tfit").onclick = () => { t.fit = !t.fit; localStorage.setItem("hub.fit", t.fit ? "1" : "0"); fitLabel(); center();   // 先改排版再量宽度
     if (!t.snap) send({ t: "resize", size: t.fit ? measure() : null }); };
   v.querySelector(".tkeys").onclick = ev => { const k = ev.target.closest("button"); if (k) send({ t: "keys", keys: [k.dataset.k] }); };
   v.querySelector(".tbar").addEventListener("click", ev => {
@@ -243,7 +275,7 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   ta.onkeydown = ev => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); go(); } };
   v.querySelector("#tgo").onclick = go;
   v.querySelector("#tback").onclick = () => history.back();
-  t.onResize = () => { const w = box.clientWidth; if (!t.snap && t.fit && Math.abs(w - t.width) > 20) { t.width = w; send({ t: "resize", size: measure() }); } };
+  t.onResize = () => { center(); const w = box.clientWidth; if (!t.snap && t.fit && Math.abs(w - t.width) > 20) { t.width = w; send({ t: "resize", size: measure() }); } };
   // 全屏 / 恢复、键盘弹起收起都会改高度（只看行数，宽度变化由 onResize 管）：按行数变化去要新大小（宽度没变时上面那条不会触发）
   if (window.ResizeObserver) { let rows = 0; new ResizeObserver(() => { if (t.snap || !t.fit) return; const m = measure(); if (rows && m.rows !== rows && cur === t) send({ t: "resize", size: m }); rows = m.rows; }).observe(box); }
   // 切到后台：把大小还给 Mac（手机锁屏、切走时 Mac 那边不再一直窄着）；回来再要

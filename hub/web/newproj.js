@@ -13,8 +13,22 @@ function npModal(title, inner) {
   document.body.appendChild(m);
   const close = () => m.remove();
   m.querySelector(".np-x").onclick = close;
-  m.addEventListener("click", e => { if (e.target === m) close(); });
-  m.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
+  /* 别把写了一半的内容关掉（2026-12-06 用户：Windows 上写了半天，弹窗两次莫名消失）：
+     ① 在框里按下鼠标拖选、松手落在框外，click 落在遮罩上——只有按下和松开都在遮罩上才算「点框外」；
+     ② 中文输入法按 Esc 是取消候选字，不是关窗；③ 已经写了字时，点框外、按 Esc 都不关，只认 ✕。 */
+  const typed = () => [...m.querySelectorAll("textarea, input:not([type=checkbox])")].some(x => x.value.trim() && x.value !== x.defaultValue);
+  let downOnMask = false;
+  m.addEventListener("mousedown", e => { downOnMask = e.target === m; });
+  m.addEventListener("click", e => {
+    if (e.target !== m || !downOnMask) return;
+    if (typed()) return toast("内容还在，要关掉请点右上角 ✕");
+    close();
+  });
+  m.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+    if (typed()) return toast("内容还在，要关掉请点右上角 ✕");
+    close();
+  });
   return { m, close, $: s => m.querySelector(s) };
 }
 
@@ -110,8 +124,10 @@ function npSession(p) {
   const files = NP_UPLOADED[p.id] || [];
   const lastAg = localStorage.getItem("hub.quick.agent") || "claude";
   const pre = files.length ? `我刚把这些文件放进了项目：${files.join("、")}。\n` : "";
+  // 草稿：每个项目一份，边写边存；弹窗不管怎么关掉，再点「新会话」都还在，开成功才清
+  const dkey = "hub.np.draft." + p.id, draft = localStorage.getItem(dkey) || "";
   const d = npModal(`在「${p.name}」开新会话`, `
-    <textarea id="npText" rows="4" placeholder="第一句话（可以不写，开空白对话）">${esc(pre)}</textarea>
+    <textarea id="npText" rows="4" placeholder="第一句话（可以不写，开空白对话）">${esc(draft ? (pre && !draft.includes(pre.trim()) ? draft.replace(/\s*$/, "\n") + pre : draft) : pre)}</textarea>
     <div class="qk-bar" style="margin-top:10px">
       <div class="qk-seg">${QK_AGENTS.map(([k, n]) => `<button class="qk-ag${k === lastAg ? " on" : ""}" data-ag="${k}"><span class="dot ${QK_DOT[k]}"></span>${n}</button>`).join("")}</div>
       <span class="spacer"></span>
@@ -122,13 +138,16 @@ function npSession(p) {
   let agent = lastAg;
   const ta = d.$("#npText");
   ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  const save = () => { if (ta.value.trim()) localStorage.setItem(dkey, ta.value); else localStorage.removeItem(dkey); };
+  ta.addEventListener("input", save);
+  if (draft) toast("接着上次没发出去的草稿写");
   d.m.querySelectorAll(".qk-ag").forEach(b => b.onclick = () => {
     agent = b.dataset.ag; localStorage.setItem("hub.quick.agent", agent);
     d.m.querySelectorAll(".qk-ag").forEach(x => x.classList.toggle("on", x === b));
   });
   d.$("#npUp").onclick = () => npUpload(p.id, rels => {
     ta.value = (ta.value.trim() ? ta.value.replace(/\s*$/, "\n") : "") + `我刚把这些文件放进了项目：${rels.join("、")}。\n`;
-    ta.focus();
+    ta.focus(); save();
   });
   const start = async () => {
     const btn = d.$("#npStart"); if (btn.disabled) return;
@@ -136,7 +155,7 @@ function npSession(p) {
     const before = new Set(((LIVE.data && LIVE.data.agents) || []).map(a => a.pid));
     try {
       const r = await api("/api/project/session", { pid: p.id, agent, text: ta.value.trim() });
-      delete NP_UPLOADED[p.id];
+      delete NP_UPLOADED[p.id]; localStorage.removeItem(dkey);
       d.close();
       if (!REMOTE) return toast("已新开 Terminal 窗口");
       toast("Mac 上已开 Terminal，等它启动…");

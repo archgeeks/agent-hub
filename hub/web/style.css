@@ -298,7 +298,7 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .s-waiting .lc-d .tx { color: var(--st-ask); font-weight: 600; }
 .tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 3px; }
 .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; background: var(--panel); }
-.lc-act { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font-size: 12px; }
+.lc-act { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 4px; font-size: 12px; }
 .lc-act .lk { color: var(--muted); } .lc-act .lk:hover { color: var(--accent); }
 .lc-act .go { color: var(--c); font-weight: 600; opacity: 0; transition: opacity .15s; margin-left: auto; }
 .lc:hover .go, .lc:focus-visible .go, .s-waiting .go, .s-done .go { opacity: 1; }
@@ -447,6 +447,9 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .tsp { flex: 1; }
 .tbox { flex: 1; min-height: 0; background: #151514; padding: 4px; overflow: auto; touch-action: pan-x; }   /* 竖着滑由 term.js 接管 */
 #term { height: 100%; }
+/* 「Mac 原宽」居中：终端、按键、输入框同宽（--tw 由 term.js 按实际画出的宽度给）；屏幕更窄时 max() 退回原来的边距 */
+.tv.tcenter #term { width: var(--tw, 100%); margin: 0 auto; }
+.tv.tcenter .tkeys, .tv.tcenter .tinp { padding-left: max(10px, calc((100% - var(--tw, 100%)) / 2)); padding-right: max(10px, calc((100% - var(--tw, 100%)) / 2)); }
 .tb.ticon { display: inline-flex; align-items: center; justify-content: center; padding: 4px 8px; color: var(--text); }
 .tv.tfull .tkeys, .tv.tfull .tinp { display: none; }
 .tv.tfull .tbox { padding-bottom: calc(env(safe-area-inset-bottom) + 4px); }

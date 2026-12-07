@@ -22,7 +22,48 @@ const REMOTE = !!window.HUB_REMOTE;
 /* 不用写在标签里的事件代码（远程页面的安全策略不允许）：点图切换适应 / 放大，加载失败的图拿掉 */
 document.addEventListener("click", e => { const el = e.target.closest("[data-tog]"); if (el) el.classList.toggle(el.dataset.tog); });
 document.addEventListener("error", e => { if (e.target && e.target.dataset && e.target.dataset.gone) e.target.remove(); }, true);
-const origBtn = u => REMOTE ? `<a class="btn" href="${u}${u.includes("?") ? "&" : "?"}orig=1" download>取原件</a>` : "";
+const origBtn = u => REMOTE ? `<button class="btn" data-orig="${esc(u + (u.includes("?") ? "&" : "?") + "orig=1")}">取原件</button>` : "";
+/* 取原件（2026-12-06 改）：原来是 <a download> 让浏览器自己下载。实测 Windows Chrome 的下载不经 Service Worker，
+   直接打到中继拿到 404（下成「xxx.txt / 未发现文件」）；iPhone 上点了没反应还卡。
+   改成页面自己经加密通道取回（按钮上显示进度），再交给浏览器保存：
+   手机能分享文件的（iPhone）弹分享面板 →「存储到文件」；其他用 blob 链接下载。 */
+const origSaved = new WeakMap();            // 按钮 → 已取回的文件（分享要「手指刚点过」，取得久了就得再点一下）
+async function origSave(btn, f) {
+  const share = matchMedia("(pointer: coarse)").matches && navigator.canShare && navigator.canShare({ files: [f] });
+  if (share) {
+    try { await navigator.share({ files: [f] }); return true; }
+    catch (e) { if (e.name === "AbortError") return true; if (e.name !== "NotAllowedError") toast("分享没成：" + e.message); else return false; }
+  }
+  const a = document.createElement("a"), url = URL.createObjectURL(f);
+  a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return true;
+}
+document.addEventListener("click", async e => {
+  const btn = e.target.closest("[data-orig]"); if (!btn) return;
+  e.preventDefault();
+  const got = origSaved.get(btn);
+  if (got) { if (await origSave(btn, got)) { btn.textContent = "取原件"; origSaved.delete(btn); } return; }
+  if (btn.disabled) return;
+  btn.disabled = true; const label = btn.textContent; btn.textContent = "取原件…";
+  try {
+    const r = await fetch(btn.dataset.orig);
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || "HTTP " + r.status); }
+    const total = +r.headers.get("Content-Length") || 0, parts = []; let n = 0;
+    const rd = r.body && r.body.getReader();
+    if (rd) for (;;) {
+      const { done, value } = await rd.read(); if (done) break;
+      parts.push(value); n += value.length;
+      btn.textContent = total ? `取原件 ${Math.floor(n * 100 / total)}%` : `取原件 ${(n / 1048576).toFixed(1)}MB`;
+    } else parts.push(new Uint8Array(await r.arrayBuffer()));
+    const cd = r.headers.get("Content-Disposition") || "", m = cd.match(/filename\*=UTF-8''([^;]+)/);
+    const name = m ? decodeURIComponent(m[1]) : decodeURIComponent(new URL(btn.dataset.orig, location.href).pathname.split("/").pop() || "file");
+    const f = new File(parts, name, { type: (r.headers.get("Content-Type") || "application/octet-stream").split(";")[0] });
+    btn.disabled = false;
+    if (await origSave(btn, f)) btn.textContent = label;
+    else { origSaved.set(btn, f); btn.textContent = "已取到，点这里保存"; }
+  } catch (x) { toast("取原件没成：" + x.message); btn.textContent = label; btn.disabled = false; }
+});
 const remoteHtml = thumb => `<div class="panel"><p>网页成果要在隔离环境里运行（它的脚本不能碰到中台），远程打开这一步还没做；先看封面，或回 Mac 上打开。</p>${thumb ? `<img class="rthumb" src="${thumb}" data-gone="1">` : ""}</div>`;
 async function pdfPages(el) {
   const u = el.dataset.u;

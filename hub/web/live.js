@@ -59,7 +59,7 @@ function lvCard(e, now) {
     <div class="lc-t">${esc(e.title || "（新会话）")}</div>
     <div class="lc-b"><div class="lc-d"><div class="tx">${lvDetail(e, now)}</div>${tags ? `<div class="tags">${tags}</div>` : ""}</div>
       <span class="rg">${showRing ? lvRing(e, now) : ""}</span></div>
-    <div class="lc-act">${e.key ? `<a href="#/s/${enc(e.key)}" class="lk">会话记录</a>` : ""}${e.remote ? `<button class="rc-open" data-pid="${e.pid}" title="看屏幕、送按键和文字">遥控</button>` : ""}<span class="go">${e.jumpable ? "跳过去 ↗" : "不在 Terminal"}</span></div>
+    <div class="lc-act">${e.project_id ? `<a href="#/p/${enc(e.project_id)}" class="lk" title="打开「${esc(where)}」的项目页：成果、会话都在那里">转到项目</a>` : ""}${e.key ? `<a href="#/s/${enc(e.key)}" class="lk">会话记录</a>` : ""}${e.remote ? `<button class="rc-open" data-pid="${e.pid}" title="看屏幕、送按键和文字">遥控</button>` : ""}<span class="go">${e.jumpable ? "跳过去 ↗" : "不在 Terminal"}</span></div>
     ${e.state === "working" ? `<i class="flow"></i>` : ""}
   </div>`;
 }
@@ -75,7 +75,7 @@ function lvToggles(s, phone) {
 
 /* 结构没变（同样的卡片、状态、标签）就只改时间文字和环，不整块重画：不吞点击、不打断悬停 */
 function lvSig(d) {
-  return JSON.stringify([d.settings, d.phone_ready, d.agents.map(e => [e.pid, e.state, e.guess, e.title, e.project, e.tool, e.watching, e.precise, e.ctx, e.jumpable, e.key, e.remote, e.bg])]);
+  return JSON.stringify([d.settings, d.phone_ready, d.agents.map(e => [e.pid, e.state, e.guess, e.title, e.project, e.project_id, e.tool, e.watching, e.precise, e.ctx, e.jumpable, e.key, e.remote, e.bg])]);
 }
 function liveTick() {
   const box = document.getElementById("live"), d = LIVE.data;
