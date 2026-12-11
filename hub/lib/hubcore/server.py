@@ -19,6 +19,7 @@ from . import projects as hp
 from . import live as hlive
 from . import relay as hrelay
 from . import create as hcreate
+from . import flowboard
 
 
 def _osa_quote(s):
@@ -91,6 +92,7 @@ class Hub:
         self.live = hlive.Live(lookup=lambda key, cwd, agent: self.query(hlive.db_lookup, key, cwd, agent))
         self.relay = hrelay.Relay(self.live, resolve=self.resolve_file)       # 远程中继：serve() 里才真正连
         self.terms = {}                                                        # 本机中台页面开着的网页终端：编号 → Attach
+        self.flow = self.live.flow = flowboard.Board(self.live)                 # Flow 出片进度：只读状态、只提醒
         self.live.web = self.relay                                             # 手机提醒走网页推送
 
     def resolve_file(self, pid, rel):
@@ -256,6 +258,13 @@ def make_handler(hub, port, file_port=None):
                     return self._send(200, hub.query(indexer.search, q.get("q", ""), q.get("project") or None))
                 if path == "/api/live":
                     return self._send(200, hub.live.snapshot())
+                if path == "/api/flow":
+                    return self._send(200, hub.query(hub.flow.snapshot))
+                if path.startswith("/api/flow/thumb/"):  # 地址带 v=修改时间，可长期缓存
+                    rid, _, iid = path[len("/api/flow/thumb/"):].partition("/")
+                    j = hub.query(hub.flow.thumb_job, rid, iid)
+                    b = j and hub.flow.thumb_make(*j)
+                    return self._send(200, b, "image/jpeg", "public, max-age=31536000, immutable") if b else self._send(404, b"", "text/plain")
                 if path == "/api/relay":
                     return self._send(200, hub.relay.status())
                 if path == "/api/live/screen":
@@ -291,7 +300,17 @@ def make_handler(hub, port, file_port=None):
                     return self._send(200, {"ok": True})
                 if path == "/api/live/event":
                     return self._send(200, {"ok": hub.live.event(body)})
+                if path in ("/api/flow/stop", "/api/flow/go"):       # 只放旗子，脚本自己看
+                    ok = hub.flow.flag(body.get("id"), path.rsplit("/", 1)[1])
+                    return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "这一批已经不在跑了"})
+                if path == "/api/flow/show":
+                    d = hub.flow._get(body.get("id"))
+                    ok = bool(d) and hub.flow._front(d.get("port"))
+                    return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "专用 Chrome 没开，或没开调试端口"})
                 if path == "/api/live/jump":
+                    d = hub.flow.owns(int(body.get("pid") or 0))         # 点的是 Flow 的通知
+                    if d:
+                        return self._send(200, {"ok": hub.flow.show(d)})
                     ok = hub.live.jump(int(body.get("pid") or 0))
                     return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "找不到这个终端标签（只支持 Terminal.app）"})
                 if path in ("/api/relay/pair", "/api/relay/revoke", "/api/relay/enable", "/api/relay/push-test", "/api/relay/preview-clear"):

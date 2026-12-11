@@ -101,12 +101,13 @@ function renderSide(cur) {
   $("#side").innerHTML = `<a href="#/" class="${cur === "home" ? "on" : ""}"><span class="nm">总览</span></a>` +
     `<a href="#/recent" class="${cur === "recent" ? "on" : ""}"><span class="nm">最近交付</span></a>` +
     `<a href="#/quick" class="${cur === "quick" ? "on" : ""}"><span class="nm">随手问</span><span class="ct">${(OV.projects.find(p => p.id === "quick") || {}).total || ""}</span></a>` +
+    `<a href="#/flow" class="${cur === "flow" ? "on" : ""}"><span class="nm">Flow 控制台</span></a>` +
     sec("project", "项目", g("project")) + sec("pending", "待确认", g("pending")) + sec("bucket", "其他", g("bucket"));
   $("#side").querySelectorAll(".sec h4").forEach(h => h.onclick = () => {
     const box = h.parentElement, k = box.dataset.sec, open = box.classList.toggle("shut") === false;
     localStorage.setItem("hub.sec." + k, open ? "1" : "0");
   });
-  if (typeof liveBadge === "function") liveBadge();
+  if (typeof liveBadge === "function") { liveBadge(); flowBadge(LIVE.data && LIVE.data.flow); }
   const ls = OV.last_scan;
   $("#scanInfo").textContent = ls ? `上次扫描 ${ago(ls.at)}` : "";
 }
@@ -415,6 +416,7 @@ async function renderRoute(path, params) {
     document.onkeydown = null;
     if (path !== "/search") { const qi = $("#q"); if (qi.value) qi.value = ""; }     // 离开搜索页，搜索词跟着清掉
     if (path === "/quick" || path === "/p/quick") return await viewQuick();
+    if (path === "/flow") return await viewFlow();
     if (path.startsWith("/p/")) return await viewProject(decodeURIComponent(path.slice(3)), params.get("tab"));
     if (path.startsWith("/i/")) { const [pid, iid] = path.slice(3).split("/").map(decodeURIComponent); return await viewItem(pid, iid); }
     if (path === "/recent" || path === "/inbox") return await viewRecent();

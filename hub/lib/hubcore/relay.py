@@ -62,8 +62,8 @@ def push_box(s_key):
     return e2e.Box(hmac.new(s_key, b"hub-push", hashlib.sha256).digest())
 
 # 远程能调的中台接口（用户定 2026-12-04）：配对 / 撤销、在 Mac 屏幕上弹窗的（访达、本机程序、跳 Terminal、测试通知）不在里面
-ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|live|live/screen|(project|session|item|thumb|cover)/.+)$")
-ALLOW_POST = re.compile(r"^/api/(speedtest|scan|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick"
+ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|(project|session|item|thumb|cover|flow/thumb)/.+)$")
+ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick"
                         r"|project/confirm|project/ignore|project/new|project/session|upload|project/remove|project/remove-info|project/restore)$")
 
 

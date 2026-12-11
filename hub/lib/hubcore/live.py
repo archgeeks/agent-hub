@@ -325,6 +325,7 @@ class Live:
         self.work_from = {}     # pid → 这一轮开始干活的时间（算「干了多久」）
         self.c_last = {}        # pid → Claude 上一次的 (raw, 完成时间)
         self.agy_base = {}      # pid → 第一次看到时那个 agy 对话里你说过几句（推断模式：多了才算开工）
+        self.flow = None        # Flow 控制台（flowboard.Board）：跟在每轮后面看出片进度；None = 没接
         self.web = None         # 网页推送（relay.Relay：push_ready() / push(...)）；None = 不推手机
         self.pending = {}       # pid → 手机推送关着、人在电脑前时压下的提醒：离开后还没看就补推
         self.pres = None        # 这一轮读到的 (键盘鼠标空闲秒数, 是否锁屏)
@@ -821,7 +822,7 @@ class Live:
     # ---------- 对外 ----------
     def snapshot(self):
         return {"agents": self.entries, "settings": settings(), "now": self.clock(), "interval": config.LIVE_INTERVAL,
-                "phone_ready": self.phone_ready()}
+                "phone_ready": self.phone_ready(), "flow": self.flow.brief() if self.flow else None}
 
     def _entry(self, pid):
         return next((x for x in self.entries if x["pid"] == pid), None)
@@ -923,6 +924,11 @@ class Live:
                 self.tick()
             except Exception:
                 pass
+            try:
+                if self.flow:
+                    self.flow.tick()
+            except Exception as ex:
+                _log(f"flow tick error {type(ex).__name__}: {ex}")
             self.wake.wait(interval)
             self.wake.clear()
 

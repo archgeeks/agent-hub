@@ -26,6 +26,14 @@
 - **下载不靠 `<a download>`**：浏览器的下载不一定经过 Service Worker（实测 Windows Chrome 直接请求中继，拿到 404；iPhone 无反应），所以「取原件」由页面自己 fetch（这一步走 Service Worker 和加密通道）再交给浏览器保存：手机用系统分享面板，电脑用 blob 链接。
 - **预览缓存不无限长**：最近看过的留着（再看不用重新转）；原片删了或改了马上清；30 天没看的清；超上限先清最久没看的。
 
+## 外部脚本的进度页（Flow 控制台）
+- **中台只看、只提醒**：长时间跑的出图 / 出视频脚本自己管执行，把状态原子写进 `~/.agents/hub/flow/<YYYYMMDD-HHMMSS>.json`，中台每轮（5 秒）读一次。页面上没有「开始」「重跑」，守住「不在后台用订阅」。
+- **状态格式**：`id title kind(image|video) state(running|needs_user|stopped|done) step reason wait(null|"login") pid port started updated finished credits{before,after,expected} items[{id,state(wait|prep|gen|save|done|failed),cost,file,error}]`，时间是 Unix 秒。脚本跑着时要不断更新 `updated`。
+- **不全信脚本自己写的状态**：进程没了却还写着「在跑」→ 意外中断；活着但 5 分钟没更新 → 可能卡住。
+- **能写的只有两个旗子**：`<编号>.stop`（请脚本停）、`<编号>.go`（用户说登录好了），脚本自己看、自己决定。
+- **完成不提醒**，只提醒要人动手的；自己点的停止也不再提醒自己。
+- 页面只拿到（项目编号，相对路径），拿不到本机绝对路径；不在正式项目或随手问文件夹里的文件不给链接、不给缩略图。
+
 ## 工程取舍
 - **只用 Python 标准库**：装得快、坏得少、AI 好读好改。代价是 HTTP 服务、WebSocket 客户端、加密封装都是自己写的薄层；能用系统自带的就用系统自带的（macOS CommonCrypto、qlmanage、sips）。
 - **网页原生 JS，无构建步骤**：改完刷新即生效。

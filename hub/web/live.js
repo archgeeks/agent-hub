@@ -229,7 +229,7 @@ async function liveFetch() {
     const d = await api("/api/live");
     LIVE.skew = d.now - Date.now() / 1000;
     LIVE.data = d;
-    liveRender(); liveBadge(); rcHead(); rcFromHash();
+    liveRender(); liveBadge(); flowBadge(d.flow); rcHead(); rcFromHash();
   } catch (e) { /* 服务重启中，下一轮再试 */ }
   LIVE.busy = false;
 }

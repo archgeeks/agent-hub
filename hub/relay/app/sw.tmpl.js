@@ -17,7 +17,7 @@ self.addEventListener("activate", e => {
 self.addEventListener("fetch", e => {
   const u = new URL(e.request.url);
   if (u.origin !== location.origin || u.pathname.startsWith("/ws/")) return;
-  if (u.pathname.startsWith("/api/cover/") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, COV, COV_MAX, "image/jpeg"));
+  if ((u.pathname.startsWith("/api/cover/") || u.pathname.startsWith("/api/flow/thumb/")) && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, COV, COV_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/f/") && u.searchParams.get("page") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, PDFC, PDF_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/api/") || u.pathname.startsWith("/f/")) return e.respondWith(viaPage(e));
   if (e.request.method !== "GET") return;

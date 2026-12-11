@@ -1909,6 +1909,117 @@ class Phone(unittest.TestCase):
             live.save_settings({"live_phone": True})
 
 
+class FlowBoard(unittest.TestCase):
+    """Flow 控制台：状态推导、只提醒要动手和卡住、完成不提醒、手机何时推、旗子、链接不越界、接口。"""
+
+    def setUp(self):
+        from hubcore import flowboard, live, config
+        self.fb, self.config = flowboard, config
+        live.save_settings({"live_notify": True, "live_sound": True, "live_phone": True})
+        self.dir = Path(tempfile.mkdtemp(dir=BASE))
+        self.t = [1_800_000_000.0]
+        self.sys = FakeSys()
+        self.L = live.Live(system=self.sys, clock=lambda: self.t[0])
+        self.L._spawn = lambda fn: fn()
+        self.web = self.L.web = FakeWeb()
+        self.dead = set()
+        self.B = flowboard.Board(self.L, is_alive=lambda pid: pid not in self.dead, folder=self.dir)
+
+    def put(self, state, rid="20270115-080000", pid=901, **k):
+        d = {"id": rid, "title": "测试片", "kind": "video", "state": state, "step": "v01：生成中", "reason": None, "pid": pid, "port": 1,
+             "started": self.t[0] - 60, "updated": self.t[0], "credits": {"before": 100, "after": None, "expected": 24},
+             "items": [{"id": "v01", "state": "done", "cost": 12, "file": None, "error": None}, {"id": "v02", "state": "gen", "cost": 12, "file": None, "error": None}], **k}
+        (self.dir / f"{rid}.json").write_text(json.dumps(d))
+
+    def test_1_derive_and_brief(self):
+        self.assertIsNone(self.B.brief())
+        self.put("running")
+        self.assertEqual(self.B.brief(), {"id": "20270115-080000", "state": "running", "done": 1, "total": 2})
+        self.t[0] += self.fb.QUIET + 1
+        self.assertEqual(self.B.runs()[0]["state"], "stalled")               # 活着但很久没动
+        self.dead.add(901)
+        self.assertEqual(self.B.runs()[0]["state"], "lost")                  # 进程没了
+        self.assertIsNone(self.B.brief())
+        self.put("done")
+        self.assertEqual(self.B.runs()[0]["state"], "done")                  # 正常结束后进程没了不算中断
+        (self.dir / "20270115-080001.json").write_text("{坏的")
+        (self.dir / "别的.json").write_text("{}")
+        self.assertEqual(len(self.B.runs()), 1)
+
+    def test_2_alerts(self):
+        self.put("needs_user", reason="旧的"); self.B.tick()
+        self.assertEqual(self.sys.sent, [])                                  # 服务刚启动的第一轮不提醒
+        self.put("running"); self.B.tick()
+        self.put("needs_user", reason="要登录"); self.B.tick(); self.B.tick()
+        self.assertEqual(len(self.sys.sent), 1)                              # 同一状态只提醒一次
+        self.assertEqual(self.sys.sent[0][0], "Flow 需要你")
+        self.assertIn("要登录", self.sys.sent[0][1])
+        self.assertEqual(self.web.phoned, [("Flow 需要你", "测试片\n要登录", "flow", "timeSensitive")])
+        self.put("running"); self.B.tick()
+        self.assertEqual(self.sys.cleared, ["hub-flow-20270115-080000"])     # 处理完撤掉
+        self.put("done"); self.B.tick()
+        self.assertEqual((len(self.sys.sent), len(self.web.phoned)), (1, 1)) # 完成不打扰
+        self.put("running", rid="20270115-090000", pid=902); self.B.tick()
+        self.put("stopped", rid="20270115-090000", pid=902, reason="你在中台点了停止"); self.B.tick()
+        self.assertEqual(len(self.sys.sent), 1)                              # 自己点的停止不用再告诉自己
+        self.put("running", rid="20270115-100000", pid=903); self.B.tick()
+        self.dead.add(903); self.B.tick()
+        self.assertEqual(self.sys.sent[-1][0], "Flow 意外中断")
+
+    def test_3_phone_hold_until_away(self):
+        from hubcore import live
+        live.save_settings({"live_phone": False})
+        self.put("running"); self.B.tick()
+        self.put("needs_user", reason="要登录"); self.B.tick()
+        self.assertEqual(self.web.phoned, [])                                # 关着、人在电脑前：压着
+        self.sys.locked, self.L.pres = True, None; self.B.tick(); self.B.tick()
+        self.assertEqual(len(self.web.phoned), 1)                            # 离开后补推一次
+        self.sys.locked, self.L.pres = False, None
+        self.put("running"); self.B.tick()
+        self.put("needs_user", reason="要登录"); self.B.tick()
+        self.put("running"); self.B.tick()
+        self.sys.locked, self.L.pres = True, None; self.B.tick()
+        self.assertEqual(len(self.web.phoned), 1)                            # 已处理：作废
+
+    def test_4_flags(self):
+        rid = "20270115-080000"
+        self.put("running")
+        self.assertFalse(self.B.flag(rid, "go"))                             # 没在等登录，不能「继续」
+        self.assertTrue(self.B.flag(rid, "stop") and (self.dir / f"{rid}.stop").exists())
+        self.put("needs_user", wait="login")
+        self.assertTrue(self.B.flag(rid, "go") and (self.dir / f"{rid}.go").exists())
+        self.put("done")
+        self.assertFalse(self.B.flag(rid, "stop"))
+        for bad in ("../../x", "", None, "20270115-080000/../x"):
+            self.assertFalse(self.B.flag(bad, "stop"))
+
+    def test_5_links_stay_inside_projects(self):
+        import sqlite3
+        root = self.dir / "项目"; root.mkdir(); (root / "a.mp4").write_bytes(b"x"); (self.dir / "外面.mp4").write_bytes(b"x")
+        db = sqlite3.connect(":memory:"); db.row_factory = sqlite3.Row
+        db.execute("create table projects(id, root, kind)"); db.execute("insert into projects values('p1', ?, 'project')", (str(root),))
+        mk = lambda f: [{"id": "v", "state": "done", "cost": 1, "file": str(f), "error": None}]
+        self.put("done", items=mk(root / "a.mp4"))
+        ln = self.B.snapshot(db)["runs"][0]["items"][0]["link"]
+        self.assertEqual((ln["pid"], ln["rel"], ln["video"]), ("p1", "a.mp4", True))
+        shutil.copy2(Path(__file__).resolve().parents[1] / "notifier" / "icon-1024.png", root / "图.png")
+        self.put("done", items=mk(root / "图.png"))
+        self.assertEqual(self.B.thumb(db, "20270115-080000", "v")[:2], b"\xff\xd8")     # 缩略图是 JPEG
+        self.assertIsNone(self.B.thumb(db, "20270115-080000", "没有"))
+        self.assertIsNone(self.B.thumb(db, "../x", "v"))
+        for f in (self.dir / "外面.mp4", root / ".." / "外面.mp4", root / "没有.mp4"):
+            self.put("done", items=mk(f))
+            self.assertIsNone(self.B.snapshot(db)["runs"][0]["items"][0]["link"])
+            self.assertIsNone(self.B.thumb(db, "20270115-080000", "v"))      # 项目外的文件也不给缩略图
+        s = json.dumps(self.B.snapshot(db), ensure_ascii=False)
+        self.assertNotIn(str(self.dir), s)                                   # 页面拿不到本机绝对路径
+
+    def test_6_remote_allowlist(self):
+        from hubcore.relay import allowed
+        self.assertTrue(allowed("GET", "/api/flow") and allowed("GET", "/api/flow/thumb/20270115-080000/v") and allowed("POST", "/api/flow/stop") and allowed("POST", "/api/flow/go"))
+        self.assertFalse(allowed("POST", "/api/flow/show") or allowed("GET", "/api/flow/stop") or allowed("POST", "/api/flow"))
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

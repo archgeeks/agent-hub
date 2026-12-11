@@ -439,7 +439,7 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .tbox .tolatest { position: absolute; right: 12px; bottom: 12px; float: none; }
 
 /* ---------- 网页终端（term.js，本机和远程共用） ----------
-   层级：终端 40 < 「回到终端」悬浮条 45 < 下载条 46 < 弹窗 55 < 上传进度 56 < 提示 70 < 远程登录门 90。
+   层级：终端 40 < 「回到终端」悬浮条 45 < 下载条 46 < 全屏看图 50 < 弹窗 55 < 上传进度 56 < 提示 70 < 远程登录门 90。
    弹窗、提示比终端低就会被压在下面看不见（2026-12-07 用户：终端里点「关闭会话」没反应，返回首页才看到一叠确认框）。 */
 .tv { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; background: var(--bg); height: 100dvh; }
 .tbar { display: flex; align-items: center; gap: 10px; min-height: 50px; padding: calc(env(safe-area-inset-top) + 6px) 12px 6px;
@@ -635,3 +635,40 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 @media (pointer: fine) { .lc:hover .lc-top, .lc:focus-visible .lc-top, .lc:has(.lc-x:focus-visible) .lc-top { padding-right: 26px; } }   /* 叉号出来时名字让位 */
 .lc-warn { margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--st-ask-bg, #fdecea); color: #d6452b; font-size: 13px; }
 :root { --st-ask-bg: #fdecea; } [data-theme=dark] { --st-ask-bg: #3a1d18; }
+
+/* ---------- Flow 控制台（2026-12-10）：颜色只用来说「要不要你管」 ---------- */
+.fb { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-top: 12px; display: grid; gap: 8px; }
+.fb.s-needs_user, .fb.s-stalled { border-color: #d6452b; background: var(--st-ask-bg); }
+.fb-h { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.fb-k { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; flex: none; background: var(--panel); }
+.fb-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.fb-s { flex: none; font-size: 13px; color: var(--muted); }
+.fb.s-needs_user .fb-s, .fb.s-stalled .fb-s, .fb.s-stopped .fb-s, .fb.s-lost .fb-s { color: #d6452b; font-weight: 600; }
+.fb-r { font-size: 14px; line-height: 1.6; word-break: break-word; }
+.fb-bar { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.fb-bar i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
+.fb-is { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.fb-i { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; padding: 0; border: 0; border-radius: 6px; overflow: hidden; background: var(--code); color: var(--muted); font: inherit; }
+button.fb-i { cursor: zoom-in; } button.fb-i:hover, button.fb-i:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fb-i img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.fb-i b { position: absolute; left: 6px; bottom: 6px; padding: 1px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; background: rgba(0,0,0,.6); color: #fff; }
+.fb-ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 13px; }
+.fb-i.s-wait { opacity: .6; } .fb-i.s-gen, .fb-i.s-prep, .fb-i.s-save { outline: 1px solid var(--accent); } .fb-i.s-failed .fb-ph { color: #d6452b; }
+.fb-play { position: absolute; left: 50%; top: 50%; width: 38px; height: 38px; margin: -19px 0 0 -19px; border-radius: 50%; background: rgba(0,0,0,.55); }
+.fb-play::after { content: ""; position: absolute; left: 15px; top: 11px; border-left: 12px solid #fff; border-top: 8px solid transparent; border-bottom: 8px solid transparent; }
+@media (max-width: 760px) { .fb-is { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.fb-none { padding: 24px 0 8px; }
+@media (pointer: coarse) { .fb-b .btn { padding: 10px 16px; } }
+@media (prefers-reduced-motion: reduce) { .fb-bar i { transition: none; } }
+
+/* ---------- 全屏看图 / 看视频（lightbox.js）：层级 50，在终端和悬浮条上面、弹窗和提示下面 ---------- */
+.lb { position: fixed; inset: 0; z-index: 50; height: 100dvh; background: #0c0c0b; color: #e9e6df; display: flex; flex-direction: column; overscroll-behavior: contain; }
+.lb-top { flex: none; display: flex; align-items: center; gap: 12px; padding: calc(env(safe-area-inset-top) + 6px) calc(env(safe-area-inset-right) + 8px) 6px calc(env(safe-area-inset-left) + 16px); }
+.lb-n { flex: 1; min-width: 0; font-size: 13px; color: #b9b4a9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-x { flex: none; width: 44px; height: 44px; border: 0; border-radius: 50%; background: rgba(255,255,255,.12); color: #fff; font-size: 18px; line-height: 1; }
+.lb-x:hover { background: rgba(255,255,255,.24); } .lb-a:hover { background: rgba(0,0,0,.75); }
+.lb-box { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 0 0 env(safe-area-inset-bottom); }
+.lb-box > img, .lb-box .vvideo { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; border-radius: 0; display: block; }
+.lb-box .rvid { width: 100%; max-height: 100%; } .lb-box .rvid .vvideo { height: auto; max-height: calc(100dvh - 120px); } .lb-box .rvid .sub { text-align: center; }
+.lb-a { position: absolute; top: 50%; width: 44px; height: 44px; margin-top: -22px; border: 0; border-radius: 50%; background: rgba(0,0,0,.5); color: #fff; font-size: 24px; line-height: 1; }
+.lb-a.l { left: calc(env(safe-area-inset-left) + 10px); } .lb-a.r { right: calc(env(safe-area-inset-right) + 10px); }
