@@ -63,7 +63,8 @@ description: Agent Hub ｜ 数智中台（简称中台）——本机项目与�
 ## 在线 agent（首页顶部）
 - 此刻开在终端里的 Claude / Codex / agy 一张卡一个：项目名、会话主题；左边条是 agent 色（Claude 橙、Codex 绿、Antigravity 蓝）；状态：等你确认 = 红、完成 = 灰底 ✓、干活中 = 边条加粗 + 底部流动条、空闲 = 边条变淡；按「等你确认 > 完成·未看 > 干活中 > 空闲」排。空闲卡带缓存倒计时环，Claude 卡显示上下文大小。点卡片 = 跳到那个 Terminal 标签（只支持 macOS Terminal.app）。
 - 状态来源：Claude 读 `~/.claude/sessions/<pid>.json`；Codex、agy 靠全局钩子 `hub hook <事件> --agent codex|agy`（配置见 backends/）；没接钩子时按记录更新时间推断，卡上标「推断」。
-- 提醒：变成「等你确认」「完成」时发系统通知 + 提示音，缓存剩 10 分钟提醒一次；你正看着那个标签时不提醒。开关在面板右上（`settings.json` 的 live_notify / live_sound / live_cache_warn）。推到手机见「远程」。
+- 提醒：变成「等你确认」「完成」时发系统通知 + 提示音，缓存剩 12 分钟提醒一次；你正看着那个标签时不提醒。开关在面板右上（`settings.json` 的 live_notify / live_sound / live_cache_warn）。推到手机见「远程」。
+- 额度环（总览 agent 卡片右上角，5 小时已用 %）：Claude 要在 `~/.claude/settings.json` 配状态栏 `"statusLine": {"type": "command", "command": "python3 \"$HOME/.agents/skills/studio-hub/bin/statusline.py\""}`（终端底部一行：模型 思考档 · 5h / 周 / 上下文）；agy 用 `agy usage --json`，只在 agy 干活中每 5 分钟、干完时查；Codex 读日志。不读任何凭证，见 `lib/hubcore/usage.py`。
 - 开销：服务每 5 秒看一次进程表和几个小状态文件；不调模型；钩子不往 agent 上下文写任何东西，不增加 token。
 
 ## 遥控（经 hub run 启动的终端）

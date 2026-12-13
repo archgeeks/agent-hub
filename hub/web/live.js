@@ -103,7 +103,7 @@ function lvToggles(s, phone) {
   const t = (k, label, tip) => `<button class="tg${s[k] ? " on" : ""}" data-k="${k}" title="${tip}">${label}</button>`;
   return t("live_notify", "系统通知", "状态变成「等你确认」「完成」时弹 macOS 通知") +
     t("live_sound", "提示音", "同时播放提示音（关掉系统通知时也能单独响）") +
-    t("live_cache_warn", "缓存提醒", "空闲会话的缓存剩 10 分钟时提醒一次") +
+    t("live_cache_warn", "缓存提醒", "空闲会话的缓存剩 12 分钟时提醒一次") +
     (phone ? t("live_phone", "推到手机", "开：所有提醒都推到开了通知的远程设备（端到端加密）。关：坐在电脑前不推；锁屏或 2 分钟没动后，没看过的提醒补推") : "") +
     `<button class="tg dv-open${LIVE.relay ? " on" : ""}" title="手机、其他电脑经远程中继查看和遥控（端到端加密）">远程设备</button>`;
 }
@@ -222,6 +222,34 @@ function liveBadge() {
   }
 }
 
+/* 总览 agent 卡片右上角的额度环：已用比例，< 60% 灰、≥ 60% 黄、≥ 85% 红。数据见 lib/hubcore/usage.py */
+const UQ_NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
+function uqTip(a, u) {        // 「5 小时已用 27%（10:40 重置）｜ 周已用 37%」；周额度不写重置时间（用户定 2026-12-13）
+  const hm = t => { const d = new Date(t * 1000), p = n => String(n).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}`; };   // 5h 窗口：只写几点
+  const win = u.window === "5h" ? "5 小时" : u.window;
+  let s = `${UQ_NAME[a]}：${win}已用 ${Math.round(u.used)}%`;
+  if (u.stale) s = `${UQ_NAME[a]}：${win}窗口已重置，等下次干活更新`;
+  else if (u.resets_at && u.window === "5h") s += `（${hm(u.resets_at)} 重置）`;
+  if (u.week != null) s += ` ｜ 周已用 ${Math.round(u.week)}%`;
+  return s;
+}
+function usageFill() {
+  const u = LIVE.data && LIVE.data.usage;
+  document.querySelectorAll(".stat[data-ag]").forEach(el => {
+    const a = el.dataset.ag, v = u && u[a];
+    let q = el.querySelector(".uq");
+    if (!v) { if (q) q.remove(); return; }
+    const used = Math.max(0, Math.min(100, v.used)), r = 10, c = 2 * Math.PI * r;
+    const cls = v.stale ? "x" : used >= 85 ? "r" : used >= 60 ? "y" : "g";
+    if (!q) { q = document.createElement("span"); q.className = "uq"; el.appendChild(q); }
+    const tip = uqTip(a, v);
+    q.title = tip; q.dataset.tip = tip;
+    q.innerHTML = `<span class="ring ${cls}"><svg viewBox="0 0 26 26" width="26" height="26"><circle cx="13" cy="13" r="${r}" class="bg"/>
+      <circle cx="13" cy="13" r="${r}" class="fg" stroke-dasharray="${(c * used / 100).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 13 13)"/></svg><b>${Math.round(used)}</b></span>`;
+    q.onclick = ev => { ev.stopPropagation(); toast(q.dataset.tip, 5200); };
+  });
+}
+
 async function liveFetch() {
   if (LIVE.busy) return;
   LIVE.busy = true;
@@ -229,7 +257,7 @@ async function liveFetch() {
     const d = await api("/api/live");
     LIVE.skew = d.now - Date.now() / 1000;
     LIVE.data = d;
-    liveRender(); liveBadge(); flowBadge(d.flow); rcHead(); rcFromHash();
+    liveRender(); liveBadge(); flowBadge(d.flow); usageFill(); rcHead(); rcFromHash();
   } catch (e) { /* 服务重启中，下一轮再试 */ }
   LIVE.busy = false;
 }
@@ -243,7 +271,7 @@ function liveSchedule() {
 }
 function liveMount() {
   liveBind();
-  if (LIVE.data) liveRender();
+  if (LIVE.data) { liveRender(); usageFill(); }
   liveFetch();
   liveSchedule();
 }

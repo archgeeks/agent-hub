@@ -50,6 +50,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .side a { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 6px; }
 .side a:hover { background: var(--code); }
 .side a.on { background: var(--accent-soft); }
+.side a .si { flex: none; color: var(--muted); margin-left: -1px; }
+.side a:hover .si, .side a.on .si { color: var(--text); }
+.side a.newp { background: var(--code); margin-bottom: 6px; font-weight: 500; }
+.side a.newp:hover { background: var(--line); }
+.side a.newp .si { color: var(--text); }
 .side .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side .ct { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 main { flex: 1; min-width: 0; overflow-y: auto; padding: 24px 32px 80px; }
@@ -68,6 +73,12 @@ h2 { font-size: 15px; font-weight: 600; margin: 28px 0 10px; }
 
 .stats { display: flex; gap: 12px; margin: 16px 0 8px; flex-wrap: wrap; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 16px; min-width: 120px; }
+.stat[data-ag] { position: relative; padding-right: 40px; }
+.stat .uq { position: absolute; top: 7px; right: 8px; cursor: default; }
+.stat .uq .ring { width: 26px; height: 26px; }
+.stat .uq .ring circle { stroke-width: 2.6; }
+.stat .uq .ring b { font-size: 9px; font-weight: 600; color: var(--muted); }
+.stat .uq .ring.y b { color: #b38700; } .stat .uq .ring.r b { color: #d6452b; }
 .stat b { display: block; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .stat span { color: var(--muted); font-size: 12px; }
 

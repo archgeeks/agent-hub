@@ -4,6 +4,15 @@
 
 ## [未发布]
 
+- 额度：总览 agent 卡片右上角加 5 小时额度小环（已用 %，≥60% 黄、≥85% 红）；悬停 / 点按显示「5 小时已用 27%（10:40 重置）｜ 周已用 37%」（只写几点，周额度不写重置时间；Codex 没有 5h 窗口时只写它那个周期的用量），点按提示停 5.2 秒。全部零成本、不碰凭证：
+  - Claude：状态栏脚本 `bin/statusline.py` 把 Claude Code 官方传给状态栏的 `rate_limits` 写到 `~/.agents/hub/usage/claude.json`；终端底部同时常驻一行「模型 思考档 · 5h（重置时间）· 周 · 上下文」，不用再敲 `/usage`。配置见 hub/SKILL.md。
+  - Antigravity：官方 `agy usage --json`（token 为 0），只取 Gemini 组；中台启动查一次，之后有 agy 在干活时每 5 分钟、干完那一刻各查一次，不干活不查。
+  - Codex：读会话日志里的 `rate_limits`。
+  - 不读 Claude 订阅凭证去调接口：Anthropic 条款不允许第三方工具使用订阅凭证。
+- 侧栏：每行加线条图标（自绘 SVG，跟文字颜色）；第一行加「＋ 新建项目」（手机远程也能用，总览里的按钮保留）；界面上传送门名字中英文之间加空格（「AI 传送门」，聊天应用里的名字不变）。
+- 总览数字卡顺序：项目 / 会话 / 摘要 / Claude / Antigravity / Codex。
+- 缓存提醒从剩 10 分钟改为剩 12 分钟。
+
 - 修复：手机上打开网页成果报 `Can't find variable: remoteHtml`（12-07 重构误删了占位函数）。
 - 手机看网页成果：Mac 用无头浏览器渲染整页长图（电脑宽度 1280 / 手机宽度 390×2），点图全屏放大；网页脚本不到手机上。缓存在 `~/.agents/hub/preview/htmlshot/`，源文件一改就重截。远程白名单加 `GET /api/htmlshot/…`。
 - 传送门栏目：手机上新增「发到 Mac」——文字或截图直接放进 Mac 剪贴板（中台自己做，不经聊天应用）。远程白名单加 `portal/clip`、`portal/upload`。

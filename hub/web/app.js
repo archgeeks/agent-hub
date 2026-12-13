@@ -12,9 +12,9 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || r.status);
   return j;
 }
-function toast(msg) {
+function toast(msg, ms = 2600) {
   const t = $("#toast"); t.textContent = msg; t.hidden = false;
-  clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), 2600);
+  clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms);
 }
 
 /* ---------- 时间 ---------- */
@@ -98,12 +98,14 @@ function renderSide(cur) {
       <h4><span class="chev">▾</span>${title}<span class="ct">${list.length}</span></h4>
       <div class="sb"><div>${list.map(p => sideItem(p, cur)).join("")}</div></div></div>` : "";
 
-  $("#side").innerHTML = `<a href="#/" class="${cur === "home" ? "on" : ""}"><span class="nm">总览</span></a>` +
-    `<a href="#/recent" class="${cur === "recent" ? "on" : ""}"><span class="nm">最近交付</span></a>` +
-    `<a href="#/quick" class="${cur === "quick" ? "on" : ""}"><span class="nm">随手问</span><span class="ct">${(OV.projects.find(p => p.id === "quick") || {}).total || ""}</span></a>` +
-    `<a href="#/flow" class="${cur === "flow" ? "on" : ""}"><span class="nm">Flow 控制台</span></a>` +
+  $("#side").innerHTML = `<a href="#" class="newp" id="sideNew" title="新建项目文件夹">${sideIco("new")}<span class="nm">新建项目</span></a>` +
+    `<a href="#/" class="${cur === "home" ? "on" : ""}">${sideIco("home")}<span class="nm">总览</span></a>` +
+    `<a href="#/recent" class="${cur === "recent" ? "on" : ""}">${sideIco("recent")}<span class="nm">最近交付</span></a>` +
+    `<a href="#/quick" class="${cur === "quick" ? "on" : ""}">${sideIco("quick")}<span class="nm">随手问</span><span class="ct">${(OV.projects.find(p => p.id === "quick") || {}).total || ""}</span></a>` +
+    `<a href="#/flow" class="${cur === "flow" ? "on" : ""}">${sideIco("flow")}<span class="nm">Flow 控制台</span></a>` +
     (typeof portalSide === "function" ? portalSide(cur) : "") +
     sec("project", "项目", g("project")) + sec("pending", "待确认", g("pending")) + sec("bucket", "其他", g("bucket"));
+  $("#sideNew").onclick = ev => { ev.preventDefault(); npNewProject(); };
   $("#side").querySelectorAll(".sec h4").forEach(h => h.onclick = () => {
     const box = h.parentElement, k = box.dataset.sec, open = box.classList.toggle("shut") === false;
     localStorage.setItem("hub.sec." + k, open ? "1" : "0");
@@ -114,10 +116,24 @@ function renderSide(cur) {
 }
 async function loadOverview() { OV = await api("/api/overview"); }
 
+/* 侧栏图标：线条、单色（跟文字颜色），自绘 */
+const SIDE_ICO = {
+  new: '<path d="M12 5v14M5 12h14"/>',
+  home: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/>',
+  recent: '<path d="M4 13.5 6.4 6.4A2 2 0 0 1 8.3 5h7.4a2 2 0 0 1 1.9 1.4L20 13.5V18a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18z"/><path d="M4 13.5h4.5l1.2 2.2h4.6l1.2-2.2H20"/>',
+  quick: '<path d="M12 4.5c4.4 0 8 3 8 6.8s-3.6 6.8-8 6.8c-1 0-2-.2-2.9-.5L5 19l1.1-3.4C4.8 14.4 4 12.9 4 11.3 4 7.5 7.6 4.5 12 4.5z"/>',
+  flow: '<path d="M11 4c.7 4.2 2.8 6.3 7 7-4.2.7-6.3 2.8-7 7-.7-4.2-2.8-6.3-7-7 4.2-.7 6.3-2.8 7-7z"/><path d="M18.5 3.5v3.5M16.75 5.25h3.5"/>',
+  portal: '<path d="M4.5 8.5h14M15 5l3.5 3.5L15 12"/><path d="M19.5 15.5h-14M9 12l-3.5 3.5L9 19"/>',
+};
+function sideIco(k) {
+  return `<svg class="si" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SIDE_ICO[k]}</svg>`;
+}
+
 /* ---------- 总览 ---------- */
 function agentCounts(sessions) {
   return Object.entries(sessions || {}).sort().map(([a, n]) => `<span class="badge"><span class="dot ${a}"></span>${AG[a] || a} ${n}</span>`).join("");
 }
+const agOrder = a => ({ claude: 0, antigravity: 1, codex: 2 }[a] ?? 9);     // 总览卡片：Claude / Antigravity / Codex
 function viewHome() {
   renderSide("home");
   const t = OV.totals, total = Object.values(t).reduce((a, b) => a + b, 0);
@@ -130,8 +146,8 @@ function viewHome() {
     <div class="stats">
       <div class="stat"><b>${projects.length}</b><span>项目</span></div>
       <div class="stat"><b>${total}</b><span>会话</span></div>
-      ${Object.entries(t).sort().map(([a, n]) => `<div class="stat"><b>${n}</b><span><span class="dot ${a}"></span> ${AG[a] || a}</span></div>`).join("")}
       <div class="stat"><b>${OV.summaries.done}</b><span>摘要 · 自动${OV.summaries.auto ? "开" : "关"}${OV.summaries.last && OV.summaries.last.pending ? ` · 待写 ${OV.summaries.last.pending}` : ""}</span></div>
+      ${Object.entries(t).sort(([a], [b]) => agOrder(a) - agOrder(b) || a.localeCompare(b)).map(([a, n]) => `<div class="stat" data-ag="${a}"><b>${n}</b><span><span class="dot ${a}"></span> ${AG[a] || a}</span></div>`).join("")}
     </div>
     <div class="row h2row"><h2>最近的项目</h2><span class="spacer"></span><button class="btn" id="npNew" title="新建项目文件夹">＋ 新建项目</button></div>
     <div class="cards">${projects.map(p => `

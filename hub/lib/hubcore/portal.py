@@ -9,6 +9,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import time
 
@@ -28,6 +29,11 @@ def _load(path):
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def _disp(name):
+    """界面上中英文之间加空格（「AI传送门」→「AI 传送门」，同「Flow 控制台」）；微信里 bot 名字不变。"""
+    return re.sub(r"([A-Za-z0-9])([\u4e00-\u9fff])", r"\1 \2", re.sub(r"([\u4e00-\u9fff])([A-Za-z0-9])", r"\1 \2", name))
 
 
 def status():
@@ -97,7 +103,7 @@ def snapshot():
             if e.get("project"):
                 ev["project"] = os.path.basename(str(e["project"]).rstrip("/"))   # 页面不拿本机绝对路径
             events.append(ev)
-    return {"installed": True, "status": st, "events": events[:200], "name": s.get("name") or "传送门",
+    return {"installed": True, "status": st, "events": events[:200], "name": _disp(s.get("name") or "传送门"),
             "triage": triage()}
 
 

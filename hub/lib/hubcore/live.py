@@ -27,7 +27,7 @@ COMM = {"claude": "claude", "codex": "codex", "agy": "antigravity"}   # 进程�
 RANK = {"waiting": 0, "done": 1, "working": 2, "idle": 3}
 DEFAULTS = {"live_notify": True, "live_sound": True, "live_cache_warn": True, "live_phone": True}
 TTL_MIN = {"claude": 60, "codex": 60, "antigravity": 60}      # 提示缓存时长（分钟）；Codex、agy 未核实
-CACHE_WARN_MIN = 10        # 缓存剩这么多分钟时提醒一次
+CACHE_WARN_MIN = 12        # 缓存剩这么多分钟时提醒一次
 WORK_RECENT = 20           # 没接钩子时：记录这么多秒内有更新算「干活中」
 QUIET_GUESS = 15           # agy 干活中、终端这么多秒没有任何输出 → 「可能在等你」
 #   2026-12-05 实测 agy 1.5.x：思考、跑命令时转圈约 0.1 秒刷一次终端；停在批准框、空闲时画面一动不动。
@@ -325,6 +325,7 @@ class Live:
         self.work_from = {}     # pid → 这一轮开始干活的时间（算「干了多久」）
         self.c_last = {}        # pid → Claude 上一次的 (raw, 完成时间)
         self.agy_base = {}      # pid → 第一次看到时那个 agy 对话里你说过几句（推断模式：多了才算开工）
+        self.usage = None       # 额度（usage.Usage）：跟着在线会话查 agy 额度；None = 没接
         self.flow = None        # Flow 控制台（flowboard.Board）：跟在每轮后面看出片进度；None = 没接
         self.web = None         # 网页推送（relay.Relay：push_ready() / push(...)）；None = 不推手机
         self.pending = {}       # pid → 手机推送关着、人在电脑前时压下的提醒：离开后还没看就补推
@@ -666,6 +667,11 @@ class Live:
         self._catch_up(entries, now, cfg)
         entries.sort(key=lambda e: (RANK[e["state"]], self._order(e, now)))
         self.entries = entries
+        if self.usage:
+            try:
+                self.usage.observe(entries, now)
+            except Exception:
+                pass
         return entries
 
     @staticmethod
@@ -822,7 +828,8 @@ class Live:
     # ---------- 对外 ----------
     def snapshot(self):
         return {"agents": self.entries, "settings": settings(), "now": self.clock(), "interval": config.LIVE_INTERVAL,
-                "phone_ready": self.phone_ready(), "flow": self.flow.brief() if self.flow else None}
+                "phone_ready": self.phone_ready(), "flow": self.flow.brief() if self.flow else None,
+                "usage": self.usage.brief() if self.usage else None}
 
     def _entry(self, pid):
         return next((x for x in self.entries if x["pid"] == pid), None)

@@ -2149,6 +2149,59 @@ class Portal(unittest.TestCase):
             self.assertFalse(allowed(m, p), p)
 
 
+class Usage(unittest.TestCase):
+    """额度环：零成本数据源；agy 只在干活中每 5 分钟、干完那一刻查（用户定 2026-12-13）。"""
+    AGY = {"usage": {"total_tokens": 0}, "command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.99, "reset_time": "2026-12-20T00:49:22Z"},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.58, "reset_time": "2026-12-13T19:14:59Z"}]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.1}]}]}}}
+
+    def setUp(self):
+        from hubcore import usage
+        self.U = usage
+        self.t = [datetime.datetime(2026, 12, 13, 12, tzinfo=datetime.timezone.utc).timestamp()]   # 早于 5h 重置时间
+        self.calls = []
+        self.u = usage.Usage(clock=lambda: self.t[0], runner=lambda: self.calls.append(1) or self.AGY, spawn=lambda fn: fn())
+
+    def test_1_parse(self):
+        v = self.U.parse_agy(self.AGY)
+        self.assertEqual((v["used"], v["window"], v["week"]), (42.0, "5h", 1.0))   # 只取 Gemini 组，不看第三方模型组
+        c = self.U.parse_claude({"at": 1, "rate_limits": {"five_hour": {"used_percentage": 37, "resets_at": 2e9},
+                                                          "seven_day": {"used_percentage": 12, "resets_at": 3e9}}}, 1.9e9)
+        self.assertEqual((c["used"], c["resets_at"], c["week"]), (37.0, 2e9, 12.0))   # 重置时间是 5h 的
+        c = self.U.parse_claude({"rate_limits": {"five_hour": {"used_percentage": 37, "resets_at": 1e9}}}, 1.9e9)
+        self.assertEqual((c["used"], c["stale"]), (0.0, True))              # 已过重置时间
+        self.assertIsNone(self.U.parse_claude({"rate_limits": {}}, 1))
+        x = self.U.parse_codex({"primary": {"used_percent": 1.0, "window_minutes": 43200, "resets_at": 5}, "secondary": None})
+        self.assertEqual((x["used"], x["window"]), (1.0, "30 天"))
+        x = self.U.parse_codex({"primary": {"used_percent": 9, "window_minutes": 10080},
+                                "secondary": {"used_percent": 30, "window_minutes": 300}})
+        self.assertEqual((x["used"], x["window"], x["week"]), (30.0, "5h", 9.0))   # 有 5h 窗口优先
+
+    def test_2_agy_follows_work(self):
+        work = [{"agent": "antigravity", "state": "working"}]
+        idle = [{"agent": "antigravity", "state": "idle"}, {"agent": "claude", "state": "working"}]
+        self.u.observe(idle)
+        self.assertEqual(len(self.calls), 1)                                 # 还没有数：开机查一次
+        for _ in range(10):
+            self.t[0] += 60; self.u.observe(idle)
+        self.assertEqual(len(self.calls), 1)                                 # agy 没干活：不查
+        self.t[0] += 3; self.u.observe(work)
+        self.assertEqual(len(self.calls), 2)                                 # 开始干活（距上次 ≥ 5 分钟）
+        for _ in range(4):
+            self.t[0] += 60; self.u.observe(work)
+        self.assertEqual(len(self.calls), 2)
+        self.t[0] += 60; self.u.observe(work)
+        self.assertEqual(len(self.calls), 3)                                 # 干活中满 5 分钟再查
+        self.t[0] += 30; self.u.observe(idle)
+        self.assertEqual(len(self.calls), 4)                                 # 干完那一刻查一次
+        self.t[0] += 600; self.u.observe(idle)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.u.brief()["antigravity"]["used"], 42.0)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

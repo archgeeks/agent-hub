@@ -22,6 +22,7 @@ from . import create as hcreate
 from . import flowboard
 from . import portal as hportal
 from . import htmlshot
+from . import usage as husage
 
 
 def _osa_quote(s):
@@ -710,5 +711,6 @@ def serve(port=None, db_path=None, scan_interval=None, initial_scan=True, live_i
         live_interval = config.LIVE_INTERVAL
     threading.Thread(target=hub.live.loop, args=(live_interval,), daemon=True).start()
     if live_interval:
+        hub.live.usage = husage.Usage()          # 额度圆环：只在真服务里接（测试不去跑 agy）
         hub.relay.start()
     return srv, hub

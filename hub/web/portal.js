@@ -23,7 +23,7 @@ function portalSide(cur) {
   const s = PT.status || {}, bad = portalProblem(s), t = (PT.triage || []).length, n = s.outbox_pending || 0;
   const b = bad ? `<span class="lv-b w" title="${esc(bad)}">!</span>` : t ? `<span class="lv-b" title="${t} 个批次待分拣">${t}</span>`
     : n ? `<span class="lv-b" title="出件箱排队 ${n} 件">${n}</span>` : "";
-  return `<a href="#/portal" class="${cur === "portal" ? "on" : ""}"><span class="nm">${esc(PT.name)}</span>${b}</a>`;
+  return `<a href="#/portal" class="${cur === "portal" ? "on" : ""}">${typeof sideIco === "function" ? sideIco("portal") : ""}<span class="nm">${esc(PT.name)}</span>${b}</a>`;
 }
 function ptWindow(s) {
   if (s.window_open && s.reply_quota_left === 0) return `这一轮回复条数用完了（每次最多回 10 条）：在手机上给${esc(PT.name)}随便发个字就接着发`;
