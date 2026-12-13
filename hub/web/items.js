@@ -362,6 +362,7 @@ function notesHtml(notes) {
 
 async function viewItem(pid, iid) {
   await fileBase();
+  if (typeof portalLoad === "function" && !PT) await portalLoad();      // 直接打开成果页时，传送门状态可能还没取到
   const r = await api(`/api/item/${enc(pid)}/${enc(iid)}`);
   const it = r.item;
   renderSide(pid);
@@ -371,7 +372,8 @@ async function viewItem(pid, iid) {
     <div class="row" style="margin-top:4px"><h1>${esc(it.title)}</h1>${statusTag(it.status)}<span class="spacer"></span>
       ${REMOTE ? (hasFile && !["folder", "gallery", "html"].includes(it.kind) ? origBtn(furl(pid, it.files[0])) : "")
         : (hasFile ? (it.kind === "folder" ? `<button class="btn" id="openf">在访达中打开</button>` : `<button class="btn" id="openf">用本机程序打开</button><button class="btn ghost" id="revealf">在访达中显示</button>`) : "")}
-      ${(it.kind === "html" || it.kind === "pdf") && !REMOTE ? `<a class="btn ghost" target="_blank" href="${furl(pid, it.files[0])}">新窗口打开</a>` : ""}</div>
+      ${(it.kind === "html" || it.kind === "pdf") && !REMOTE ? `<a class="btn ghost" target="_blank" href="${furl(pid, it.files[0])}">新窗口打开</a>` : ""}
+      ${hasFile && typeof portalItemBtn === "function" ? portalItemBtn() : ""}</div>
     <div class="sub">${esc(it.path || "")}${it.source && it.source !== "自动发现" ? ` · ${esc(it.source)} 交付于 ${fmt(it.created)}` : ""}</div>
     ${it.note ? `<div class="panel note-from md">${md(it.note)}</div>` : ""}
     <section class="vwrap" style="margin-top:14px">${viewer(it, pid)}</section>
@@ -395,6 +397,7 @@ async function viewItem(pid, iid) {
   };
   $("#main").querySelectorAll(".sbtns .btn").forEach(b => b.onclick = () => post("/api/item/status", { status: b.dataset.s || null }, b.dataset.s ? "已标记：" + STATUS[b.dataset.s] : "已清除"));
   if ($("#openf")) $("#openf").onclick = () => api("/api/item/open", { pid, iid }).then(() => toast(it.kind === "folder" ? "已在访达中打开" : "已用本机程序打开")).catch(e => toast(e.message));
+  if (typeof portalItemWire === "function") portalItemWire(pid, iid);
   if ($("#revealf")) $("#revealf").onclick = () => api("/api/item/reveal", { pid, iid }).catch(e => toast(e.message));
   $("#nsend").onclick = () => { const text = $("#ntext").value.trim(); if (!text) return toast("是空的"); post("/api/item/comment", { text, anchor: $("#anchor").value.trim() }, "已记下"); };
 }

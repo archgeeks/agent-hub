@@ -19,6 +19,7 @@
 - **End-to-end encrypted remote** — device pairing plus a password; the relay only forwards ciphertext.
 - **Your data stays local** — the index is just a cache; the truth lives in your project folders and the agents' own records.
 - **Session summaries (optional)** — off by default; bring your own API key.
+- **AI Portal (optional, macOS)** — a mailroom between your phone's WeChat and your computer, over WeChat's official ClawBot channel: what you send it lands in a local inbox; tell any agent "send it to my WeChat" and the file arrives on your phone. A small daemon does the watching; agents read the inbox only when you ask, so it costs no tokens while idle. Chinese-only docs in [portal-wechat/](portal-wechat/).
 
 ## Platforms
 
@@ -26,7 +27,7 @@ macOS: full support. Windows / Linux: the core is pure Python standard library a
 
 ## Principles
 
-Reads only the agents' local session records, never their credentials. Never spends your subscription in the background (no unattended `claude -p`). Forwards only what you type or tap — never auto-answers or auto-approves. Zero third-party dependencies for the hub itself.
+Reads only the agents' local session records, never their credentials. The hub itself never spends your subscription on its own (it does not launch `claude -p` behind your back); running such commands yourself or from your agents is up to you, within each provider's terms. Forwards only what you type or tap — never auto-answers or auto-approves. Zero third-party dependencies for the hub itself.
 
 ---
 

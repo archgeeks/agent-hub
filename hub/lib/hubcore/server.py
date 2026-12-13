@@ -20,6 +20,7 @@ from . import live as hlive
 from . import relay as hrelay
 from . import create as hcreate
 from . import flowboard
+from . import portal as hportal
 
 
 def _osa_quote(s):
@@ -79,6 +80,15 @@ def cover_job(db, pid, iid):
     if not r or not r["root"] or hp.is_protected(r["root"]):
         return None
     return r["root"], pid, json.loads(r["data"])
+
+
+def item_job(db, pid, iid):
+    """成果「发到传送门」要的 (项目根, 项目名, 成果)；只给正式项目和随手问，不碰受保护位置。"""
+    r = db.execute("select i.data, p.root, p.name, p.kind from items i join projects p on p.id=i.pid "
+                   "where i.pid=? and i.id=?", (pid, iid)).fetchone()
+    if not r or r["kind"] not in ("project", "quick") or not r["root"] or hp.is_protected(r["root"]):
+        return None
+    return r["root"], r["name"], json.loads(r["data"])
 
 
 class Hub:
@@ -267,6 +277,11 @@ def make_handler(hub, port, file_port=None):
                     return self._send(200, b, "image/jpeg", "public, max-age=31536000, immutable") if b else self._send(404, b"", "text/plain")
                 if path == "/api/relay":
                     return self._send(200, hub.relay.status())
+                if path == "/api/portal":
+                    return self._send(200, hportal.snapshot())
+                if path == "/api/portal/text":           # 本机：收到的一条文字（远程白名单里没有）
+                    t = hportal.text_of(q.get("b", ""), q.get("f", ""))
+                    return self._send(200 if t is not None else 404, {"text": t} if t is not None else {"error": "not found"})
                 if path == "/api/live/screen":
                     r = hub.live.screen(int(q.get("pid") or 0))
                     return self._send(200 if r else 404, r or {"error": "这个终端已经不在了"})
@@ -284,6 +299,8 @@ def make_handler(hub, port, file_port=None):
             n = int(self.headers.get("Content-Length") or 0)
             if urlparse(self.path).path == "/api/upload":       # 上传：正文是文件的一块原始字节，参数在地址里
                 return self._upload(n)
+            if urlparse(self.path).path == "/api/portal/upload":  # 拖进传送门的文件：先暂存，传完投发送单
+                return self._portal_upload(n)
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
@@ -307,6 +324,24 @@ def make_handler(hub, port, file_port=None):
                     d = hub.flow._get(body.get("id"))
                     ok = bool(d) and hub.flow._front(d.get("port"))
                     return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "专用 Chrome 没开，或没开调试端口"})
+                if path in ("/api/portal/send", "/api/portal/send-item", "/api/portal/reveal"):
+                    try:
+                        if path == "/api/portal/reveal":
+                            ok = hportal.reveal(str(body.get("b") or ""), str(body.get("f") or ""))
+                            return self._send(200 if ok else 404, {"ok": ok})
+                        if path == "/api/portal/send-item":
+                            j = hub.query(item_job, str(body.get("pid") or ""), str(body.get("iid") or ""))
+                            if not j:
+                                return self._send(404, {"error": "找不到这个成果"})
+                            root, pname, it = j
+                            fs = hportal.item_paths(root, it)
+                            if not fs:
+                                return self._send(400, {"error": "这个成果没有可发的文件"})
+                            return self._send(200, hportal.send(fs, note=it.get("title") or "", project=pname or "",
+                                                                agent="中台"))
+                        return self._send(200, hportal.send(text=str(body.get("text") or ""), agent="中台"))
+                    except RuntimeError as e:
+                        return self._send(400, {"error": str(e)})
                 if path == "/api/live/jump":
                     d = hub.flow.owns(int(body.get("pid") or 0))         # 点的是 Flow 的通知
                     if d:
@@ -470,6 +505,23 @@ def make_handler(hub, port, file_port=None):
                 return self._send(404, {"error": "not found"})
             except Exception as e:
                 return self._send(500, {"error": f"{type(e).__name__}: {e}"[:200]})
+
+        def _portal_upload(self, n):
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if n > hcreate.CHUNK_MAX:
+                return self._send(400, {"error": "分块太大"})
+            data = self.rfile.read(n)
+            try:
+                root = hportal.stage_dir()
+                r = hcreate.upload(root, q.get("name"), q.get("up"), int(q.get("off", "0")),
+                                   int(q.get("total", "-1")), data, sub=str(q.get("up")))
+                if r["done"]:
+                    hportal.clean_stage()
+                    r.update(hportal.send([os.path.join(root, r["rel"])], note=str(q.get("note") or ""),
+                                          agent="中台"))
+            except (hcreate.Refuse, ValueError, RuntimeError) as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, r)
 
         def _upload(self, n):
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}

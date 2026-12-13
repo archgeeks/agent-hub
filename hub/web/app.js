@@ -102,6 +102,7 @@ function renderSide(cur) {
     `<a href="#/recent" class="${cur === "recent" ? "on" : ""}"><span class="nm">最近交付</span></a>` +
     `<a href="#/quick" class="${cur === "quick" ? "on" : ""}"><span class="nm">随手问</span><span class="ct">${(OV.projects.find(p => p.id === "quick") || {}).total || ""}</span></a>` +
     `<a href="#/flow" class="${cur === "flow" ? "on" : ""}"><span class="nm">Flow 控制台</span></a>` +
+    (typeof portalSide === "function" ? portalSide(cur) : "") +
     sec("project", "项目", g("project")) + sec("pending", "待确认", g("pending")) + sec("bucket", "其他", g("bucket"));
   $("#side").querySelectorAll(".sec h4").forEach(h => h.onclick = () => {
     const box = h.parentElement, k = box.dataset.sec, open = box.classList.toggle("shut") === false;
@@ -417,6 +418,7 @@ async function renderRoute(path, params) {
     if (path !== "/search") { const qi = $("#q"); if (qi.value) qi.value = ""; }     // 离开搜索页，搜索词跟着清掉
     if (path === "/quick" || path === "/p/quick") return await viewQuick();
     if (path === "/flow") return await viewFlow();
+    if (path === "/portal") return await viewPortal();
     if (path.startsWith("/p/")) return await viewProject(decodeURIComponent(path.slice(3)), params.get("tab"));
     if (path.startsWith("/i/")) { const [pid, iid] = path.slice(3).split("/").map(decodeURIComponent); return await viewItem(pid, iid); }
     if (path === "/recent" || path === "/inbox") return await viewRecent();

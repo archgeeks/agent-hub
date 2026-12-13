@@ -59,8 +59,8 @@ AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigr
 
 
 # ---------- 模型（可插拔：config.json 的 summary 一节） ----------
-# 摘要只走 API 密钥计费或自己的插件，不用任何 agent 的订阅登录（后台无人值守地跑 claude -p / codex exec 不合规：
-# 订阅额度按「普通的个人使用」设计，第三方不得用订阅凭据替用户发请求）。没配置 = 关闭，后台一次模型都不调。
+# 摘要只走 API 密钥计费或自己的插件，不用任何 agent 的订阅登录：这是中台程序自己的取舍——它不替用户在后台花订阅额度
+# （订阅按个人使用设计，第三方程序不应拿订阅凭据替用户发请求）。用户和 agent 按需运行 claude -p 等，以各家条款为准。没配置 = 关闭，后台一次模型都不调。
 #   {"summary": {"provider": "anthropic" | "gemini" | "openai" | "plugin" | "off",
 #                "model": "…", "api_key_file": "~/.agents/hub/keys/xxx.key"（或 "api_key_env": "XXX_API_KEY"），
 #                "base_url": "…"（openai 兼容接口可改）, "plugin": "~/路径/插件.py"（plugin 用）}}

@@ -2020,6 +2020,83 @@ class FlowBoard(unittest.TestCase):
         self.assertFalse(allowed("POST", "/api/flow/show") or allowed("GET", "/api/flow/stop") or allowed("POST", "/api/flow"))
 
 
+class Portal(unittest.TestCase):
+    """传送门栏目：可选、只读状态与台账、经声明的命令投发送单、不出项目根、远程白名单最小。"""
+
+    def setUp(self):
+        from hubcore import portal
+        self.P = portal
+        self.dir = Path(tempfile.mkdtemp(prefix="portal_"))
+        self.inbox = self.dir / "inbox"
+        (self.inbox / "2027-01-15_0900_示例").mkdir(parents=True)
+        (self.inbox / "2027-01-15_0900_示例" / "001_文字.md").write_text("甲方说红线退 3 米\n", encoding="utf-8")
+        self.log = self.dir / "argv.json"
+        fake = self.dir / "fake_send.py"
+        fake.write_text("import json,sys\njson.dump(sys.argv[1:], open(%r,'w'), ensure_ascii=False)\nprint('已投入出件箱 X')\n" % str(self.log))
+        led = self.inbox / "ledger.jsonl"
+        led.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+            {"at": "2027-01-15T09:00:00+08:00", "dir": "in", "batch": "0115-01", "batch_dir": "2027-01-15_0900_示例",
+             "label": "示例", "items": [{"seq": 1, "kind": "text", "status": "ok", "file": "001_文字.md", "size": 20, "sha256": "x"}]},
+            {"at": "2027-01-15T09:05:00+08:00", "dir": "out", "agent": "Claude Code", "project": "示例项目",
+             "note": "方案", "status": "sent", "files": [{"name": "a.pdf", "size": 10, "status": "sent", "sha256": "y"}]},
+            {"at": "2027-01-15T09:06:00+08:00", "dir": "pull", "batch": "0115-01", "project": str(self.dir / "示例项目"), "copied": 1},
+        ]) + "\n", encoding="utf-8")
+        self.status = self.dir / "status.json"
+        self.status.write_text(json.dumps({"name": "示例传送门", "pid": os.getpid(), "login_state": "ok",
+                                           "window_open": True, "outbox_pending": 0, "inbox": str(self.inbox),
+                                           "ledger": str(led), "send_cmd": [sys.executable, str(fake)]}), encoding="utf-8")
+        self.old = portal.STATUS
+        portal.STATUS = str(self.status)
+
+    def tearDown(self):
+        self.P.STATUS = self.old
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_1_optional(self):
+        self.P.STATUS = str(self.dir / "nope.json")
+        self.assertEqual(self.P.snapshot(), {"installed": False})
+
+    def test_2_snapshot_no_content_no_paths(self):
+        s = self.P.snapshot()
+        self.assertTrue(s["installed"] and s["status"]["online"])
+        self.assertEqual([e["dir"] for e in s["events"]], ["pull", "out", "in"])
+        j = json.dumps(s, ensure_ascii=False)
+        self.assertNotIn("红线", j)                      # 时间线只有元数据，不含消息正文
+        self.assertNotIn(str(self.dir), j)               # 页面拿不到本机绝对路径
+        self.assertNotIn("send_cmd", j)
+
+    def test_3_send_uses_declared_cmd(self):
+        f = self.dir / "x.pdf"; f.write_bytes(b"%PDF")
+        r = self.P.send([str(f)], note="立面", project="示例项目")
+        self.assertTrue(r["ok"])
+        argv = json.loads(self.log.read_text())
+        self.assertEqual(argv[0], str(f))
+        self.assertIn("--note", argv); self.assertIn("中台", argv)
+        with self.assertRaises(RuntimeError):
+            self.P.send([])
+
+    def test_4_item_paths_stay_in_root(self):
+        root = self.dir / "proj"; (root / "out").mkdir(parents=True)
+        (root / "out" / "a.png").write_bytes(b"1"); (root / "out" / ".hidden").write_bytes(b"1")
+        (self.dir / "secret.txt").write_text("s")
+        got = self.P.item_paths(str(root), {"kind": "gallery", "files": ["out/a.png", "../secret.txt"]})
+        self.assertEqual(got, [str((root / "out" / "a.png").resolve())])
+        got = self.P.item_paths(str(root), {"kind": "folder", "path": "out", "files": ["out"]})
+        self.assertEqual([os.path.basename(x) for x in got], ["a.png"])
+
+    def test_5_text_only_inside_inbox(self):
+        self.assertEqual(self.P.text_of("2027-01-15_0900_示例", "001_文字.md"), "甲方说红线退 3 米\n")
+        self.assertIsNone(self.P.text_of("2027-01-15_0900_示例", "../ledger.jsonl"))
+        self.assertIsNone(self.P.text_of("..", "status.json"))
+
+    def test_6_remote_allowlist(self):
+        from hubcore.relay import allowed
+        self.assertTrue(allowed("GET", "/api/portal") and allowed("POST", "/api/portal/send-item"))
+        for m, p in (("POST", "/api/portal/send"), ("POST", "/api/portal/upload?up=x"), ("GET", "/api/portal/text?b=x&f=y"),
+                     ("POST", "/api/portal/reveal"), ("POST", "/api/portal")):
+            self.assertFalse(allowed(m, p), p)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

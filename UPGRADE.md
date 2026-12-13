@@ -11,6 +11,11 @@
 
 ---
 
+## 下一版（未发布）
+
+- 可选的 AI传送门（`portal-wechat/`）：不装不用做任何事；要装按 DEPLOY.md 第 8 步。
+- 中台多了 `web/portal.js`：用远程的要 `hub relay deploy` 一次。
+
 ## v0.1.0
 
 首个版本，无迁移。

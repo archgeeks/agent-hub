@@ -17,6 +17,7 @@
 | 项目一般放在哪个文件夹？ | `HUB_PROJECTS_ROOT` | `~/Projects` |
 | 要不要在手机或别的电脑上用？在国内还是国外？有没有自己的域名？ | 第 6 步走哪个分支 | 先不装远程 |
 | 要不要会话摘要（要自己出 API 密钥，按量计费）？ | 第 7 步 | 不要 |
+| 要不要「AI传送门」：手机微信 ↔ 电脑互传资料、agent 把成果发到你微信？（只支持 macOS，要你的微信里有 ClawBot 入口） | 第 8 步 | 不要 |
 
 **做每一步之前**，告诉用户你要改什么文件、执行什么命令；涉及 shell 配置（`~/.zshrc` 等）、系统服务、对外部署的，先备份、先征得同意。
 
@@ -44,7 +45,7 @@
 规则：
 - **加密实现换了以后，必须让 `tests/test_hub.py` 里端到端加密互通的测试全部通过**（Python 加密 ↔ 浏览器 WebCrypto 逐字节一致），否则手机连不上，或者更糟：连得上但不安全。
 - 做不了的适配点就先关掉对应功能，在用户的 `LOCAL_CHANGES.md` 里记下来，**不要用不安全的方式绕过**。
-- 改了什么都记进 `LOCAL_CHANGES.md`（见第 8 步）。
+- 改了什么都记进 `LOCAL_CHANGES.md`（见第 9 步）。
 
 ---
 
@@ -146,15 +147,45 @@ launchctl kickstart -k gui/$(id -u)/com.agents.studio-hub                  # 重
 - 密钥文件权限设成 600；常驻服务读不到用户终端里的环境变量，所以用文件。
 - `anthropic` 要先 `python3 -m pip install anthropic`；默认模型 `claude-opus-5-5`，可写 `"model"` 改。
 - 插件：`{"provider": "plugin", "plugin": "~/路径/x.py"}`，文件里提供 `call(prompt, system, schema) -> (dict, usage)`。
-- **不要配成调用 `claude -p` / `codex exec`**：那是在后台用订阅额度，违反 SECURITY.md 的条款。
+- **摘要不要配成调用 `claude -p` / `codex exec`**：那等于中台自行在后台花用户的订阅额度，见 SECURITY.md 第 8 条。（用户自己或其 agent 按需运行这些命令另当别论，以各家条款为准。）
 
 **验收**：`hub summarize --limit 1` 写出一份摘要。
 
-## 第 8 步：记下改了什么（升级时要用）
+## 第 8 步（可选）：AI传送门（手机微信 ↔ 电脑的收发台）
+
+代码在 `portal-wechat/`（技能 `wechat-intake`），先读 [portal-wechat/SKILL.md](portal-wechat/SKILL.md)。它是独立于中台的常驻小程序：用微信官方的 **ClawBot** 通道（iLink 协议），把用户在手机上发给它的文字、图片、文件、语音落到本机 `~/WeChatInbox/`，也把 agent 投来的文件发回用户微信。中台装了它会自动多出「AI传送门」栏目。
+
+**先跟用户讲清楚这些，再决定装不装**（不是所有人都适合）：
+- 只支持 **macOS**（用到钥匙串、launchd、系统自带的 openssl、swift）；零第三方依赖，只要 Python 3.10+。
+- 用户的手机微信里要能找到 **「微信 ClawBot」**（页面上有「我的 ClawBot」「连接新的 OpenClaw」）。找不到就装不了：ClawBot 对哪些版本、地区开放以腾讯为准，本仓库无法保证。
+- **一个微信号同时只能连一个 ClawBot**：用户之前连过别的 OpenClaw，扫码时会被提示断开旧的。
+- 用户要先阅读并同意微信的《ClawBot 功能使用条款》（在 ClawBot 页面底部）。消息经腾讯中转，条款写明不在服务器保存内容，但会记 IP、设备等日志。
+- 已知限制（实测）：
+  - 在别的聊天里**转发**不到 ClawBot（转发对象列表里没有它），要在 ClawBot 对话里点「+ → 文件 / 相册」发；**合并转发的聊天记录发不了**，群聊上下文用长截图。
+  - 用户每发一句话，bot **最多回约 10 条**；用户 24 小时没说话，bot 就发不出去。出件超量时传送门会排队，并提示用户「回个字继续」。
+  - 电脑 → 手机受上行网速影响，几十 MB 的文件可能要好几分钟。
+
+**安装**（每步做完跑验收）：
+
+1. 装技能：`ln -s ~/agent-hub/portal-wechat ~/.agents/skills/wechat-intake`（仓库在别处就换路径）。
+   验收：`python3 -I ~/.agents/skills/wechat-intake/tests/test_offline.py` 全部通过（不联网、不碰钥匙串和剪贴板）。
+2. 扫码绑定：在终端运行 `~/.agents/skills/wechat-intake/bin/wxintake.py login`。Mac 上会弹出二维码，**让用户用手机微信扫码并在手机上确认**；手机要求输入数字时，把数字写进命令提示的文件。凭据只进钥匙串。
+   验收：输出 `STATUS=confirmed`；`wxintake.py status` 里 `keychain_has_token: true`。
+3. 装成常驻服务：`wxintake.py install`（launchd `com.agents.wechat-portal`，开机自启、崩了 10 秒内拉起）。
+   验收：`wxintake.py status` 里 `running: true`；中台侧栏出现「AI传送门」（刷新页面）。
+4. 端到端试一次：请用户在手机 ClawBot 对话里发 `#测试`，再用「+ → 文件」发一个小文件。
+   验收：用户收到「已开批」「已收 1 条」回执；`~/WeChatInbox/` 里出现批次文件夹，`manifest.json` 里文件的哈希与原件一致。
+   再试出件：`wxintake.py send <一个小文件> --agent "<你是谁>" --note 测试`，用户微信里收到说明行和文件。
+5. 接规则：把 [agents-md/AGENTS.template.md](agents-md/AGENTS.template.md) 里「AI传送门」一节放进用户的全局规则（用户说「发到我微信」「拉一下微信资料」时各家 agent 照技能办）。项目要自动对应时，在项目 `AGENTS.md` 写一行 `微信标签：#项目简称`。
+6. 记进 `LOCAL_CHANGES.md`：装了传送门、launchd 服务名、收件箱和状态目录位置；卸载方法 `wxintake.py uninstall`（收件箱和钥匙串凭据保留，要删凭据用 `wxintake.py logout`）。
+
+**排错**：日志 `~/Library/Application Support/WeChatIntake/intake.log`（只记元数据，不记内容）。回执不来先看 `wxintake.py status`：`login_state: stale` = 绑定失效（Mac 会弹通知），重跑 `login`；`reply_window_open: false` 或配额用完 = 请用户随便发个字。
+
+## 第 9 步：记下改了什么（升级时要用）
 
 在用户机器上建 `~/agent-hub/LOCAL_CHANGES.md`（已在 .gitignore 里，只留在用户本机），记：
 
-- 系统、Python 版本、装了哪几家 agent、远程用的哪种方式。
+- 系统、Python 版本、装了哪几家 agent、远程用的哪种方式、装没装 AI传送门。
 - 动过的仓库外文件（钩子、shell 别名、服务配置）和恢复方法。
 - 改过的仓库内代码（尤其 Windows/Linux 适配）：改了哪个文件、为什么。
 
