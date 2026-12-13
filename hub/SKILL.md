@@ -56,7 +56,9 @@ description: Agent Hub ｜ 数智中台（简称中台）——本机项目与�
 侧栏「Flow 控制台」下面。装了消息传送门（手机聊天应用与本机之间的收发台，例如 wechat-intake 技能的「AI传送门」）才出现；没装看不到。
 - 传送门是独立程序：自己持有凭据、自己收发，写一份公开状态文件（默认 `~/Library/Application Support/WeChatIntake/status.json`，`HUB_PORTAL_STATUS` 可改），里面声明台账位置和「投发送单」的命令 `send_cmd`。中台只读状态和台账，你亲手点发送时调用 `send_cmd`；中台不读凭据、不直接联网发消息。
 - 页面：状态卡（在线、回复窗口、出件箱排队）；本机上的发送区（拖文件 / 选文件 / 粘贴截图 / 一段文字 / 发送剪贴板）；收发时间线（只有元数据；本机上可复制收到的文字、在访达中显示）。成果页多一个「发到<传送门名>」按钮，本机和手机都有。
-- 远程白名单只加 `GET /api/portal`、`POST /api/portal/send-item`；发送区、复制文字、访达只在本机。
+- 待分拣：没对上项目的批次列在栏目顶部，可「归入项目」（下拉选项目）或「忽略」（点两次确认）；侧栏角标显示待分拣数。都经传送门声明的 `cli`（`assign` / `skip`）执行。
+- 手机上有「发到 Mac」：文字或图片放进 Mac 剪贴板（`/api/portal/clip`；图片经 `/api/portal/upload?to=mac`，heic 先转 png，暂存用完即删）。
+- 远程白名单：`GET /api/portal`，`POST /api/portal/send-item`、`assign`、`skip`、`clip`、`upload`；「发到手机」发送区、复制收到的文字、访达只在本机。
 
 ## 在线 agent（首页顶部）
 - 此刻开在终端里的 Claude / Codex / agy 一张卡一个：项目名、会话主题；左边条是 agent 色（Claude 橙、Codex 绿、Antigravity 蓝）；状态：等你确认 = 红、完成 = 灰底 ✓、干活中 = 边条加粗 + 底部流动条、空闲 = 边条变淡；按「等你确认 > 完成·未看 > 干活中 > 空闲」排。空闲卡带缓存倒计时环，Claude 卡显示上下文大小。点卡片 = 跳到那个 Terminal 标签（只支持 macOS Terminal.app）。

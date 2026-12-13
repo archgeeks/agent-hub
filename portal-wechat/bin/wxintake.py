@@ -20,6 +20,9 @@
   wxintake.py pull [--project 目录] [--batch 批次号…]
                         把属于该项目的未处理批次原件复制到 项目/input/wechat/<批次>/
   wxintake.py done <批次号…>      清单经用户确认、写入项目文档后，标记批次已处理
+  wxintake.py skip <批次号…>      忽略（测试、无关）：不再出现在任何地方，文件保留
+  wxintake.py assign <批次号> --project 目录   把未归类批次归给某个项目（之后该项目 pull 时复制）
+  wxintake.py archive             把已处理 / 已忽略超过 30 天的批次移进 _归档/（守护进程每小时自动做）
   wxintake.py install | uninstall 装成 / 卸载开机常驻服务（launchd）
 """
 
@@ -74,6 +77,9 @@ STATUS_FILE = os.path.join(STATE_DIR, "status.json")  # 给中台读的公开状
 LAUNCHD_LABEL = "com.agents.wechat-portal"
 LAUNCHD_PLIST = os.path.join(HOME, "Library", "LaunchAgents", f"{LAUNCHD_LABEL}.plist")
 PROJECTS_ROOT = os.environ.get("WXINTAKE_PROJECTS") or os.path.join(HOME, "Projects")
+UNMATCHED_DAYS = 7     # 未归类批次超过这么多天没人认领，pull 不再提起
+ARCHIVE_DAYS = 30      # 已处理 / 已忽略超过这么多天，移进 _归档/年-月/
+ARCHIVE_DIR = "_归档"
 HUB_DB = os.environ.get("WXINTAKE_HUB_DB") or os.path.join(HOME, ".agents", "hub", "index.db")
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -501,7 +507,7 @@ class Inbox:
                 "processed": old.get("processed", False),
                 "processed_at": old.get("processed_at"),
             }
-            for k in ("copied_to", "copied_at"):
+            for k in ("copied_to", "copied_at", "ignored", "ignored_at", "archived"):
                 if k in old:
                     row[k] = old[k]
             rows.append(row)
@@ -536,6 +542,17 @@ class Inbox:
                 d = f"{name}_{k}"
                 k += 1
         else:
+            # 当天的未归类批次续用；但已被分拣过（忽略 / 归入 / 处理）的不再往里塞，另开一个
+            rows = {r["dir"]: r for r in self._index()["batches"]}
+            while True:
+                r = rows.get(d) or {}
+                m = self.load_man(d)
+                touched = r.get("ignored") or r.get("processed") or r.get("project_root") \
+                    or (m and (m.get("project") or {}).get("match") == "manual")
+                if not (m and touched):
+                    break
+                d = f"{name}_{k}"
+                k += 1
             existing = self.load_man(d)
             if existing:  # 当天的未归类批次续用
                 existing["status"] = "open"
@@ -966,6 +983,7 @@ class Daemon:
                 "reply_quota_left": self.quota_left() if self.ctx_token else 0,
                 "current_batch": {"dir": cur.get("dir"), "label": cur.get("label")} if cur else None,
                 "inbox": INBOX, "skill_dir": SKILL_DIR, "ledger": LEDGER_FILE,
+                "cli": [sys.executable, os.path.abspath(__file__)],   # 中台调 assign / skip 用
                 # 给中台等调用方：怎么投发送单（不接触凭据）
                 "send_cmd": [sys.executable, os.path.abspath(__file__), "send"],
             })
@@ -1165,8 +1183,8 @@ class Daemon:
                 self._flush_locked()
             p = self.pending = {"dir": man["dir"], "batch_id": man["batch_id"],
                                 "label": man["label"], "n": 0, "dup": 0,
-                                "unsupported": 0, "failed": 0}
-        for k in ("n", "dup", "unsupported", "failed"):
+                                "unsupported": 0, "failed": 0, "undec": 0}
+        for k in ("n", "dup", "unsupported", "failed", "undec"):
             p[k] += counts.get(k, 0)
 
     def _flush_locked(self) -> None:
@@ -1185,6 +1203,8 @@ class Daemon:
             extra.append(f"{p['unsupported']} 条不支持类型，原始数据已存档")
         if p["failed"]:
             extra.append(f"{p['failed']} 条下载失败，原始数据已存档")
+        if p.get("undec"):
+            extra.append(f"{p['undec']} 个文件解不开（微信给的密钥对不上），请压缩成 zip 再发")
         if extra:
             msg += "\n⚠ " + "；".join(extra)
         self.send_text(msg)
@@ -1197,6 +1217,14 @@ class Daemon:
                     self._flush_locked()
                 if self.inbox.expire_if_idle():
                     self.persist()
+            if time.time() - getattr(self, "_archived_at", 0) > 3600:
+                self._archived_at = time.time()
+                try:
+                    n = archive_old()
+                    if n:
+                        log("INFO", f"archived {n} batch(es)")
+                except Exception as e:  # noqa: BLE001
+                    log("WARN", f"archive failed {type(e).__name__}")
 
     # -- 消息处理
     def handle(self, msg: dict) -> None:
@@ -1304,7 +1332,9 @@ class Daemon:
                 counts["dup"] += 1
             else:
                 counts["n"] += 1
-                if entry["status"] in ("unsupported", "failed"):
+                if entry.get("reason") == "key_mismatch":
+                    counts["undec"] = counts.get("undec", 0) + 1
+                elif entry["status"] in ("unsupported", "failed"):
                     counts[entry["status"]] += 1
             self.inbox.save_man(man)
         self._pend(man, counts)
@@ -1398,6 +1428,9 @@ class Daemon:
         except Exception as ex:  # noqa: BLE001
             e["status"] = "failed"
             e["error"] = f"{type(ex).__name__}: {ex}"[:300]
+            if "解密" in str(ex):
+                # 实测（2026-12-13，一个 dwg）：密文完整，但微信给的密钥对不上；zip 等同来源文件正常
+                e["reason"] = "key_mismatch"
             log("ERROR", f"item failed mid={mid} kind={kind} {type(ex).__name__}")
             return e
 
@@ -1613,6 +1646,8 @@ def cmd_pull(args) -> int:
     ap.add_argument("--batch", action="append", default=[],
                     help="把指定批次（批次号或目录名）归入本项目，用于未匹配或有歧义的批次")
     ap.add_argument("--include-processed", action="store_true")
+    ap.add_argument("--unmatched", action="store_true",
+                    help="列出未归类批次的明细（默认只报数量；用户提到时才用）")
     a = ap.parse_args(args)
     root = os.path.abspath(os.path.expanduser(a.project)) if a.project \
         else find_project_root(os.getcwd())
@@ -1621,7 +1656,9 @@ def cmd_pull(args) -> int:
         print("找不到项目根（需要有 AGENTS.md 的文件夹），请用 --project 指定。", file=sys.stderr)
         return 2
     inbox = Inbox({})
-    report = {"project": root, "batches": [], "unmatched": []}
+    report = {"project": root, "batches": [], "unmatched_count": 0}
+    if a.unmatched:
+        report["unmatched"] = []
     with index_lock():
         idx = inbox._index()
     rows = idx["batches"]
@@ -1630,11 +1667,19 @@ def cmd_pull(args) -> int:
         if a.batch:
             if b["batch_id"] in a.batch or b["dir"] in a.batch:
                 picked.append(b)
+        elif b.get("ignored") or b.get("archived"):
+            continue
         elif b.get("project_root") == root and (a.include_processed or not b.get("processed")):
             picked.append(b)
-        elif not b.get("project_root") and not b.get("processed") and b.get("item_count"):
-            report["unmatched"].append({"batch_id": b["batch_id"], "dir": b["dir"],
-                                        "label": b["label"], "items": b["item_count"]})
+        elif is_unmatched(b, fresh_only=not a.unmatched):
+            report["unmatched_count"] += 1
+            if a.unmatched:
+                report["unmatched"].append({"batch_id": b["batch_id"], "dir": b["dir"],
+                                            "label": b["label"], "items": b["item_count"],
+                                            "opened_at": b["opened_at"]})
+    if report["unmatched_count"] and not a.unmatched:
+        report["note"] = (f"另有 {report['unmatched_count']} 个未归类批次。不要主动追问用户；"
+                          "用户提到时再用 --unmatched 查看。")
     for b in picked:
         man = inbox.load_man(b["dir"])
         if not man:
@@ -1685,6 +1730,110 @@ def cmd_pull(args) -> int:
                        "copied": len(copied), "conflicts": len(conflicts)})
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 1 if any(b["conflicts"] for b in report["batches"]) else 0
+
+
+def is_unmatched(b: dict, fresh_only: bool = True) -> bool:
+    """待分拣：已封批、有内容、没对上项目、没处理也没忽略；fresh_only 时只算最近 UNMATCHED_DAYS 天的。"""
+    if b.get("project_root") or b.get("processed") or b.get("ignored") or b.get("archived"):
+        return False
+    if b.get("status") != "sealed" or not b.get("item_count"):
+        return False
+    if fresh_only:
+        try:
+            age = time.time() - dt.datetime.fromisoformat(b["opened_at"]).timestamp()
+        except (KeyError, ValueError):
+            return True
+        return age < UNMATCHED_DAYS * 86400
+    return True
+
+
+def _mark(args, fields: dict, verb: str) -> int:
+    if not args:
+        print(f"用法：wxintake.py {verb} <批次号…>", file=sys.stderr)
+        return 2
+    n = 0
+    with index_lock():
+        idx = Inbox({})._index()
+        for r in idx["batches"]:
+            if r["batch_id"] in args or r["dir"] in args:
+                r.update(fields)
+                n += 1
+        atomic_json(batch_index_path(), idx)
+    ledger_append({"dir": verb, "batches": args})
+    return n
+
+
+def cmd_skip(args) -> int:
+    n = _mark(args, {"ignored": True, "ignored_at": iso()}, "skip")
+    print(f"已忽略 {n} 个批次（文件保留，{ARCHIVE_DAYS} 天后归档）")
+    return 0 if n else 1
+
+
+def cmd_assign(args) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="wxintake.py assign")
+    ap.add_argument("batch")
+    ap.add_argument("--project", required=True)
+    a = ap.parse_args(args)
+    root = os.path.realpath(os.path.expanduser(a.project))
+    if not os.path.isfile(os.path.join(root, "AGENTS.md")):
+        print("项目根要有 AGENTS.md", file=sys.stderr)
+        return 2
+    inbox = Inbox({})
+    with index_lock():
+        rows = inbox._index()["batches"]
+    row = next((r for r in rows if a.batch in (r["batch_id"], r["dir"])), None)
+    if not row:
+        print("找不到这个批次", file=sys.stderr)
+        return 1
+    man = inbox.load_man(row["dir"])
+    if not man or man["status"] != "sealed":
+        print("批次仍在接收中，封批后再归入。", file=sys.stderr)
+        return 1
+    man["project"] = {"match": "manual", "root": root, "name": os.path.basename(root)}
+    inbox.save_man(man)
+    ledger_append({"dir": "assign", "batch": man["batch_id"], "project": root})
+    print(f"批次 {man['batch_id']} 已归给 {os.path.basename(root)}（该项目下次 pull 时复制）")
+    return 0
+
+
+def archive_old(days: int = ARCHIVE_DAYS) -> int:
+    """已处理 / 已忽略超过 days 天的批次移进 _归档/年-月/；索引保留记录、改指新位置。文件不删。"""
+    cutoff = time.time() - days * 86400
+    n = 0
+    with index_lock():
+        idx = Inbox({})._index()
+        for r in idx["batches"]:
+            if r.get("archived") or not (r.get("processed") or r.get("ignored")):
+                continue
+            when = r.get("processed_at") or r.get("ignored_at")
+            try:
+                if dt.datetime.fromisoformat(when).timestamp() > cutoff:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            src = os.path.join(INBOX, r["dir"])
+            if not os.path.isdir(src):
+                continue
+            sub = os.path.join(ARCHIVE_DIR, r["opened_at"][:7])
+            os.makedirs(os.path.join(INBOX, sub), exist_ok=True)
+            dst_rel = os.path.join(sub, os.path.basename(r["dir"]))
+            os.replace(src, os.path.join(INBOX, dst_rel))
+            man_p = os.path.join(INBOX, dst_rel, "manifest.json")
+            man = read_json(man_p, None)
+            if man:
+                man["dir"] = dst_rel
+                atomic_json(man_p, man)
+            r["dir"], r["archived"] = dst_rel, True
+            n += 1
+        if n:
+            atomic_json(batch_index_path(), idx)
+    return n
+
+
+def cmd_archive(args) -> int:
+    print(f"已归档 {archive_old()} 个批次")
+    return 0
 
 
 def cmd_done(args) -> int:
@@ -1751,7 +1900,8 @@ def cmd_uninstall(args) -> int:
 
 def main(argv: list[str]) -> int:
     cmds = {"login": cmd_login, "run": cmd_run, "status": cmd_status, "logout": cmd_logout,
-            "send": cmd_send, "pull": cmd_pull, "done": cmd_done,
+            "send": cmd_send, "pull": cmd_pull, "done": cmd_done, "skip": cmd_skip,
+            "assign": cmd_assign, "archive": cmd_archive,
             "install": cmd_install, "uninstall": cmd_uninstall}
     if len(argv) < 2 or argv[1] not in cmds:
         print(__doc__)

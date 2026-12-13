@@ -21,6 +21,7 @@ from . import relay as hrelay
 from . import create as hcreate
 from . import flowboard
 from . import portal as hportal
+from . import htmlshot
 
 
 def _osa_quote(s):
@@ -275,10 +276,24 @@ def make_handler(hub, port, file_port=None):
                     j = hub.query(hub.flow.thumb_job, rid, iid)
                     b = j and hub.flow.thumb_make(*j)
                     return self._send(200, b, "image/jpeg", "public, max-age=31536000, immutable") if b else self._send(404, b"", "text/plain")
+                if path.startswith("/api/htmlshot/"):     # 网页成果整页截图（手机看）：只给项目里的 .html
+                    f = hub.resolve_file(path[len("/api/htmlshot/"):], q.get("rel", ""))
+                    if not f or not f.lower().endswith((".html", ".htm")):
+                        return self._send(404, {"error": "not found"})
+                    try:
+                        img, _ = htmlshot.shot(f, q.get("m", "desktop"))
+                    except Exception as e:  # noqa: BLE001
+                        return self._send(500, {"error": f"截图失败：{e}"[:200]})
+                    with open(img, "rb") as fh:
+                        return self._send(200, fh.read(), "image/jpeg", "private, max-age=600")
                 if path == "/api/relay":
                     return self._send(200, hub.relay.status())
                 if path == "/api/portal":
-                    return self._send(200, hportal.snapshot())
+                    snap = hportal.snapshot()
+                    if snap.get("triage"):      # 归入项目的下拉框：只给编号和名字，不给路径
+                        snap["projects"] = hub.query(lambda db: [dict(id=r["id"], name=r["name"]) for r in db.execute(
+                            "select id, name from projects where kind='project' order by last_active desc")])
+                    return self._send(200, snap)
                 if path == "/api/portal/text":           # 本机：收到的一条文字（远程白名单里没有）
                     t = hportal.text_of(q.get("b", ""), q.get("f", ""))
                     return self._send(200 if t is not None else 404, {"text": t} if t is not None else {"error": "not found"})
@@ -324,8 +339,18 @@ def make_handler(hub, port, file_port=None):
                     d = hub.flow._get(body.get("id"))
                     ok = bool(d) and hub.flow._front(d.get("port"))
                     return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "专用 Chrome 没开，或没开调试端口"})
-                if path in ("/api/portal/send", "/api/portal/send-item", "/api/portal/reveal"):
+                if path in ("/api/portal/send", "/api/portal/send-item", "/api/portal/reveal",
+                            "/api/portal/assign", "/api/portal/skip", "/api/portal/clip"):
                     try:
+                        if path == "/api/portal/clip":
+                            return self._send(200, hportal.clip_text(body.get("text")))
+                        if path == "/api/portal/skip":
+                            return self._send(200, hportal.skip(str(body.get("batch") or "")))
+                        if path == "/api/portal/assign":
+                            root = hub.query(_project_root, str(body.get("pid") or ""))
+                            if not root:
+                                return self._send(400, {"error": "找不到这个项目"})
+                            return self._send(200, hportal.assign(str(body.get("batch") or ""), root))
                         if path == "/api/portal/reveal":
                             ok = hportal.reveal(str(body.get("b") or ""), str(body.get("f") or ""))
                             return self._send(200 if ok else 404, {"ok": ok})
@@ -517,8 +542,11 @@ def make_handler(hub, port, file_port=None):
                                    int(q.get("total", "-1")), data, sub=str(q.get("up")))
                 if r["done"]:
                     hportal.clean_stage()
-                    r.update(hportal.send([os.path.join(root, r["rel"])], note=str(q.get("note") or ""),
-                                          agent="中台"))
+                    f = os.path.join(root, r["rel"])
+                    if q.get("to") == "mac":              # 手机 → Mac 剪贴板（图片）
+                        r.update(hportal.clip_image(f))
+                    else:
+                        r.update(hportal.send([f], note=str(q.get("note") or ""), agent="中台"))
             except (hcreate.Refuse, ValueError, RuntimeError) as e:
                 return self._send(400, {"error": str(e)})
             return self._send(200, r)

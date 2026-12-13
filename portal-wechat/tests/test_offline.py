@@ -158,6 +158,13 @@ check(len(raws) == 7 and all("CTX-SECRET" not in open(os.path.join(bdir, "raw", 
                               for r in raws), "每条消息有原始数据备份且不含 context_token")
 check(not any(n.endswith(".part") for n in os.listdir(bdir)), "无半截临时文件残留")
 
+# 2b 密钥对不上（实测 dwg）：回执提示压缩成 zip 再发
+bad = media_item("file", b"AC1032" + os.urandom(5000), "b64hex", {"file_name": "线性图.dwg"})
+bad["file_item"]["media"]["aes_key"] = base64.b64encode(os.urandom(16).hex().encode()).decode()
+d.handle(msg([bad]))
+d._flush_locked()
+check("压缩成 zip" in sent[-1], "密钥对不上时回执提示压缩成 zip 再发")
+
 # 3 封批
 d.handle(msg([text("#结束")]))
 check("已封批" in sent[-1], "#结束 封批回执")
@@ -271,6 +278,73 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
     W.cmd_pull(["--batch", cur_id, "--project", OTHER])
 check(not os.path.exists(os.path.join(OTHER, "input", "wechat", cur_dir)),
       "仍在接收中的批次不能手动改归属")
+
+# 9g 分拣：未归类只报数量、忽略、手动归入、超期不报、归档
+d.inbox.end_current()
+d.handle(msg([text("未归类的一条")]))
+d.inbox.end_current(); d.persist()
+idx = json.load(open(os.path.join(W.INBOX, "index.json")))
+loose = [b for b in idx["batches"] if b["label"] is None and not b.get("project_root") and b["status"] == "sealed"]
+lid = loose[-1]["batch_id"] if loose else None
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    W.cmd_pull([])
+rep = json.loads(buf.getvalue())
+check(lid and rep["unmatched_count"] >= 1 and "unmatched" not in rep and "不要主动追问" in rep.get("note", ""),
+      "pull 默认只报未归类数量，不列明细，并提示不要主动追问")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    W.cmd_pull(["--unmatched"])
+check(any(u["batch_id"] == lid for u in json.loads(buf.getvalue())["unmatched"]), "--unmatched 才列明细")
+with contextlib.redirect_stdout(io.StringIO()):
+    W.cmd_skip([lid])
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    W.cmd_pull(["--unmatched"])
+check(all(u["batch_id"] != lid for u in json.loads(buf.getvalue()).get("unmatched", [])), "忽略后不再出现")
+d.inbox.save_man(d.inbox.load_man([b for b in json.load(open(os.path.join(W.INBOX, "index.json")))["batches"] if b["batch_id"] == lid][0]["dir"]))
+row = [b for b in json.load(open(os.path.join(W.INBOX, "index.json")))["batches"] if b["batch_id"] == lid][0]
+check(row.get("ignored"), "守护进程再写索引不会冲掉忽略标记")
+# 手动归入
+d.inbox.end_current()
+d.handle(msg([text("另一条没标签的")]))
+d.inbox.end_current(); d.persist()
+lid2 = [b for b in json.load(open(os.path.join(W.INBOX, "index.json")))["batches"]
+        if b["label"] is None and not b.get("ignored") and not b.get("project_root") and b["status"] == "sealed"][-1]["batch_id"]
+with contextlib.redirect_stdout(io.StringIO()):
+    rc = W.cmd_assign([lid2, "--project", OTHER])
+os.chdir(OTHER)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    W.cmd_pull([])
+check(rc == 0 and any(b["batch_id"] == lid2 for b in json.loads(buf.getvalue())["batches"]),
+      "assign 归给某项目后，该项目 pull 能拿到")
+os.chdir(PROJ)
+# 超期不报
+old = dict(W.Inbox({})._index()); 
+with W.index_lock():
+    ix = W.Inbox({})._index()
+    for b in ix["batches"]:
+        if b["label"] is None and not b.get("ignored") and not b.get("project_root"):
+            b["opened_at"] = "2020-01-01T00:00:00+08:00"
+    W.atomic_json(W.batch_index_path(), ix)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    W.cmd_pull([])
+stale_left = json.loads(buf.getvalue())["unmatched_count"]
+check(stale_left == 0, f"超过 {W.UNMATCHED_DAYS} 天的未归类不再报（剩 {stale_left}）")
+# 归档
+with W.index_lock():
+    ix = W.Inbox({})._index()
+    for b in ix["batches"]:
+        if b.get("ignored"):
+            b["ignored_at"] = "2020-01-01T00:00:00+08:00"
+    W.atomic_json(W.batch_index_path(), ix)
+n = W.archive_old()
+row = [b for b in json.load(open(os.path.join(W.INBOX, "index.json")))["batches"] if b["batch_id"] == lid][0]
+check(n >= 1 and row["archived"] and row["dir"].startswith("_归档/")
+      and os.path.isfile(os.path.join(W.INBOX, row["dir"], "manifest.json")),
+      "已忽略超 30 天移进 _归档/，索引指向新位置，文件还在")
 
 # 9f 公开状态文件
 d.persist()

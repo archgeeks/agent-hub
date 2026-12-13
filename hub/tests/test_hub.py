@@ -2041,10 +2041,22 @@ class Portal(unittest.TestCase):
              "note": "方案", "status": "sent", "files": [{"name": "a.pdf", "size": 10, "status": "sent", "sha256": "y"}]},
             {"at": "2027-01-15T09:06:00+08:00", "dir": "pull", "batch": "0115-01", "project": str(self.dir / "示例项目"), "copied": 1},
         ]) + "\n", encoding="utf-8")
+        (self.inbox / "index.json").write_text(json.dumps({"batches": [
+            {"batch_id": "0115-02", "dir": "2027-01-15_未归类", "label": None, "status": "sealed", "item_count": 2,
+             "opened_at": "2027-01-15T10:00:00+08:00"},
+            {"batch_id": "0115-03", "dir": "2027-01-15_1100_示例", "label": "示例", "status": "sealed", "item_count": 1,
+             "opened_at": "2027-01-15T11:00:00+08:00", "project_root": "/x/示例"},
+            {"batch_id": "0115-04", "dir": "2027-01-15_未归类_2", "label": None, "status": "sealed", "item_count": 1,
+             "opened_at": "2027-01-15T12:00:00+08:00", "ignored": True},
+            {"batch_id": "0115-05", "dir": "2027-01-15_1300_开着", "label": "开着", "status": "open", "item_count": 1,
+             "opened_at": "2027-01-15T13:00:00+08:00"}]}, ensure_ascii=False), encoding="utf-8")
+        fake_cli = self.dir / "fake_cli.py"
+        fake_cli.write_text("import json,sys\njson.dump(sys.argv[1:], open(%r,'w'), ensure_ascii=False)\nprint('ok')\n" % str(self.dir / "cli.json"))
         self.status = self.dir / "status.json"
         self.status.write_text(json.dumps({"name": "示例传送门", "pid": os.getpid(), "login_state": "ok",
                                            "window_open": True, "outbox_pending": 0, "inbox": str(self.inbox),
-                                           "ledger": str(led), "send_cmd": [sys.executable, str(fake)]}), encoding="utf-8")
+                                           "ledger": str(led), "send_cmd": [sys.executable, str(fake)],
+                                           "cli": [sys.executable, str(fake_cli)]}), encoding="utf-8")
         self.old = portal.STATUS
         portal.STATUS = str(self.status)
 
@@ -2089,10 +2101,50 @@ class Portal(unittest.TestCase):
         self.assertIsNone(self.P.text_of("2027-01-15_0900_示例", "../ledger.jsonl"))
         self.assertIsNone(self.P.text_of("..", "status.json"))
 
+    def test_9_htmlshot_allowlist(self):
+        from hubcore.relay import allowed
+        self.assertTrue(allowed("GET", "/api/htmlshot/abc?rel=x/index.html&m=phone"))
+        self.assertFalse(allowed("POST", "/api/htmlshot/abc"))
+
+    def test_8_clip_to_mac(self):
+        calls = []
+
+        class FakeSub:
+            @staticmethod
+            def run(args, **kw):
+                calls.append((args, kw.get("input")))
+                return type("R", (), {"returncode": 0})()
+        real = self.P.subprocess
+        self.P.subprocess = FakeSub
+        try:
+            self.assertEqual(self.P.clip_text("一段话")["chars"], 3)
+            self.assertEqual(calls[-1], (["/usr/bin/pbcopy"], "一段话".encode()))
+            with self.assertRaises(RuntimeError):
+                self.P.clip_text("  ")
+            img = self.dir / "a.png"; img.write_bytes(b"\x89PNG")
+            self.assertTrue(self.P.clip_image(str(img))["image"])
+            self.assertIn("PNGf", calls[-1][0][2])
+            self.assertFalse(img.exists())                     # 暂存图用完即删
+        finally:
+            self.P.subprocess = real
+
+    def test_7_triage_assign_skip(self):
+        t = self.P.triage()
+        self.assertEqual([b["batch_id"] for b in t], ["0115-02"])      # 已对上项目、已忽略、还开着的都不算
+        self.assertEqual(self.P.snapshot()["triage"][0]["batch_id"], "0115-02")
+        self.P.assign("0115-02", "/x/项目")
+        self.assertEqual(json.loads((self.dir / "cli.json").read_text()), ["assign", "0115-02", "--project", "/x/项目"])
+        self.P.skip("0115-02")
+        self.assertEqual(json.loads((self.dir / "cli.json").read_text()), ["skip", "0115-02"])
+        with self.assertRaises(RuntimeError):
+            self.P.skip("0115-03")                                       # 不在待分拣里的不让动
+
     def test_6_remote_allowlist(self):
         from hubcore.relay import allowed
         self.assertTrue(allowed("GET", "/api/portal") and allowed("POST", "/api/portal/send-item"))
-        for m, p in (("POST", "/api/portal/send"), ("POST", "/api/portal/upload?up=x"), ("GET", "/api/portal/text?b=x&f=y"),
+        self.assertTrue(allowed("POST", "/api/portal/assign") and allowed("POST", "/api/portal/skip"))
+        self.assertTrue(allowed("POST", "/api/portal/clip") and allowed("POST", "/api/portal/upload?up=x&to=mac"))  # 手机 → Mac 剪贴板
+        for m, p in (("POST", "/api/portal/send"), ("GET", "/api/portal/text?b=x&f=y"),
                      ("POST", "/api/portal/reveal"), ("POST", "/api/portal")):
             self.assertFalse(allowed(m, p), p)
 

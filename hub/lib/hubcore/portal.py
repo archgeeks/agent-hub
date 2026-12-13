@@ -97,7 +97,61 @@ def snapshot():
             if e.get("project"):
                 ev["project"] = os.path.basename(str(e["project"]).rstrip("/"))   # 页面不拿本机绝对路径
             events.append(ev)
-    return {"installed": True, "status": st, "events": events[:200], "name": s.get("name") or "传送门"}
+    return {"installed": True, "status": st, "events": events[:200], "name": s.get("name") or "传送门",
+            "triage": triage()}
+
+
+def triage():
+    """待分拣：已封批、有内容、没对上项目、没处理也没忽略的批次（不论多久，中台都给你看）。"""
+    s = status()
+    root = s and _inbox_root(s)
+    idx = _load(os.path.join(root, "index.json")) if root else None
+    out = []
+    for b in (idx or {}).get("batches", []):
+        if b.get("project_root") or b.get("processed") or b.get("ignored") or b.get("archived"):
+            continue
+        if b.get("status") != "sealed" or not b.get("item_count"):
+            continue
+        out.append({k: b.get(k) for k in ("batch_id", "dir", "label", "opened_at", "item_count")})
+    return sorted(out, key=lambda b: b.get("opened_at") or "", reverse=True)
+
+
+def _cli(s):
+    cmd = s.get("cli")
+    if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+        raise RuntimeError("传送门没有声明分拣命令（版本太旧？）")
+    if not os.path.isfile(cmd[0]) or (len(cmd) > 1 and not os.path.isfile(cmd[1])):
+        raise RuntimeError("传送门的命令不存在")
+    return cmd
+
+
+def _run(args):
+    r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "失败").strip()[:300])
+    return {"ok": True, "msg": (r.stdout or "").strip()[:300]}
+
+
+def _batch_ok(batch):
+    if not batch or not any(b["batch_id"] == batch or b["dir"] == batch for b in triage()):
+        raise RuntimeError("这个批次不在待分拣里")
+
+
+def assign(batch, root):
+    """把一个待分拣批次归给项目（用户亲手点的）。"""
+    s = status()
+    if not s:
+        raise RuntimeError("没有装传送门")
+    _batch_ok(batch)
+    return _run(_cli(s) + ["assign", batch, "--project", root])
+
+
+def skip(batch):
+    s = status()
+    if not s:
+        raise RuntimeError("没有装传送门")
+    _batch_ok(batch)
+    return _run(_cli(s) + ["skip", batch])
 
 
 def _send_cmd(s):
@@ -165,6 +219,46 @@ def clean_stage(older=3600):
                     os.remove(p)
     except OSError:
         pass
+
+
+def clip_text(text):
+    """手机 → Mac 剪贴板（文字）。中台自己做，不经聊天应用、不占回复配额。只在 macOS。"""
+    text = str(text or "")
+    if not text.strip():
+        raise RuntimeError("是空的")
+    if len(text) > 100_000:
+        raise RuntimeError("太长了（最多 10 万字）")
+    env = dict(os.environ, LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+    r = subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), env=env, timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError("放进剪贴板失败")
+    return {"ok": True, "chars": len(text)}
+
+
+IMG_CLASS = {".png": "PNGf", ".jpg": "JPEG", ".jpeg": "JPEG"}
+
+
+def clip_image(path):
+    """手机 → Mac 剪贴板（图片）：png / jpg 直接放；heic 等先用 sips 转 png。用完删暂存文件。"""
+    try:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in IMG_CLASS:
+            png = path + ".png"
+            r = subprocess.run(["/usr/bin/sips", "-s", "format", "png", path, "--out", png], capture_output=True, timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError("只能放图片（png、jpg、heic 等）")
+            os.remove(path)
+            path, ext = png, ".png"
+        script = f'set the clipboard to (read (POSIX file {json.dumps(path)}) as «class {IMG_CLASS[ext]}»)'
+        r = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("放进剪贴板失败")
+        return {"ok": True, "image": True}
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _inbox_file(s, batch_dir, name):

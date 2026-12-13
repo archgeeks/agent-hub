@@ -19,6 +19,31 @@ let FILES = null;
 /* 远程（经中继域名、加密通道打开）：PDF 逐页看（手机浏览器多半不直接显示 PDF），文件能「取原件」，
    网页成果要隔离运行、暂不在远程打开，在 Mac 屏幕上弹窗的按钮不给 */
 const REMOTE = !!window.HUB_REMOTE;
+/* 网页成果在远程不直接运行：它的脚本会跑在中台的源里，能经加密通道调中台接口。隔离运行之前先给封面。
+   （2026-12-07 重构时这个函数被误删，手机打开网页成果报 Can't find variable: remoteHtml；2026-12-13 补回） */
+/* 2026-12-13 作者定方案 A：手机上看 Mac 渲染的整页长图（脚本不到手机上），电脑宽度 / 手机宽度两种，点图全屏放大。
+   要交互：成果页「发到AI传送门」，在微信里打开（微信浏览器和中台隔开）。 */
+const hsUrl = (pid, rel, m) => `/api/htmlshot/${enc(pid)}?rel=${enc(rel)}&m=${m}`;
+const remoteHtml = (pid, rel) => `<div class="panel hshot" data-pid="${esc(pid)}" data-rel="${esc(rel)}">
+  <div class="row"><span class="sub">Mac 渲染的整页截图，网页里的交互用不了（要交互就发到微信里打开）；第一次截要几秒。</span><span class="spacer"></span>
+  <button class="btn primary" data-hs="desktop">电脑宽度</button><button class="btn" data-hs="phone">手机宽度</button></div>
+  <img class="hs-img" alt="整页截图" src="${hsUrl(pid, rel, "desktop")}"><div class="sub hs-err" hidden>截图没成功，回 Mac 上打开看。</div></div>`;
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-hs]");
+  if (b) {
+    const box = b.closest(".hshot"), img = box.querySelector(".hs-img");
+    box.querySelectorAll("[data-hs]").forEach(x => x.classList.toggle("primary", x === b));
+    img.hidden = false; box.querySelector(".hs-err").hidden = true;
+    img.src = hsUrl(box.dataset.pid, box.dataset.rel, b.dataset.hs);
+    return;
+  }
+  const im = e.target.closest(".hs-img");
+  if (im && typeof lightbox === "function") lightbox([{ url: im.src, name: "整页截图" }], 0);
+});
+document.addEventListener("error", e => {
+  const t = e.target;
+  if (t.classList && t.classList.contains("hs-img")) { t.hidden = true; t.parentElement.querySelector(".hs-err").hidden = false; }
+}, true);
 /* 不用写在标签里的事件代码（远程页面的安全策略不允许）：点图切换适应 / 放大，加载失败的图拿掉 */
 document.addEventListener("click", e => { const el = e.target.closest("[data-tog]"); if (el) el.classList.toggle(el.dataset.tog); });
 document.addEventListener("error", e => { if (e.target && e.target.dataset && e.target.dataset.gone) e.target.remove(); }, true);
@@ -253,7 +278,7 @@ function viewer(it, pid) {
     case "gallery": return `<div id="gal"></div>`;
     case "pdf": if (REMOTE) return `<div class="pdfp" id="pdfp" data-u="${furl(pid, f0)}">加载中…</div>`;
     // fallthrough
-    case "html": if (REMOTE) return remoteHtml(`/api/thumb/${enc(pid)}/${enc(it.id)}`);
+    case "html": if (REMOTE) return remoteHtml(pid, f0);
       return `<iframe class="vframe" src="${furl(pid, f0)}"></iframe>`;
     case "video": return REMOTE ? `<div class="rvid" data-u="${furl(pid, f0)}"></div>` : `<video class="vvideo" src="${furl(pid, f0)}" controls playsinline></video>`;
     case "audio": return `<div class="panel"><audio class="vaudio" src="${furl(pid, f0)}" controls></audio></div>`;
@@ -322,7 +347,7 @@ function folderView(it, pid, iid) {
     switch (e.kind) {
       case "image": body = `<div class="vimg"><img src="${u}" class="fit" data-tog="fit"></div>`; break;
       case "pdf": body = REMOTE ? `<div class="pdfp" id="pdfp" data-u="${u}">加载中…</div>` : `<iframe class="vframe" src="${u}"></iframe>`; break;
-      case "html": body = REMOTE ? remoteHtml("") : `<iframe class="vframe" src="${u}"></iframe>`; break;
+      case "html": body = REMOTE ? remoteHtml(pid, e.rel) : `<iframe class="vframe" src="${u}"></iframe>`; break;
       case "video": body = REMOTE ? `<div class="rvid" data-u="${u}"></div>` : `<video class="vvideo" src="${u}" controls playsinline></video>`; break;
       case "audio": body = `<div class="panel"><audio class="vaudio" src="${u}" controls></audio></div>`; break;
       case "doc": case "table": body = `<div id="ftext" class="panel md">加载中…</div>`; break;

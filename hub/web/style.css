@@ -695,3 +695,7 @@ button.fb-i { cursor: zoom-in; } button.fb-i:hover, button.fb-i:focus-visible { 
 .pt-k { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; white-space: nowrap; }
 .pt-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .pt-i .btn { padding: 1px 8px; font-size: 12px; }
+.pt-tri { margin-top: 8px; display: grid; gap: 8px; }
+.pt-sel { border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; background: var(--panel); color: inherit; font: inherit; font-size: 13px; max-width: 60vw; }
+.hshot { display: grid; gap: 10px; }
+.hs-img { width: 100%; border: 1px solid var(--line); border-radius: 6px; min-height: 120px; background: var(--panel); cursor: zoom-in; }
