@@ -46,6 +46,8 @@ PW_ITER = 310_000           # 远程密码 PBKDF2-SHA256 轮数（浏览器 WebC
 KS_IDLE = 3 * 86400         # 会话钥匙：这台设备连续这么久没用就作废
 KS_MAX = 30 * 86400         # 会话钥匙：最长有效期
 MAX_FAILS = 5               # 同一设备连续输错密码这么多次就锁死（撤销）
+SESS_MAX = 3                # 每台设备最多同时保留几个会话（多个页面 / 标签页各一个；超出淘汰最旧的）
+REHELLO_GAP = 10            # 「请重新握手」提示：同一台设备多少秒最多发一次
 SMALL = 10 * 1024 * 1024    # ≤ 这么大的文件直接传原件
 ORIG_MAX = 300 * 1024 * 1024    # 取原件的上限（浏览器里要整份解密、拼起来）
 RANGE_CAP = 4 * 1024 * 1024     # 视频等按片段取时，一次最多给这么多
@@ -362,10 +364,11 @@ def _log(line):
 
 
 class Session:
-    """一台设备这一次连上：会话编号、两个方向的序号、接上的终端。"""
+    """一台设备上一个页面这一次连上：会话编号、两个方向的序号、接上的终端。同一台设备可以有几个（多个页面）。"""
 
-    def __init__(self, d, dn, box):
-        self.d, self.dn, self.sn, self.box = d, dn, secrets.token_hex(8), box
+    def __init__(self, d, dn, box, page=None):
+        self.d, self.dn, self.sn, self.box, self.page = d, dn, secrets.token_hex(8), box, page
+        self.created = time.time()
         self.seq_in = self.seq_out = 0
         self.attaches, self.live, self.live_sig, self.live_at = {}, False, None, 0
         self.lock = threading.Lock()
@@ -479,7 +482,9 @@ class Relay:
         self.ws = None
         self.transport = transport          # 测试时换成假的：transport(bytes) 代替 ws.send
         self.state, self.err, self.since = "off", None, None
-        self.sess, self.online, self.boxes = {}, set(), {}
+        self.sess, self.online, self.boxes = {}, set(), {}     # sess：会话编号 → Session
+        self.rehello_at = {}                                    # 设备 → 上次发「请重新握手」的时间
+        self.colo = None                                        # 中继告诉的 Cloudflare 节点（诊断用）
         self.push_devs, self.push_results, self.push_seq = set(), {}, 0     # 开了通知的设备；最近的发送结果
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -545,9 +550,7 @@ class Relay:
         devs = self.devices()
         devs.pop(d, None)
         _save(DEVS, devs)
-        s = self.sess.pop(d, None)
-        if s:
-            s.stop()
+        self._drop_sessions(d)
         try:
             self._raw(frame({"ctl": "revoke", "d": d}))
         except Exception:
@@ -635,7 +638,8 @@ class Relay:
                             _log(f"relay frame error {type(e).__name__}: {e}")
             except Exception as e:
                 self.err = f"{type(e).__name__}: {e}"[:200]
-                _log(f"relay down {self.err}")
+                lived = f" lived={int(time.time() - self.since)}s" if self.ws is ws and ws and self.since else ""
+                _log(f"relay down {self.err}{lived}")
             finally:
                 self.ws = None
                 if ws:
@@ -661,6 +665,8 @@ class Relay:
         head, payload = parse(data)
         ctl = head.get("ctl")
         if ctl == "hello":
+            self.colo = head.get("colo")
+            _log(f"relay hello colo={self.colo}")
             self.online = set(head.get("online") or [])
             self.push_devs = set(head.get("push") or [])
         elif ctl == "push-devs":
@@ -674,20 +680,31 @@ class Relay:
                 _log(f"push result d={r.get('d')} status={r.get('status')} {str(r.get('detail') or '')[:120]}")
         elif ctl == "dev-online":
             self.online.add(head.get("d"))
-        elif ctl == "dev-offline":
+            _log(f"dev online d={head.get('d')}")
+        elif ctl == "dev-offline":                  # 中继只在这台设备已经没有任何连接时才发
             d = head.get("d")
             self.online.discard(d)
-            s = self.sess.pop(d, None)
-            if s:
-                s.stop()
+            n = self._drop_sessions(d)
+            _log(f"dev offline d={d} sessions={n}")
         elif head.get("from"):
             self._on_device(head["from"], payload)
 
     # ---------- 设备消息 ----------
-    def send(self, d, head, body=b""):
-        sess = self.sess.get(d)
-        if not sess:
+    def sessions(self, d):
+        return sorted((s for s in self.sess.values() if s.d == d), key=lambda s: s.created)
+
+    def _drop_sessions(self, d):
+        gone = self.sessions(d)
+        for s in gone:
+            self.sess.pop(s.sn, None)
+            s.stop()
+        return len(gone)
+
+    def send(self, sess, head, body=b""):
+        """发给某个会话（某台设备上的某个页面）。会话已经不在（被替换、设备下线）就不发。"""
+        if self.sess.get(sess.sn) is not sess:
             return
+        d = sess.d
         with sess.lock:
             sess.seq_out += 1
             pt = e2e.pack({**head, "dn": sess.dn, "seq": sess.seq_out}, body)
@@ -724,10 +741,19 @@ class Relay:
         t = head.get("t")
         if t == "hello":
             return self._hello(d, rec, devs, head, box)
-        sess = self.sess.get(d)
+        sess = self.sess.get(head.get("sn"))
         seq = head.get("seq")
-        if not sess or head.get("sn") != sess.sn or not isinstance(seq, int) or seq <= sess.seq_in:
-            return _log(f"drop d={d} t={t} 会话或序号不对")
+        if not sess or sess.d != d:
+            # 这个会话 Mac 这边已经没有了（Mac 重连过、被别的页面挤掉……）：明文提示它重新握手（X 模式，同 expired；
+            # 页面发来的消息不带 dn，加密回复过不了页面的 dn 校验）。被伪造也只多一次重连。同一台设备限频。
+            now = time.time()
+            if now - self.rehello_at.get(d, 0) >= REHELLO_GAP:
+                self.rehello_at[d] = now
+                self._notice(d, {"t": "rehello", "sn": str(head.get("sn") or "")[:32]})
+                return _log(f"drop d={d} t={t} 没有这个会话 → rehello")
+            return _log(f"drop d={d} t={t} 没有这个会话")
+        if not isinstance(seq, int) or seq <= sess.seq_in:
+            return _log(f"drop d={d} t={t} 序号不对")
         sess.seq_in = seq
         if time.time() - (rec.get("seen") or 0) > 60:
             rec["seen"] = rec["ks_used"] = time.time()
@@ -740,13 +766,13 @@ class Relay:
         elif t == "attach":
             run = self.live.runs.get(pid) if isinstance(pid, int) else None
             if not run:
-                return self.send(d, {"t": "error", "pid": pid, "msg": "这个终端不是经 hub run 启动的，或已经关了"})
+                return self.send(sess, {"t": "error", "pid": pid, "msg": "这个终端不是经 hub run 启动的，或已经关了"})
             if (run.get("proto") or 1) < remote.PROTO:      # 网页终端上线前启动的旧包装：退回快照
-                return self.send(d, {"t": "old", "pid": pid})
+                return self.send(sess, {"t": "old", "pid": pid})
             old = sess.attaches.pop(pid, None)
             if old:
                 old.stop()
-            a = sess.attaches[pid] = Attach(lambda h, b=b"": self.send(d, h, b), pid, run["sock"], head.get("size"),
+            a = sess.attaches[pid] = Attach(lambda h, b=b"", s=sess: self.send(s, h, b), pid, run["sock"], head.get("size"),
                                             done=lambda x, s=sess, p=pid: s.attaches.pop(p, None) if s.attaches.get(p) is x else None)
             a.start()
             _log(f"attach via=relay:{name} pid={pid}")
@@ -766,18 +792,18 @@ class Relay:
             rid, m, p = head.get("id"), str(head.get("m") or "GET"), str(head.get("p") or "")
             if not allowed(m, p):
                 _log(f"http deny via=relay:{name} {m} {p.split('?')[0]}")
-                return self.send(d, {"t": "http", "id": rid, "s": 403, "h": {"ct": "application/json"}, "part": 0, "end": True},
+                return self.send(sess, {"t": "http", "id": rid, "s": 403, "h": {"ct": "application/json"}, "part": 0, "end": True},
                                  json.dumps({"error": "远程不能做这个操作（只能在 Mac 本机）"}, ensure_ascii=False).encode())
-            self.pool.submit(self._http, d, name, rid, m, p, head.get("h") or {}, body)
+            self.pool.submit(self._http, sess, name, rid, m, p, head.get("h") or {}, body)
         elif t == "screen":                                  # 快照：Terminal 窗口此刻的文字（旧包装用）
             s = self.live.screen(pid) if isinstance(pid, int) else None
-            self.send(d, {"t": "screen", "pid": pid, "ok": bool(s and s.get("ok")), "text": (s or {}).get("text", "")})
+            self.send(sess, {"t": "screen", "pid": pid, "ok": bool(s and s.get("ok")), "text": (s or {}).get("text", "")})
         elif t in ("keys", "text"):
             res = self.live.send(pid if isinstance(pid, int) else 0, keys=head.get("keys") if t == "keys" else None,
                                  text=head.get("text") if t == "text" else None, submit=bool(head.get("submit")),
                                  via=f"relay:{name}")
             tid = head.get("tid")                              # 页面给这段文字的编号：回执带回去，页面才知道哪段送到了（2026-12-07）
-            self.send(d, {"t": "sent", "pid": pid, "ok": bool(res.get("ok")), "error": res.get("error"),
+            self.send(sess, {"t": "sent", "pid": pid, "ok": bool(res.get("ok")), "error": res.get("error"),
                           **({"tid": str(tid)[:40]} if tid else {})})
 
     def _login(self, d, rec, devs, env):
@@ -824,16 +850,22 @@ class Relay:
                 pass
 
     def _hello(self, d, rec, devs, head, box):
-        old = self.sess.pop(d, None)
-        if old:
-            old.stop()
-        sess = self.sess[d] = Session(d, str(head.get("dn") or "")[:64], box)
+        page = str(head.get("p") or "")[:40] or None
+        mine = self.sessions(d)
+        old = [s for s in mine if page and s.page == page]           # 同一页面重新握手：替换它自己的旧会话
+        rest = [s for s in mine if s not in old]
+        old += rest[:max(0, len(rest) - (SESS_MAX - 1))]             # 其他页面最多留 SESS_MAX - 1 个，淘汰最旧的
+        for s in old:
+            self.sess.pop(s.sn, None)
+            s.stop()
+        sess = Session(d, str(head.get("dn") or "")[:64], box, page)
+        self.sess[sess.sn] = sess
         now = time.time()
         rec.update(seen=now, ks_used=now)
         _save(DEVS, devs)
-        self.send(d, {"t": "hello", "sn": sess.sn, "mac": socket.gethostname().split(".")[0],
+        self.send(sess, {"t": "hello", "sn": sess.sn, "mac": socket.gethostname().split(".")[0],
                       "ks_until": min(now + KS_IDLE, (rec.get("ks_issued") or now) + KS_MAX)})
-        _log(f"hello d={d} name={rec.get('name')!r}")
+        _log(f"hello d={d} name={rec.get('name')!r} sessions={len(self.sessions(d))}")
 
     # ---------- 加密通道：中台接口和项目文件 ----------
     @staticmethod
@@ -847,7 +879,7 @@ class Relay:
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type") or "application/json", e.read()
 
-    def _http(self, d, name, rid, method, path, hin, body):
+    def _http(self, sess, name, rid, method, path, hin, body):
         try:
             if path.startswith("/api/speedtest"):        # 测速：下行回随机字节（不可压缩），上行报收到多少
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
@@ -876,7 +908,7 @@ class Relay:
         hdrs = {**hdrs, "len": len(data)}                 # 正文总长：手机边收边播时要先知道
         n = max(1, -(-len(data) // PART))
         for i in range(n):
-            self.send(d, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1},
+            self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1},
                       data[i * PART:(i + 1) * PART])
 
     def _file(self, path, hin):
@@ -940,7 +972,7 @@ class Relay:
         sig = json.dumps([[a["pid"], a["state"], a["title"], a["remote"], a["tool"]] for a in agents], ensure_ascii=False)
         if force or sig != sess.live_sig or time.time() - sess.live_at > 30:
             sess.live_sig, sess.live_at = sig, time.time()
-            self.send(sess.d, {"t": "live", "agents": agents, "now": time.time()})
+            self.send(sess, {"t": "live", "agents": agents, "now": time.time()})
 
     def _live_loop(self):
         while True:

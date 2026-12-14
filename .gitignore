@@ -15,6 +15,7 @@ node_modules/
 hub/relay/wrangler.toml
 hub/relay/dist/
 hub/relay/.wrangler/
+hub/tests/chain/.wrangler/
 
 # 作者的私人决策日志（公开版设计说明见 docs/design.md）
 hub/references/设计与决定.md

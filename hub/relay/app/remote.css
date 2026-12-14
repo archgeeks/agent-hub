@@ -47,3 +47,6 @@ body.remote .dv-open, body.remote .rc-jump, body.remote #sumfile { display: none
 .rspeed .rs-b p { margin: 8px 0 0; font-size: 12px; line-height: 1.6; }
 /* 外观开关：手机顶栏放不下，收进「⋯」菜单（电脑上还在顶栏） */
 @media (max-width: 760px) { #themeBtn { display: none; } }
+.rdiag { max-height: 52vh; overflow: auto; font-size: 12.5px; line-height: 1.6; }
+.rdiag .rd-h { margin: 6px 0 2px; font-weight: 600; font-size: 13px; }
+.rdiag .rd-h:first-child { margin-top: 0; }

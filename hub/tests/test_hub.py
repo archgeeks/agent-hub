@@ -595,6 +595,59 @@ class RelayLink(unittest.TestCase):
         self.assertNotIn(d, self.relay_mod._load(self.relay_mod.DEVS, {}))
         self.assertEqual(self.relay_mod.parse(self.sent[-1])[0], {"ctl": "revoke", "d": d})
 
+    def test_rehello_and_multi_page(self):
+        """2026-12-14：会话按 sn 存（每台设备最多 SESS_MAX 个，同一页面重新握手替换自己的旧会话）；
+        Mac 没有这个会话时回 X 模式 rehello（带页面用的 sn，同一台设备 REHELLO_GAP 秒最多一次）；
+        dev-offline（中继只在设备没有任何连接时才发）清掉这台设备的全部会话。"""
+        d, tok, s, salt = self.pair()
+        ks = self.login(d, s, salt)
+        R, M = self.R, self.relay_mod
+
+        def hello(dn, p=None):
+            self.dev_send(d, ks, {"t": "hello", "dn": dn, **({"p": p} if p else {})})
+            return [h for h, _ in self.mac_msgs(d, ks) if h.get("t") == "hello" and h["dn"] == dn][-1]["sn"]
+
+        def ask(sn, seq):
+            self.sent.clear()
+            self.dev_send(d, ks, {"t": "http", "sn": sn, "seq": seq, "id": seq, "m": "GET", "p": "/api/ping"})
+            R.pool.shutdown(wait=True)
+            R.pool = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=6)
+            return [h for h, _ in self.mac_msgs(d, ks) if h.get("t") == "http"]
+
+        def notices():
+            return [json.loads(b) for m, b in self.to_dev(d) if m == b"X"]
+
+        a1 = hello("A1", "pageA")
+        b1 = hello("B1", "pageB")
+        self.assertEqual(len(R.sessions(d)), 2)                     # 两个页面各一个会话，互不顶掉
+        self.assertEqual(ask(a1, 1)[0]["dn"], "A1")
+        self.assertEqual(ask(b1, 1)[0]["dn"], "B1")
+        a2 = hello("A2", "pageA")                                  # 页面 A 重新握手：只替换它自己的
+        self.assertEqual({x.sn for x in R.sessions(d)}, {b1, a2})
+        hello("C1"), hello("D1")                                   # 没带页面编号的旧页面：超过上限淘汰最旧的
+        self.assertEqual(len(R.sessions(d)), M.SESS_MAX)
+        self.assertNotIn(b1, R.sess)
+        self.assertEqual(ask(b1, 2), [])                           # 被淘汰的会话：不执行，回 rehello（带它用的 sn）
+        self.assertEqual(notices(), [{"t": "rehello", "sn": b1}])
+        self.assertEqual(ask(b1, 3), [])                           # 限频：10 秒内不再提示
+        self.assertEqual(notices(), [])
+        R.rehello_at[d] -= M.REHELLO_GAP
+        ask("不存在", 4)
+        self.assertEqual(notices(), [{"t": "rehello", "sn": "不存在"}])
+        seq_ok = ask(a2, 1)
+        self.assertEqual(len(seq_ok), 1)
+        self.sent.clear()
+        self.assertEqual(ask(a2, 1), [])                            # 重放（序号没增）：丢掉，不提示 rehello
+        self.assertEqual(notices(), [])
+        old = R.sessions(d)[0]
+        self.sent.clear()
+        R.send(old, {"t": "x"})                                    # 发给已经不在的会话：不发
+        R._on_frame(M.frame({"ctl": "dev-offline", "d": d}))
+        self.assertEqual(R.sessions(d), [])
+        self.sent.clear()
+        R.send(old, {"t": "x"})
+        self.assertEqual(self.sent, [])
+
     def test_wrong_password_locks(self):
         d, tok, s, salt = self.pair()
         for left in (4, 3, 2, 1):

@@ -1,0 +1,16 @@
+# 整链路测试专用：本机 wrangler dev，不绑定任何域名。静态文件指向外壳源目录（测试不用网页）。
+name = "agent-hub-relay-chain"
+main = "../../relay/src/index.js"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "../../relay/app"
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]

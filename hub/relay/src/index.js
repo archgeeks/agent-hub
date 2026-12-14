@@ -26,7 +26,11 @@ async function sha256hex(s) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.pathname === "/ws/mac" || url.pathname === "/ws/dev" || url.pathname === "/push/key") return env.HUB.get(env.HUB.idFromName("main")).fetch(req);
+    if (url.pathname === "/ws/mac" || url.pathname === "/ws/dev" || url.pathname === "/push/key") {
+      const r = new Request(req);                         // 连到的 Cloudflare 节点：给诊断用（只是机场代码）
+      r.headers.set("X-Hub-Colo", String(req.cf?.colo || "").slice(0, 8));
+      return env.HUB.get(env.HUB.idFromName("main")).fetch(r);
+    }
     return env.ASSETS.fetch(req);
   },
 };
@@ -38,7 +42,7 @@ export class Hub extends DurableObject {
   }
 
   async fetch(req) {
-    const url = new URL(req.url);
+    const url = new URL(req.url), colo = req.headers.get("X-Hub-Colo") || undefined;
     if (url.pathname === "/push/key") {           // 推送服务要的「发送方公钥」：公开的，谁拿到都只能用来订阅
       return new Response(JSON.stringify({ key: (await this.vapid()).pub }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
@@ -49,8 +53,8 @@ export class Hub extends DurableObject {
       for (const ws of this.ctx.getWebSockets("mac")) { try { ws.close(4000, "replaced"); } catch {} }
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["mac"]);
-      server.serializeAttachment({ role: "mac" });
-      server.send(frame({ ctl: "hello", online: this.onlineDevs(), devices: await this.devices(), push: await this.pushDevs() }));
+      server.serializeAttachment({ role: "mac", id: crypto.randomUUID(), at: Date.now() });
+      server.send(frame({ ctl: "hello", colo, online: this.onlineDevs(), devices: await this.devices(), push: await this.pushDevs() }));
       this.toDevs({ ctl: "mac-online" });
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -65,23 +69,35 @@ export class Hub extends DurableObject {
       }
       rec.seen = Date.now();
       await this.ctx.storage.put("dev:" + d, rec);
+      // 页面编号（p）：同一页面重连时旧连接常常半开着关不掉，这里主动关掉它，免得它十几分钟后才被判定关闭
+      const p = /^[\w-]{6,40}$/.test(url.searchParams.get("p") || "") ? url.searchParams.get("p") : null;
+      if (p) for (const w of this.ctx.getWebSockets("dev:" + d)) { if ((w.deserializeAttachment() || {}).p === p) { try { w.close(4000, "replaced"); } catch {} } }
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["dev:" + d]);
-      server.serializeAttachment({ role: "dev", d });
+      server.serializeAttachment({ role: "dev", d, p, id: crypto.randomUUID(), at: Date.now() });
       const mac = this.mac();
-      server.send(frame({ ctl: mac ? "mac-online" : "mac-offline" }));
+      server.send(frame({ ctl: mac ? "mac-online" : "mac-offline", colo }));
       if (mac) { try { mac.send(frame({ ctl: "dev-online", d })); } catch {} }
       return new Response(null, { status: 101, webSocket: client });
     }
     return new Response("not found", { status: 404 });
   }
 
-  mac() { return this.ctx.getWebSockets("mac")[0] || null; }
+  /* 连接身份：每条连接带 id 和连上时间。旧连接 close() 之后、真正关掉之前仍会出现在 getWebSockets 里，
+     所以「当前的 Mac」取最新的一条开着的；上下线通知只在这一方（这台设备）已经没有别的开着的连接时才发。 */
+  open(tag, except) {
+    return this.ctx.getWebSockets(tag).filter(w => w.readyState === 1 && (!except || (w.deserializeAttachment() || {}).id !== except));
+  }
+  mac() {
+    let best = null, at = -1;
+    for (const w of this.open("mac")) { const a = w.deserializeAttachment() || {}; if ((a.at || 0) > at) { best = w; at = a.at || 0; } }
+    return best;
+  }
   onlineDevs() {
-    return [...new Set(this.ctx.getWebSockets().map(w => w.deserializeAttachment()).filter(a => a && a.role === "dev").map(a => a.d))];
+    return [...new Set(this.open().map(w => w.deserializeAttachment()).filter(a => a && a.role === "dev").map(a => a.d))];
   }
   toDevs(head) {
-    for (const ws of this.ctx.getWebSockets()) {
+    for (const ws of this.open()) {
       const a = ws.deserializeAttachment();
       if (a && a.role === "dev") { try { ws.send(frame(head)); } catch {} }
     }
@@ -165,10 +181,10 @@ export class Hub extends DurableObject {
   async webSocketClose(ws, code, reason) {
     const a = ws.deserializeAttachment() || {};
     try { ws.close(code, reason); } catch {}
-    if (a.role === "mac") this.toDevs({ ctl: "mac-offline" });
-    if (a.role === "dev") {
+    if (a.role === "mac" && !this.open("mac", a.id).length) this.toDevs({ ctl: "mac-offline" });
+    if (a.role === "dev" && !this.open("dev:" + a.d, a.id).length) {      // 这台设备还有别的连接（重连上来的新连接）就不算下线
       const m = this.mac();
-      if (m && m !== ws) { try { m.send(frame({ ctl: "dev-offline", d: a.d })); } catch {} }
+      if (m) { try { m.send(frame({ ctl: "dev-offline", d: a.d })); } catch {} }
     }
   }
 
