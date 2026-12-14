@@ -300,6 +300,7 @@ def make_handler(hub, port, file_port=None):
                     return self._send(200 if t is not None else 404, {"text": t} if t is not None else {"error": "not found"})
                 if path == "/api/live/screen":
                     r = hub.live.screen(int(q.get("pid") or 0))
+                    hub.live.mark_seen(int(q.get("pid") or 0))
                     return self._send(200 if r else 404, r or {"error": "这个终端已经不在了"})
                 if path == "/api/live/stream":
                     return self._stream(int(q.get("pid") or 0), q)
@@ -400,6 +401,7 @@ def make_handler(hub, port, file_port=None):
                         a.resize(body.get("size"))
                     elif t == "detach":
                         a.stop()
+                        hub.live.mark_seen(a.pid)
                     return self._send(200, {"ok": True})
                 if path == "/api/live/close":         # 关闭会话：Ctrl+C 让 CLI 退出，再关它的 Terminal 标签（要页面上二次确认）
                     r = hub.live.close(int(body.get("pid") or 0), via=body.get("via") or "web")
@@ -599,6 +601,7 @@ def make_handler(hub, port, file_port=None):
             try:
                 out({"t": "id", "id": tid})
                 a.start()
+                hub.live.mark_seen(pid)
                 while True:
                     try:
                         item = qq.get(timeout=10)

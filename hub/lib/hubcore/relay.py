@@ -775,6 +775,7 @@ class Relay:
             a = sess.attaches[pid] = Attach(lambda h, b=b"", s=sess: self.send(s, h, b), pid, run["sock"], head.get("size"),
                                             done=lambda x, s=sess, p=pid: s.attaches.pop(p, None) if s.attaches.get(p) is x else None)
             a.start()
+            self.live.mark_seen(pid)
             _log(f"attach via=relay:{name} pid={pid}")
         elif t == "input":
             a = sess.attaches.get(pid)
@@ -784,10 +785,11 @@ class Relay:
             a = sess.attaches.get(pid)
             if a:
                 a.resize(head.get("size"))
-        elif t == "detach":
+        elif t == "detach":                                  # 页面主动关掉终端（断线不会发这条）
             a = sess.attaches.pop(pid, None)
             if a:
                 a.stop()
+            self.live.mark_seen(pid)
         elif t == "http":
             rid, m, p = head.get("id"), str(head.get("m") or "GET"), str(head.get("p") or "")
             if not allowed(m, p):
@@ -797,6 +799,7 @@ class Relay:
             self.pool.submit(self._http, sess, name, rid, m, p, head.get("h") or {}, body)
         elif t == "screen":                                  # 快照：Terminal 窗口此刻的文字（旧包装用）
             s = self.live.screen(pid) if isinstance(pid, int) else None
+            self.live.mark_seen(pid)
             self.send(sess, {"t": "screen", "pid": pid, "ok": bool(s and s.get("ok")), "text": (s or {}).get("text", "")})
         elif t in ("keys", "text"):
             res = self.live.send(pid if isinstance(pid, int) else 0, keys=head.get("keys") if t == "keys" else None,

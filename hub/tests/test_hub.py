@@ -1637,6 +1637,25 @@ class LiveAgents(unittest.TestCase):
         self.assertEqual(self.st()[101]["state"], "idle")
         self.assertFalse(self.L.jump(999))
 
+    def test_3b_web_terminal_marks_seen(self):
+        """2026-12-14 用户定：在网页终端（远程或本机）里打开、看快照、主动关掉，完成就算看过；开着不算一直在看。"""
+        self.claude("busy", self.t[0]); self.st()
+        self.t[0] += 10
+        self.claude("idle", self.t[0])
+        self.assertEqual(self.st()[101]["state"], "done")
+        self.t[0] += 1
+        self.L.mark_seen(101)                                             # 打开终端
+        self.assertEqual(self.st()[101]["state"], "idle")
+        self.claude("busy", self.t[0] + 1); self.st()                     # 开着终端时它又干完一轮：先显示未看
+        self.t[0] += 10
+        self.claude("idle", self.t[0])
+        self.assertEqual(self.st()[101]["state"], "done")
+        self.t[0] += 1
+        self.L.mark_seen(101)                                             # 主动关掉终端
+        self.assertEqual(self.st()[101]["state"], "idle")
+        self.L.mark_seen(999)                                             # 不存在的：不出错
+        self.L.mark_seen(None)
+
     def test_4_switches(self):
         self.live_mod.save_settings({"live_notify": False})
         self.L.event({"agent": "codex", "event": "UserPromptSubmit", "sid": "x2", "pid": 200}); self.st()

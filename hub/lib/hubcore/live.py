@@ -915,6 +915,13 @@ class Live:
         self.wake.set()
         return {"ok": True, "forced": forced, "tab": tab}
 
+    def mark_seen(self, pid):
+        """在网页终端（远程或本机）里打开、看快照、主动关掉这个终端：之前的「完成」算看过（2026-12-14 用户定：远程看了也是看了）。
+        不做「开着就一直算在看」：手机锁屏后连接不会马上断，期间的完成会被误算成看过、完成提醒也发不出去。"""
+        if isinstance(pid, int) and self._entry(pid):
+            self.seen[pid] = max(self.seen.get(pid, 0), self.clock())
+            self.wake.set()
+
     def jump(self, pid):
         e = self._entry(pid)
         if not e:

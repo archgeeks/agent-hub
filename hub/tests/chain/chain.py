@@ -100,6 +100,9 @@ class FakeLive:
     def send(self, *a, **k):
         return {"ok": True}
 
+    def mark_seen(self, pid):
+        pass
+
 
 class Mac:
     """真实的 Relay（Mac 端），接口换成假的：/api/* 回 {"ok": true, "p": 路径}。"""
