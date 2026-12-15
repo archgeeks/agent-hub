@@ -517,6 +517,21 @@ class Wrapper:
 
 
 # ---------- 中台这一侧 ----------
+def full_size(size, outer):
+    """网页终端只要行数（cols 为空 = 「Mac 原宽」）：列数补成 Mac 上那个 Terminal 标签此刻的宽度；量不到返回 None。"""
+    if not isinstance(size, dict) or size.get("cols") is not None:
+        return size
+    try:
+        fd = os.open(f"/dev/{outer}", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            cols = struct.unpack("hhhh", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[1]
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    return {"rows": size.get("rows"), "cols": cols} if cols > 0 else None
+
+
 def _alive(pid):
     try:
         os.kill(int(pid), 0)

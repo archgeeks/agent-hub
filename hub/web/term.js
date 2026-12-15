@@ -18,7 +18,8 @@ export function current() { return cur; }
 
 // 回看：时钟加逆时针箭头（历史）
 const ICON_REV = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10a6.5 6.5 0 1 0 2-4.7"/><path d="M3 3.5v3.3h3.3"/><path d="M10 6.5V10l2.5 1.6"/></svg>';
-export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
+// fillRows（远程用）：「Mac 原宽」时宽度照 Mac，行数按这块屏幕要，占满整个高度
+export async function openTerm(a, io, { touch = false, extra = [], fillRows = false } = {}) {
   const { Terminal } = await import("/vendor/xterm.mjs");
   const { FitAddon } = await import("/vendor/addon-fit.mjs");
   if (!document.querySelector('link[href="/vendor/xterm.css"]')) {
@@ -33,7 +34,7 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   const v = document.createElement("div"); v.className = "tv";
   v.innerHTML = `<header class="tbar"><button class="tb" id="tback" aria-label="返回">‹<span class="tlong"> 返回</span></button>
       <span class="tag2"><i class="tdot ${a.agent}"></i>${NAME[a.agent] || a.agent}</span><b class="tw">${escH(where)}</b>
-      <span class="tsp"></span>${a.key ? `<button class="tb ticon" id="trevb" title="回看：这段会话说过的话，用原生滚动看（不用离开终端）；再点一下回到实时画面" aria-label="回看">${ICON_REV}</button>` : ""}${extra.map((x, i) => `<button class="tb" data-x="${i}" title="${escH(x.title || "")}">${escH(x.label)}</button>`).join("")}
+      <span class="tsp"></span><button class="tb ticon" id="trevb" title="回看：这段会话说过的话，用原生滚动看（不用离开终端）；再点一下回到实时画面" aria-label="回看">${ICON_REV}</button>${extra.map((x, i) => `<button class="tb" data-x="${i}" title="${escH(x.title || "")}">${escH(x.label)}</button>`).join("")}
       <button class="tb ticon" id="tfull" title="全屏看终端（收起下面的按键和输入框）" aria-label="全屏"></button>
       <button class="tb" data-k="shift-tab" title="Shift+Tab：切换模式（如 Claude 的自动接受 / 计划模式）">⇧Tab</button>
       <button class="tb" id="tfit" title="按这块屏幕的宽度排版（这时 Mac 上的窗口会跟着变窄；离开这个页面、切到后台或回到 Mac 一动键盘就恢复）"></button>${outs ? `
@@ -62,6 +63,9 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
     const d = fitter.proposeDimensions();
     return { cols: Math.max(20, d && d.cols || 80), rows: Math.max(8, d && d.rows || 24) };
   };
+  // 要给 Mac 的大小：适配屏宽 = 宽高都按这块屏幕；Mac 原宽 = 只要行数（列数由 Mac 那边补）。
+  // 2026-12-14 用户报：Mac 窗口只有 24 行，原来照搬，遥控页只用了上半屏
+  const want = () => t.fit ? measure() : fillRows ? { rows: measure().rows, cols: null } : null;
   const draw = b => {              // 一帧只画一次：一次重画分几段到，也不会被看到半成品
     t.q.push(b);
     if (!t.raf) t.raf = requestAnimationFrame(() => {
@@ -116,7 +120,9 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
       term.resize(Math.max(20, Math.min(300, Math.max(...lines.map(l => l.length)) + 1)), Math.max(8, lines.length));
       term.reset(); term.write(lines.join("\r\n")); return;
     }
-    if (h.t === "attached") { t.q = []; term.reset(); if (h.cols && h.rows) term.resize(h.cols, h.rows); }
+    if (h.t === "attached") { t.q = []; term.reset(); if (h.cols && h.rows) term.resize(h.cols, h.rows);
+      // 只加高：先按 Mac 的大小接上、拿到完整画面，再要行数。接上时就要的话，agy 只变行数时只重画最后一行，输入框不见（2026-12-14 实测）
+      if (!t.fit && want() && !document.hidden && !t.min) send({ t: "resize", size: want() }); }
     else if (h.t === "out") { draw(t.claude ? clearWithScrollback(b) : b); if (t.wheelBusy) { t.wheelBusy = false; clearTimeout(t.wheelTimer); flushWheel(); } }
     else if (h.t === "size") term.resize(h.cols, h.rows);
     else if (h.t === "closed" && !t.closing) io.say("终端已断开");
@@ -220,9 +226,15 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   /* 回看（2026-12-05）：不离开终端，在终端上叠一层这段会话的对话（中台会话页同样的显示），手机原生滚动；
      打开时和每 4 秒带 fresh=1 取一次（Mac 上先增量扫描，最多晚几秒）；停在底部就跟着新内容走。 */
   const revBtn = v.querySelector("#trevb");
-  if (revBtn) {
-    let pane = null, timer = 0, lo = null, hi = -1;
-    const key = encodeURIComponent(a.key);
+  {
+    let pane = null, timer = 0, lo = null, hi = -1, key = null;
+    /* 会话编号每次现问，不用打开终端那一刻的（2026-12-14 用户报：回看里是别的对话）：agy 说第一句话之前没有编号，
+       终端里 /clear、新开对话后编号也会换。 */
+    const nowKey = async () => {
+      const r = await fetch("/api/live"); if (!r.ok) throw new Error("取不到（" + r.status + "）");
+      const e = ((await r.json()).agents || []).find(x => x.pid === a.pid);
+      return e && e.key ? encodeURIComponent(e.key) : null;
+    };
     const get = async q => { const r = await fetch(`/api/session/${key}?fresh=1&${q}`); if (!r.ok) throw new Error(r.status === 404 ? "会话还没进中台（刚开的会话要等它说过话）" : "取不到（" + r.status + "）"); return r.json(); };
     const render = ms => (window.renderMsgs ? window.renderMsgs(ms) : ms.map(m => `<div class="msg ${m.role}">${escH(m.text)}</div>`).join(""));
     const atBottom = () => pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
@@ -234,17 +246,35 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
       pane.scrollTop += pane.scrollHeight - h0;
       pane.querySelector(".trev-more").hidden = lo <= (r.min_seq || 0);
     };
-    const poll = async () => {
-      if (!pane) return;
+    const load = async () => {                         // 从头显示 key 这段会话的最后一屏
+      lo = null; hi = -1;
+      const p = pane, list = p.querySelector(".msgs"), btn = p.querySelector(".trev-more"); btn.hidden = true;
+      if (!key) { list.innerHTML = `<div class="sub">这个会话还没说过话，说了第一句这里就有</div>`; return; }
+      const k0 = key;
       try {
-        const r = await get(`start=${hi + 1}&limit=200`);
-        if (r.messages.length) {
-          const stick = atBottom();
-          pane.querySelector(".msgs").insertAdjacentHTML("beforeend", render(r.messages)); hi = r.messages[r.messages.length - 1].seq;
-          if (stick) pane.scrollTop = pane.scrollHeight;
+        const r = await get("start=-80&limit=80");
+        if (pane !== p || key !== k0) return;
+        if (r.messages.length) { lo = r.messages[0].seq; hi = r.messages[r.messages.length - 1].seq; }
+        list.innerHTML = render(r.messages) || `<div class="sub">还没有内容</div>`;
+        btn.hidden = !(lo > (r.min_seq || 0));
+        p.scrollTop = p.scrollHeight;
+      } catch (e) { if (pane === p) list.innerHTML = `<div class="sub">${escH(e.message)}</div>`; }
+    };
+    const poll = async () => {
+      const p = pane; if (!p) return;
+      try {
+        const k = await nowKey(); if (pane !== p) return;
+        if (k !== key || hi < 0) { key = k; await load(); }        // 换了一段对话，或上次还没取到
+        else {
+          const r = await get(`start=${hi + 1}&limit=200`);
+          if (r.messages.length) {
+            const stick = atBottom();
+            pane.querySelector(".msgs").insertAdjacentHTML("beforeend", render(r.messages)); hi = r.messages[r.messages.length - 1].seq;
+            if (stick) pane.scrollTop = pane.scrollHeight;
+          }
         }
       } catch {}
-      timer = setTimeout(poll, 4000);
+      if (pane === p) timer = setTimeout(poll, 4000);
     };
     const open = async () => {
       pane = document.createElement("div"); pane.className = "trev";
@@ -252,14 +282,10 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
       ["touchstart", "touchmove", "touchend"].forEach(ev => pane.addEventListener(ev, e => e.stopPropagation(), { passive: true }));   // 不让终端的滑动接管
       pane.addEventListener("click", e => { e.stopPropagation(); if (e.target.closest(".trev-more")) more(); });
       box.appendChild(pane); v.classList.add("trevon");
-      try {
-        const r = await get("start=-80&limit=80");
-        lo = r.messages.length ? r.messages[0].seq : null; hi = r.messages.length ? r.messages[r.messages.length - 1].seq : -1;
-        pane.querySelector(".msgs").innerHTML = render(r.messages) || `<div class="sub">还没有内容</div>`;
-        pane.querySelector(".trev-more").hidden = !(lo > (r.min_seq || 0));
-        pane.scrollTop = pane.scrollHeight;
-      } catch (e) { pane.querySelector(".msgs").innerHTML = `<div class="sub">${escH(e.message)}</div>`; }
-      timer = setTimeout(poll, 4000);
+      const p = pane;
+      try { key = await nowKey(); if (pane === p) await load(); }
+      catch (e) { if (pane === p) p.querySelector(".msgs").innerHTML = `<div class="sub">${escH(e.message)}</div>`; }
+      if (pane === p) timer = setTimeout(poll, 4000);
     };
     const shut = () => { clearTimeout(timer); timer = 0; if (pane) pane.remove(); pane = null; v.classList.remove("trevon"); };
     revBtn.onclick = e => { e.stopPropagation(); pane ? shut() : open(); };
@@ -279,7 +305,7 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   setFull(false);
   fullBtn.onclick = () => setFull(!t.full);
   v.querySelector("#tfit").onclick = () => { t.fit = !t.fit; localStorage.setItem("hub.fit", t.fit ? "1" : "0"); fitLabel(); center();   // 先改排版再量宽度
-    if (!t.snap) send({ t: "resize", size: t.fit ? measure() : null }); };
+    if (!t.snap) send({ t: "resize", size: want() }); };
   /* 看成果（2026-12-07 用户要）：不开新标签页（iPhone 主屏幕 App 开新标签会跳到 Safari、要重新配对；远程多一个标签就多一条加密连接），
      而是把终端缩成右下角的悬浮条：连接不断、输出照收、输入框里的字还在；页面转到成果，点悬浮条回到终端。 */
   t.min = false;
@@ -298,7 +324,7 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
     if (!t.min) return;
     t.min = false; v.hidden = false; if (t.pill) { t.pill.remove(); t.pill = null; }
     history.pushState({ term: a.pid }, "", location.hash || "#/");      // 返回键又是「关掉终端」
-    if (!t.snap && t.fit) send({ t: "resize", size: measure() });     // 缩着时没量（量出来是 0）
+    if (!t.snap && want()) send({ t: "resize", size: want() });     // 缩着时没量（量出来是 0）
     requestAnimationFrame(() => { center(); t.upd && t.upd(); });
   };
   const outsBtn = v.querySelector("#touts"); if (outsBtn) outsBtn.onclick = () => t.minimize();
@@ -382,9 +408,9 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   v.querySelector("#tback").onclick = () => history.back();
   t.onResize = () => { if (t.min) return; center(); const w = box.clientWidth; if (!t.snap && t.fit && Math.abs(w - t.width) > 20) { t.width = w; send({ t: "resize", size: measure() }); } };
   // 全屏 / 恢复、键盘弹起收起都会改高度（只看行数，宽度变化由 onResize 管）：按行数变化去要新大小（宽度没变时上面那条不会触发）
-  if (window.ResizeObserver) { let rows = 0; new ResizeObserver(() => { if (t.snap || !t.fit || t.min) return; const m = measure(); if (rows && m.rows !== rows && cur === t) send({ t: "resize", size: m }); rows = m.rows; }).observe(box); }
+  if (window.ResizeObserver) { let rows = 0; new ResizeObserver(() => { if (t.snap || t.min) return; const m = want(); if (!m) return; if (rows && m.rows !== rows && cur === t) send({ t: "resize", size: m }); rows = m.rows; }).observe(box); }
   // 切到后台：把大小还给 Mac（手机锁屏、切走时 Mac 那边不再一直窄着）；回来再要
-  t.onVis = () => { if (t.snap || !t.fit || t.min) return; send({ t: "resize", size: document.hidden ? null : measure() }); };
+  t.onVis = () => { if (t.snap || t.min || !want()) return; send({ t: "resize", size: document.hidden ? null : want() }); };
   addEventListener("resize", t.onResize);
   document.addEventListener("visibilitychange", t.onVis);
   t.close = closeTerm;

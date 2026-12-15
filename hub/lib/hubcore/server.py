@@ -593,10 +593,10 @@ def make_handler(hub, port, file_port=None):
             if (run.get("proto") or 1) < 2:                 # 网页终端上线前启动的旧包装：页面退回快照
                 return out({"t": "old", "pid": pid})
             size = None
-            if q.get("rows") and q.get("cols"):
-                size = {"rows": int(q["rows"]), "cols": int(q["cols"])}
+            if q.get("rows"):                               # 没有 cols：只要行数，列数照 Mac 窗口
+                size = {"rows": int(q["rows"]), "cols": int(q["cols"]) if q.get("cols") else None}
             qq, tid = queue.Queue(), secrets.token_hex(8)
-            a = hrelay.Attach(lambda h, b=b"": qq.put((h, b)), pid, run["sock"], size, done=lambda x: qq.put(None))
+            a = hrelay.Attach(lambda h, b=b"": qq.put((h, b)), pid, run["sock"], size, outer=run.get("outer"), done=lambda x: qq.put(None))
             hub.terms[tid] = a
             try:
                 out({"t": "id", "id": tid})

@@ -322,6 +322,20 @@ class Remote(unittest.TestCase):
         self.assertFalse((self.remote.RUN_DIR / f"{pid}.json").exists())
         self.assertEqual(self.finish(pid, fd), 3)
 
+    def test_1a_rows_only_size(self):
+        """「Mac 原宽」：网页只要行数，列数照 Mac 上那个 Terminal 标签（2026-12-14：原来照搬 24 行，遥控页只用上半屏）。"""
+        import fcntl, pty, struct, termios
+        m, sl = pty.openpty()
+        try:
+            fcntl.ioctl(sl, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 97, 0, 0))
+            outer, fs = os.ttyname(sl).replace("/dev/", ""), self.remote.full_size
+            self.assertEqual(fs({"rows": 41, "cols": None}, outer), {"rows": 41, "cols": 97})
+            self.assertEqual(fs({"rows": 41, "cols": 50}, outer), {"rows": 41, "cols": 50})
+            self.assertIsNone(fs(None, outer))
+            self.assertIsNone(fs({"rows": 41, "cols": None}, "ttys-none"))
+        finally:
+            os.close(m); os.close(sl)
+
     def test_1b_attach_stream(self):
         """网页终端：回放 + 实时输出、键盘输入、手机改窄、本机一动就让回、agent 退出时通知。"""
         import fcntl, socket as so, struct, termios, time
@@ -1042,6 +1056,37 @@ class Items(unittest.TestCase):
         self.assertFalse(any("node_modules" in k for k in its))
         self.assertIsNone(its["deliverables/S8_图册.pdf"]["status"])            # 自动发现的不算待审
         self.assertFalse((P["a"] / ".hub" / "items").exists())                    # 不落文件
+
+    def test_1b_dates_pairs_dups(self):
+        """按交付日期（2026-12-14 用户报）：登记了 PDF，同名 PPTX 算一起交付；同一个 PDF 不列两遍；有批注的不藏；又改过的按改动时间。"""
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as root:
+            d = Path(root) / "成果" / "甲"
+            d.mkdir(parents=True)
+            t = time.time() - 5 * 86400
+            for n in ("图册.pdf", "图册.pptx", "别的.pptx"):
+                (d / n).write_text("x")
+                os.utime(d / n, (t, t))
+            it = self.hi.add_item(root, [str(d / "图册.pdf")], title="图册", source="Antigravity")
+            it = it[0] if isinstance(it, tuple) else it
+            got = lambda: {(x["path"].rsplit("/", 1)[1], x["source"] == self.hi.AUTO): x for x in self.hi.collect(root)}
+            g = got()
+            reg, auto, ppt, other = g["图册.pdf", False], g["图册.pdf", True], g["图册.pptx", True], g["别的.pptx", True]
+            self.assertTrue(auto["dup"])
+            self.assertEqual((ppt["ts"], ppt["with"], ppt["title"], ppt["dir"]), (reg["ts"], reg["id"], "图册", "成果/甲"))
+            self.assertNotIn("dup", ppt)
+            self.assertAlmostEqual(other["ts"], t, delta=2)                # 没登记的：按文件时间
+            self.assertLess(abs(reg["ts"] - time.time()), 60)
+            rows = sorted((x for x in g.values() if not x.get("dup")), key=self.hi._newest)
+            self.assertEqual([x["path"].rsplit("/", 1)[1] for x in rows], ["图册.pdf", "图册.pptx", "别的.pptx"])
+            self.hi.comment(root, auto, "改一下")                           # 批注过的照常出；批注不算改动、不换日期
+            self.hi.comment(root, other, "看看")
+            g = got()
+            self.assertNotIn("dup", g["图册.pdf", True])
+            self.assertAlmostEqual(g["别的.pptx", True]["ts"], t, delta=2)
+            later = time.time() + 2 * 86400
+            os.utime(d / "图册.pptx", (later, later))
+            self.assertNotIn("with", got()["图册.pptx", True])
 
     def test_2_add_comment_reply(self):
         r = self.cli("add", "deliverables/S8_图册.pdf", "--title", "报批图册第一版", "--note", "请看消防")
@@ -1770,6 +1815,37 @@ class LiveAgents(unittest.TestCase):
         self.assertEqual(self.st()[300]["state"], "done")
         self.assertIn("完成", self.sys.sent[-1][0])
         db.close()
+
+    def test_6c_agy_new_session_is_not_previous_conversation(self):
+        """2026-12-14 用户报：项目里新开 agy、马上遥控，回看是同目录上一段对话。没说话前不给编号和标题，说了话换成它自己的。"""
+        import sqlite3
+        d = self.config.ANTIGRAVITY_DIRS[0] / "conversations"
+        d.mkdir(parents=True, exist_ok=True)
+        def conv(cid, n):
+            f = d / f"{cid}.db"
+            f.unlink(missing_ok=True)
+            with sqlite3.connect(f) as db:
+                db.execute("create table steps(idx integer, step_type integer, step_payload blob)")
+                db.executemany("insert into steps values(?, 14, x'00')", [(i,) for i in range(n)])
+            db.close()
+            os.utime(f, (self.t[0], self.t[0]))
+        born = {"gold": 0, "gother": 0, "gmine": self.t[0] + 20}
+        self.L._agy_born = born.get
+        cur = ["gold"]
+        self.L.lookup = lambda key, cwd, agent: (
+            {"key": key or f"antigravity:{cur[0]}", "title": "旧标题", "project": "甲", "project_id": "p"} if agent == "antigravity" else {})
+        conv("gold", 3)
+        e = self.st()[300]
+        self.assertEqual((e["key"], e["title"], e["project"], e["state"]), (None, None, "甲", "idle"))
+        self.t[0] += 10
+        conv("gother", 5); cur[0] = "gother"                              # 同目录另一段早就有的对话在别处动了：也不是它的
+        self.assertIsNone(self.st()[300]["key"])
+        self.t[0] += 20
+        conv("gmine", 1); cur[0] = "gmine"                                # 它自己新建的（没接钩子也认得出）
+        e = self.st()[300]
+        self.assertEqual((e["key"], e["state"]), ("antigravity:gmine", "working"))
+        self.L.event({"agent": "agy", "event": "PreInvocation", "sid": "ghook", "pid": 300, "cwd": "/x/c"})
+        self.assertEqual(self.st()[300]["key"], "antigravity:ghook")      # 接了钩子：以钩子为准
 
     def test_7_process_gone_and_hook_without_pid(self):
         self.L.event({"agent": "codex", "event": "PermissionRequest", "sid": "x9", "cwd": "/x/b"})   # 钩子没找到 pid

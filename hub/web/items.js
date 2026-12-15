@@ -241,7 +241,14 @@ function card(it, pid, showProject) {
     <div class="m"><span>${typeLabel(it)}${it.kind === "gallery" ? " " + it.files.length + " 张" : ""}${it.kind === "folder" && it.n_files != null ? " · " + it.n_files + " 个文件" : ""}</span>${it.deliveries > 1 ? `<span title="同一成果交付过 ${it.deliveries} 次">第 ${it.deliveries} 版</span>` : ""}
       ${showProject ? `<span>${esc(it.project || "")}</span>` : ""}<span>${ago(it.when || it.created || it.updated)}</span>${statusTag(it.status)}
       ${it.n_open ? `<span class="st st-open">批注 ${it.n_open}</span>` : ""}${it.missing ? "<span>文件已不在</span>" : ""}</div>
-    ${it.note ? `<div class="nt1">${esc(it.note.split("\n")[0])}</div>` : ""}</div></a>`;
+    ${it.note || it.dir ? `<div class="nt1" title="${esc(it.note || it.dir)}">${esc((it.note || it.dir).split("\n")[0])}</div>` : ""}</div></a>`;
+}
+/* 按交付日期分组（2026-12-14 用户定）：最新的在最上面，同一天交付的都在一起。日期按看的这台设备的时区。 */
+function byDay(list, one) {
+  const key = off => { const d = new Date(); d.setDate(d.getDate() - off); return dayKey(d); }, near = { [key(0)]: "今天", [key(1)]: "昨天" };
+  const days = new Map();
+  for (const it of list) { const k = dayKey(it.when); if (!days.has(k)) days.set(k, []); days.get(k).push(it); }
+  return [...days].map(([k, its]) => `<h3 class="grp">${near[k] ? near[k] + " · " : ""}${k}</h3><div class="icards">${its.map(one).join("")}</div>`).join("");
 }
 
 /* ---------- 最近交付（全局） ---------- */
@@ -249,23 +256,20 @@ async function viewRecent() {
   await fileBase();
   renderSide("recent");
   const r = await api("/api/recent?limit=80");
-  $("#main").innerHTML = `<h1>最近交付</h1><div class="sub" style="margin-bottom:16px">agent 在终端里用 <code>hub add</code> 登记的阶段性成果，以及随手问里生成的图和文件，按时间倒序。</div>` +
-    (r.length ? `<div class="icards">${r.map(it => card(it, it.pid, true)).join("")}</div>` : `<div class="empty">还没有交付。agent 交付成果时会给出链接，点开就到这里。</div>`);
+  $("#main").innerHTML = `<h1>最近交付</h1><div class="sub" style="margin-bottom:16px">agent 在终端里用 <code>hub add</code> 登记的阶段性成果，以及随手问里生成的图和文件，按交付日期排，最新的在最上面。</div>` +
+    (r.length ? byDay(r, it => card(it, it.pid, true)) : `<div class="empty">还没有交付。agent 交付成果时会给出链接，点开就到这里。</div>`);
 }
 
 /* ---------- 项目里的成果 ---------- */
 let itemFilter = "all";
 async function renderItems(pid, items, box) {
   await fileBase();
-  const f = { all: () => true, delivered: i => i.source !== "自动发现", noted: i => i.n_notes > 0 };
+  const f = { all: () => true, noted: i => i.n_notes > 0 };
   const n = k => items.filter(f[k]).length;
   const list = items.filter(f[itemFilter]);
-  const groups = {};
-  for (const it of list) { const g = it.source !== "自动发现" ? "agent 交付" : (it.stage || "其他"); (groups[g] = groups[g] || []).push(it); }
-  box.innerHTML = `<div class="filters">${[["all", "全部"], ["delivered", "agent 交付"], ["noted", "有批注"]].map(([k, l]) =>
+  box.innerHTML = `<div class="filters">${[["all", "全部"], ["noted", "有批注"]].map(([k, l]) =>
       `<button class="chip${itemFilter === k ? " on" : ""}" data-f="${k}">${l} ${n(k)}</button>`).join("")}</div>` +
-    (Object.entries(groups).map(([g, its]) => `<h3 class="grp">${esc(g)}</h3><div class="icards">${its.map(it => card(it, pid)).join("")}</div>`).join("")
-      || `<div class="empty">没有成果。</div>`);
+    (byDay(list, it => card(it, pid)) || `<div class="empty">没有成果。</div>`);
   box.querySelectorAll(".chip").forEach(c => c.onclick = () => { itemFilter = c.dataset.f; renderItems(pid, items, box); });
 }
 

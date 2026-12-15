@@ -324,7 +324,7 @@ class Live:
         self.posted = {}        # pid → 发出去、还挂在通知中心的通知编号
         self.work_from = {}     # pid → 这一轮开始干活的时间（算「干了多久」）
         self.c_last = {}        # pid → Claude 上一次的 (raw, 完成时间)
-        self.agy_base = {}      # pid → 第一次看到时那个 agy 对话里你说过几句（推断模式：多了才算开工）
+        self.agy_base = {}      # pid → 第一次看到时 (同目录最近那段 agy 对话, 里面你说过几句, 时间)：推断模式用
         self.usage = None       # 额度（usage.Usage）：跟着在线会话查 agy 额度；None = 没接
         self.flow = None        # Flow 控制台（flowboard.Board）：跟在每轮后面看出片进度；None = 没接
         self.web = None         # 网页推送（relay.Relay：push_ready() / push(...)）；None = 不推手机
@@ -521,6 +521,17 @@ class Live:
                 info.update(raw="waiting", guess=True, since=quiet)
         return info
 
+    @staticmethod
+    def _agy_born(cid):
+        """对话库文件的创建时间；读不到返回 None。"""
+        for d in config.ANTIGRAVITY_DIRS:
+            try:
+                st = os.stat(d / "conversations" / f"{cid}.db")
+                return getattr(st, "st_birthtime", st.st_mtime)
+            except OSError:
+                pass
+        return None
+
     def _agy_user_steps(self, cid):
         """对话里你发过几句话（只数 step_type=14 的条数，不读内容）；读不到返回 None。"""
         for d in config.ANTIGRAVITY_DIRS:
@@ -540,17 +551,22 @@ class Live:
     def _agy_fallback(self, info, now, pid=None):
         """没接上钩子（agy 发第一句话前不触发钩子）：按对话库的改动推断。
         2026-12-04 用户报：新开 agy 只设了信任文件夹、选了模型，没说话就弹「完成了」——那些设置也会写对话库。
-        所以：这个进程开着期间你说的话变多了，才算开工；同目录里另一个已接上钩子的会话的动静也不算到这里。"""
+        所以：这个进程开着期间你说的话变多了，才算开工；同目录里另一个已接上钩子的会话的动静也不算到这里。
+        返回这段对话算不算这个进程的：新开、还没说话时，同目录最近那段是以前的对话，不能当成它的
+        （2026-12-14 用户报：新开 agy 马上遥控，「回看」显示的是上一段对话）。"""
         cid = info["key"].split(":", 1)[1] if info.get("key") else None
         claimed = cid and any(isinstance(k, int) and k != pid and r.get("sid") == cid for k, r in self.recs.items())
         act = self._agy_activity(cid) if cid and not claimed else None
         n = self._agy_user_steps(cid) if act else None
-        base = self.agy_base.setdefault(pid, n) if pid is not None else n
+        cid0, base, seen = self.agy_base.setdefault(pid, (cid, n, now)) if pid is not None else (cid, n, now)
+        if cid != cid0:         # 换了一段：看到这个进程之后才建的算它新开的；更早就有的是别处在用，不算
+            base = 0 if (self._agy_born(cid) or 0) >= seen - 60 else None
         if n is None or base is None or n <= base:
             info.update(raw="idle", since=act, turn_end=None, last_reply=None)
-            return
+            return False
         working = bool(now - act < WORK_RECENT)
         info.update(raw="working" if working else "idle", since=act, turn_end=None if working else act, last_reply=act)
+        return True
 
     # ---------- 一轮 ----------
     def tick(self):
@@ -617,9 +633,11 @@ class Live:
                 meta = self.lookup(info.get("key"), cwd, agent) or {}
             except Exception:
                 meta = {}
-            if info.pop("need_lookup", False) and meta.get("key"):
-                info["key"] = meta["key"]
-                self._agy_fallback(info, now, pid)
+            if info.pop("need_lookup", False):
+                info["key"] = meta.get("key")
+                if not self._agy_fallback(info, now, pid):      # 不是它的对话：编号、标题都不给（项目照给）
+                    info["key"] = None
+                    meta = dict(meta, key=None, title=None)
             rows.append({"pid": pid, "tty": p["tty"], "agent": agent, "cwd": cwd, "info": info, "meta": meta,
                          "first": pid not in self.prev})
         # 需要知道「你正看着哪个标签」时才问 Terminal：有「等你」，或有还没看过的「完成」

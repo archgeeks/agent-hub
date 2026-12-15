@@ -6,6 +6,7 @@
   .hub/watch.json             本项目补充的发现规则 {"include": [...], "exclude": [...]}
 索引库里的 items 表只是缓存，每次扫描重建。
 """
+import datetime
 import hashlib
 import json
 import os
@@ -37,6 +38,7 @@ KINDS = {
     "file":{".xlsx", ".xls", ".docx", ".pptx", ".dxf", ".dwg", ".ifc", ".glb", ".gltf", ".3dm", ".skp", ".zip"},
 }
 EXT_KIND = {e: k for k, es in KINDS.items() for e in es}
+AUTO = "自动发现"
 STATUS = {"approved": "已通过", "changes": "需修改", "rejected": "否决"}
 
 
@@ -115,12 +117,15 @@ def discover(root, quick=False):
             items.append({"kind": kind_of(r), "path": r, "files": [r]})
     for it in items:
         it["id"] = "w" + hashlib.sha1(it["path"].encode("utf-8")).hexdigest()[:10]
-        it["source"] = "自动发现"
+        it["source"] = AUTO
         p = it["path"]
         if it["kind"] == "html" and p.endswith("/index.html"):
             it["title"] = p[:-len("/index.html")]
         else:
-            it["title"] = p if it["kind"] == "gallery" else os.path.splitext(p)[0]
+            # 单个文件用文件名当标题（整条路径在卡片上只看得到开头），所在文件夹另给
+            it["title"] = p if it["kind"] == "gallery" else os.path.splitext(os.path.basename(p))[0]
+            if it["kind"] != "gallery":
+                it["dir"] = os.path.dirname(p)
         parts = p.split("/")
         it["stage"] = parts[1] if parts[0] in ("deliverables", "outputs", "output", "成果") and len(parts) > 2 else parts[0]
         mt = 0
@@ -342,6 +347,7 @@ def set_status(root, it, status):
 def collect(root, quick=False):
     """自动发现 + 登记的，合并；附上未处理批注数。"""
     found = {it["id"]: it for it in discover(root, quick)}
+    mtimes = {iid: it["updated"] for iid, it in found.items()}
     regs = read_items(root)
     for reg in regs.values():
         _normalize(root, reg)
@@ -368,7 +374,46 @@ def collect(root, quick=False):
                     it["excerpt"] = f.read(600)
             except OSError:
                 pass
+    _dates(found, mtimes)
     return list(found.values())
+
+
+def _epoch(s):
+    """登记时间是 UTC、文件时间是本机时区，不能直接比字符串。"""
+    try:
+        return datetime.datetime.strptime(s.replace("Z", "+00:00"), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (AttributeError, ValueError):
+        return 0
+
+
+def _dates(found, mtimes):
+    """每条成果算哪一刻交付（when / ts，页面按日期分组）；2026-12-14 用户报：同一次交付的 PDF、PPTX 分在两处，PDF 还列了两遍。
+    - 登记过的 = 最近一次登记；扫到的 = 文件改动时间（批注、标记不算改动）。
+    - 登记了 PDF，同文件夹同名的 PPTX 等算一起交付（with = 登记的那条），除非之后又改过。
+    - 扫到的和登记的是同一个成果：标 dup，列表里不重复出（有批注或标记的照常出）。"""
+    regs = [it for it in found.values() if it.get("source") not in (AUTO, QUICK_SOURCE)]
+    names = {}
+    for it in regs:
+        it["ts"] = _epoch(it.get("created"))
+        fs = it.get("files") or []
+        if len(fs) == 1 and it.get("kind") != "folder":
+            k = os.path.splitext(fs[0])[0]
+            if k not in names or names[k]["ts"] < it["ts"]:
+                names[k] = it
+    for iid, it in found.items():
+        if it.get("source") == AUTO:
+            it["ts"] = _epoch(mtimes.get(iid) or it.get("updated"))
+            fs = it.get("files") or []
+            if not it.get("status") and not it.get("n_notes") and any(
+                    r.get("kind") == it["kind"] and (r.get("path") == it.get("path") or sorted(r.get("files") or []) == sorted(fs))
+                    for r in regs):
+                it["dup"] = True
+            reg = names.get(os.path.splitext(fs[0])[0]) if len(fs) == 1 else None
+            if reg and it["ts"] <= reg["ts"] + 3600:
+                it["ts"], it["with"] = reg["ts"], reg["id"]
+        elif "ts" not in it:
+            it["ts"] = _epoch(it.get("created"))
+        it["when"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(it["ts"])) if it["ts"] else None
 
 
 def scan(db):
@@ -421,13 +466,20 @@ def _with_cover(rows, root):
 
 def q_project(db, pid):
     p = db.execute("select root from projects where id=?", (pid,)).fetchone()
-    return _with_cover([_row(r) for r in db.execute(
-        "select pid, data from items where pid=? order by (source<>'自动发现') desc, updated desc", (pid,))], p and p["root"])
+    rows = [x for x in (_row(r) for r in db.execute("select pid, data from items where pid=?", (pid,))) if not x.get("dup")]
+    rows.sort(key=_newest)
+    return _with_cover(rows, p and p["root"])
+
+
+def _newest(it):
+    """新的在前；同一次交付里登记的那条在前，一起交付的跟在它后面。"""
+    return -(it.get("ts") or 0), it.get("with") or it["id"], 1 if it.get("with") else 0, it.get("path") or ""
 
 
 def q_counts(db):
     out = {}
-    for r in db.execute("select pid, sum(source<>'自动发现'), sum(n_open), count(*) from items group by pid"):
+    for r in db.execute("select pid, sum(source<>'自动发现'), sum(n_open), count(*) from items "
+                        "where json_extract(data, '$.dup') is null group by pid"):
         out[r[0]] = {"delivered": r[1] or 0, "open": r[2] or 0, "total": r[3]}
     return out
 
@@ -439,16 +491,17 @@ def first_image(it):
 
 
 def q_recent(db, pid=None, limit=60, delivered_only=True):
-    """最近交付：agent 用 hub add 登记的，按登记时间倒序；不够时用最近改动的自动发现成果补。"""
+    """最近交付：agent 用 hub add 登记的（连同一起交付的同名文件），按交付时间倒序；delivered_only=False 时也给自动发现的。"""
     sql = ("select i.pid, i.data, p.name, p.root from items i join projects p on p.id=i.pid where 1=1"
            + (" and i.pid=?" if pid else ""))
     args = (pid,) if pid else ()
     rows = []
     for r in db.execute(sql, args):
         it = json.loads(r["data"])
+        if it.get("dup"):
+            continue
         it["pid"], it["project"] = r["pid"], r["name"]
-        it["delivered"] = it.get("source") != "自动发现"
-        it["when"] = it.get("created") if it["delivered"] else it.get("updated")
+        it["delivered"] = it.get("source") != AUTO or bool(it.get("with"))
         it["thumb"] = first_image(it)
         it["root"] = r["root"]
         if not it["thumb"] and it.get("kind") in ("pdf", "html", "file", "video"):
@@ -456,7 +509,7 @@ def q_recent(db, pid=None, limit=60, delivered_only=True):
             c = thumbs.current(r["pid"], it["id"])
             it["cover"] = bool(c and os.path.getsize(c) > 0)
         rows.append(it)
-    rows.sort(key=lambda x: (x["when"] or ""), reverse=True)
+    rows.sort(key=_newest)
     if delivered_only:
         rows = [x for x in rows if x["delivered"]]
     rows = rows[:limit]

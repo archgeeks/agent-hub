@@ -560,7 +560,7 @@ async function pushOff(quiet) {
 let TM = null;
 async function openTerm(a) {
   TM ||= await import("/hub/term.js");
-  const t = await TM.openTerm(a, { ready: () => !!C.sn, send: (h, b) => send(h, b), say }, { touch: TOUCH });
+  const t = await TM.openTerm(a, { ready: () => !!C.sn, send: (h, b) => send(h, b), say }, { touch: TOUCH, fillRows: true });
   C.term = t; t.onClose = () => { if (C.term === t) C.term = null; };
 }
 function closeTerm() { if (C.term) C.term.close(); }
