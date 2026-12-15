@@ -322,19 +322,15 @@ class Remote(unittest.TestCase):
         self.assertFalse((self.remote.RUN_DIR / f"{pid}.json").exists())
         self.assertEqual(self.finish(pid, fd), 3)
 
-    def test_1a_rows_only_size(self):
-        """「Mac 原宽」：网页只要行数，列数照 Mac 上那个 Terminal 标签（2026-12-14：原来照搬 24 行，遥控页只用上半屏）。"""
-        import fcntl, pty, struct, termios
-        m, sl = pty.openpty()
-        try:
-            fcntl.ioctl(sl, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 97, 0, 0))
-            outer, fs = os.ttyname(sl).replace("/dev/", ""), self.remote.full_size
-            self.assertEqual(fs({"rows": 41, "cols": None}, outer), {"rows": 41, "cols": 97})
-            self.assertEqual(fs({"rows": 41, "cols": 50}, outer), {"rows": 41, "cols": 50})
-            self.assertIsNone(fs(None, outer))
-            self.assertIsNone(fs({"rows": 41, "cols": None}, "ttys-none"))
-        finally:
-            os.close(m); os.close(sl)
+    @unittest.skipUnless(sys.platform == "darwin", "要 macOS 的 osacompile")
+    def test_1a_terminal_script_compiles(self):
+        """新开 Terminal 的脚本能编译（只编译不运行，不开窗口）；命令里的引号、反斜杠不破坏脚本。"""
+        import subprocess, tempfile
+        from hubcore import server
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["osacompile", "-o", d + "/x.scpt", "-e", server.terminal_script('cd \'/a "b"\' && echo "\\x"')],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_1b_attach_stream(self):
         """网页终端：回放 + 实时输出、键盘输入、手机改窄、本机一动就让回、agent 退出时通知。"""

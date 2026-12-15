@@ -382,10 +382,9 @@ class Attach(threading.Thread):
     """把一个包装（hub run）的输出转给网页终端（远程设备，或本机中台页面），它的输入、改大小转回包装。
     输出攒 25 毫秒或 32KB 发一次。emit(头, 正文) 发给那一端；done(自己) 在结束时调。"""
 
-    def __init__(self, emit, pid, sock_path, size, done=None, outer=None):
+    def __init__(self, emit, pid, sock_path, size, done=None):
         super().__init__(daemon=True)
-        self.outer = outer          # Mac 上那个 Terminal 标签的 tty：页面只要行数时按它补列数
-        self.emit, self.done, self.pid, self.path, self.size = emit, done, pid, sock_path, remote.full_size(size, outer)
+        self.emit, self.done, self.pid, self.path, self.size = emit, done, pid, sock_path, size
         self.sock, self.lock, self.alive = None, threading.Lock(), True
 
     def run(self):
@@ -462,7 +461,7 @@ class Attach(threading.Thread):
         self._frame(b"I", data)
 
     def resize(self, size):
-        self._frame(b"R", json.dumps(remote.full_size(size, self.outer)).encode())
+        self._frame(b"R", json.dumps(size).encode())
 
     def stop(self):
         self._frame(b"D")
@@ -773,7 +772,7 @@ class Relay:
             old = sess.attaches.pop(pid, None)
             if old:
                 old.stop()
-            a = sess.attaches[pid] = Attach(lambda h, b=b"", s=sess: self.send(s, h, b), pid, run["sock"], head.get("size"), outer=run.get("outer"),
+            a = sess.attaches[pid] = Attach(lambda h, b=b"", s=sess: self.send(s, h, b), pid, run["sock"], head.get("size"),
                                             done=lambda x, s=sess, p=pid: s.attaches.pop(p, None) if s.attaches.get(p) is x else None)
             a.start()
             self.live.mark_seen(pid)

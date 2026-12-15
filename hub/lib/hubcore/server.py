@@ -29,10 +29,36 @@ def _osa_quote(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def terminal_script(line):
+    """新开 Terminal 窗口运行 line，并把它摆到主屏右半边、通高（2026-12-14 作者：远程新建的会话是默认 24 行的矮窗口，
+    远程遥控照 Mac 的行数显示，就只有上半屏）。一开始就定好大小，之后不用再改：行数一变，agy 就把整段对话重印一遍。
+    摆不了（取不到屏幕、并进了别的窗口的标签）就保持系统默认，不影响启动。"""
+    return f'''use framework "AppKit"
+use scripting additions
+tell application "Terminal"
+ set t to do script {_osa_quote(line)}
+ activate
+end tell
+try
+ set s to item 1 of (current application's NSScreen's screens() as list)
+ set {{{{fx, fy}}, {{fw, fh}}}} to s's frame()
+ set {{{{vx, vy}}, {{vw, vh}}}} to s's visibleFrame()
+ set box to {{(vx + vw / 2) as integer, (fh - vy - vh) as integer, (vx + vw) as integer, (fh - vy) as integer}}
+ tell application "Terminal"
+  set q to tty of t
+  repeat with w in windows
+   if (count of tabs of w) is 1 and (tty of tab 1 of w) is q then
+    set bounds of w to box
+    exit repeat
+   end if
+  end repeat
+ end tell
+end try'''
+
+
 def open_terminal(cwd, cmd):
     line = f"cd {shlex.quote(cwd)} && {cmd}"
-    script = f'tell application "Terminal"\n do script {_osa_quote(line)}\n activate\nend tell'
-    subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=15)
+    subprocess.run(["osascript", "-e", terminal_script(line)], check=True, capture_output=True, timeout=15)
 
 
 QUICK_CMD = {"claude": "claude", "codex": "codex", "agy": "agy"}
@@ -593,10 +619,10 @@ def make_handler(hub, port, file_port=None):
             if (run.get("proto") or 1) < 2:                 # 网页终端上线前启动的旧包装：页面退回快照
                 return out({"t": "old", "pid": pid})
             size = None
-            if q.get("rows"):                               # 没有 cols：只要行数，列数照 Mac 窗口
-                size = {"rows": int(q["rows"]), "cols": int(q["cols"]) if q.get("cols") else None}
+            if q.get("rows") and q.get("cols"):
+                size = {"rows": int(q["rows"]), "cols": int(q["cols"])}
             qq, tid = queue.Queue(), secrets.token_hex(8)
-            a = hrelay.Attach(lambda h, b=b"": qq.put((h, b)), pid, run["sock"], size, outer=run.get("outer"), done=lambda x: qq.put(None))
+            a = hrelay.Attach(lambda h, b=b"": qq.put((h, b)), pid, run["sock"], size, done=lambda x: qq.put(None))
             hub.terms[tid] = a
             try:
                 out({"t": "id", "id": tid})

@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -900,6 +901,26 @@ def is_tag(text: str) -> bool:
     return text[:1] in ("#", "＃")
 
 
+# 用户随手回一句只为续窗口（2026-12-14 用户定：收到 / ok / 👌 / 任意表情都算）：整条只由这些词、表情、标点组成才算，
+# 夹着别的内容（「收到，层高改 3.6」）照常入库
+WAKE_WORDS = re.compile(
+    r"(?:收到|好的|好滴|好嘞|好|ok(?:ay)?|okk+|嗯|恩|哦|噢|喔|行|可以|没问题|知道|了解|明白|在吗|在不在|在|你好|您好|hi|hello|"
+    r"哈|嘿|谢谢|多谢|感谢|辛苦|续一下|续上|续期|续窗口|续|啊|呀|吧|了|啦|哒|的|呢)+")
+WX_EMOJI = re.compile(r"\[[^\[\]\s\d]{1,6}\]|/:[^\s\u4e00-\u9fff]{1,8}")     # 微信自带表情的文字形式：[强]、[OK]、/:strong
+
+
+def is_wake(text: str) -> bool:
+    t = text.strip()
+    if not t or is_tag(t):
+        return False
+    if len(t) <= WAKE_MAX_CHARS:
+        return True
+    t = unicodedata.normalize("NFKC", WX_EMOJI.sub("", t)).lower()
+    # 去掉表情（含肤色、连接符、系统字库还不认识的新表情）、标点、空白，只剩字母、汉字、数字
+    t = "".join(c for c in t if unicodedata.category(c)[0] in "LN")
+    return not t or bool(WAKE_WORDS.fullmatch(t))
+
+
 class Daemon:
     def __init__(self):
         self.lock = threading.RLock()
@@ -1266,9 +1287,9 @@ class Daemon:
             ledger_append({"dir": "clip", "message_id": mid, "chars": len(body), "ok": ok})
             self.send_text(f"已放进 Mac 剪贴板（{len(body)} 字）" if ok else "放进剪贴板失败")
             return
-        # 唤醒：单条、只有一两个字的纯文字（如"在""1"）只用来开窗，不当资料入库
+        # 唤醒：单条的「收到」「ok」「👌」、纯表情、一两个字，只用来续窗口，不当资料入库（见 is_wake）
         if len(items) == 1 and items[0].get("type") == ITEM_TEXT and not items[0].get("ref_msg") \
-                and first_text and len(first_text) <= WAKE_MAX_CHARS and not is_tag(first_text):
+                and is_wake(first_text):
             self._remember(mid)
             self.persist()
             n = outbox_count()

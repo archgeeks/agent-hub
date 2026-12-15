@@ -212,7 +212,15 @@ check(len(sent) == before_sent + 1 and "窗口" in sent[-1] and set(os.listdir(W
       "一两个字的消息算唤醒：回复窗口状态、不新建批次")
 cur_man = json.load(open(os.path.join(W.INBOX, d.st["current_batch"]["dir"], "manifest.json")))
 check(not any(i.get("kind") == "text" and i.get("chars") == 1 for i in cur_man["items"]), "唤醒字不出现在批次里")
-d.handle(msg([text("好的收到")]))
+yes = ["收到", "收到。", "好的收到", "收到收到", "OK", "ok!", "ＯＫ", "Okay~", "okkk", "👌", "👌🏻👌🏻👌🏻", "👍❤️🙏", "👨‍👩‍👧‍👦",
+       "[强]", "[OK][OK]", "/:strong", "好的👌", "嗯嗯嗯", "哈哈哈哈", "辛苦了！", "续一下", "知道了", "。。。"]
+no = ["收到，层高改 3.6", "好的，用方案二", "没收到", "不可以", "地下车库", "138", "#收到", "https://ok.com", "[3.6]", "ok 明天发图"]
+check([t for t in yes if not W.is_wake(t)] == [], "收到 / ok / 表情一类都算续窗口")
+check([t for t in no if W.is_wake(t)] == [], "夹着别的内容、数字、标签的不算")
+before_sent = len(sent)
+d.handle(msg([text("👌🏻👌🏻👌🏻")]))
+check(len(sent) == before_sent + 1 and "窗口" in sent[-1] and set(os.listdir(W.INBOX)) == before_dirs, "连发表情：只续窗口，不新建批次")
+d.handle(msg([text("层高改三")]))
 cur_man = json.load(open(os.path.join(W.INBOX, d.st["current_batch"]["dir"], "manifest.json")))
 check(any(i.get("chars") == 4 for i in cur_man["items"]), "四个字的正常文字仍入库")
 

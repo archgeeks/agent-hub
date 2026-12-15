@@ -306,7 +306,7 @@ async function rcOpen(pid) {
       if (h.t === "attach") {
         if (es) es.close();
         sid = null;
-        es = new EventSource(`/api/live/stream?pid=${h.pid}${h.size ? `&rows=${h.size.rows}${h.size.cols ? `&cols=${h.size.cols}` : ""}` : ""}`);
+        es = new EventSource(`/api/live/stream?pid=${h.pid}${h.size ? `&rows=${h.size.rows}&cols=${h.size.cols}` : ""}`);
         es.onmessage = ev => {
           const m = JSON.parse(ev.data);
           if (m.h.t === "id") { sid = m.h.id; return; }
