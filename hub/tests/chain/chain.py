@@ -134,7 +134,7 @@ class FakeHub:
                 return 404, "application/json", '{"error": "没有这个项目"}'.encode()
             j = {"project": {"id": pid, "name": self.names.get(pid, "随手问"), "kind": "project", "root": "/示例/" + pid}, "sessions": [], "items": [], "recent": [],
                  "status": "## 当前状态\n" + self.status, "summaries_on": False, "exists": True}
-        elif path == "/api/recent":
+        elif path in ("/api/recent", "/api/search"):
             j = []
         elif path == "/api/portal":
             j = {"installed": False}
@@ -572,7 +572,7 @@ def cache(mac):
         mac.R.set_enabled(False)
         time.sleep(1)
         reopen(0, "#/")
-        info["Mac 不在线能看"] = b.until(f"({main}).includes('示例项目乙') && ({bar}).includes('Mac 不在线')", 8)
+        info["Mac 不在线能看"] = b.until(f"({main}).includes('示例项目乙') && ({bar}).includes('Mac 离线')", 8)
         mac.R.set_enabled(True)
         assert b.until(online, 30), "Mac 回来后没连上"
         info["回来后收起提示"] = b.until("!document.querySelector('#oldbar')", 15)
@@ -625,6 +625,88 @@ def cache(mac):
     if bad:
         info["不对的"] = bad
     return not bad and info["看到旧内容秒"] < 2, info
+
+
+def link(mac):
+    """1b（2026-12-16）：断在哪一段要说得清、恢复要快。手机段断流、Mac 段断流、Mac 失联后中继判定离线、Mac 离线时点页面马上有说法。"""
+    b, info = Browser(), {}
+    bar = "(document.querySelector('#oldbar') || {}).textContent || ''"
+    online = f"({ONLINE}).includes('在线') && !({ONLINE}).includes('不在线')"
+    main = "document.querySelector('#main').innerText"
+    diag = "JSON.parse(localStorage.getItem('hub.diag') || '[]')"
+
+    def took(expr, timeout):
+        t = time.time()
+        assert b.until(expr, timeout), f"{timeout} 秒没等到：{expr}；顶栏 {b.js(ONLINE)}；横幅 {b.js(bar)}"
+        return round(time.time() - t, 1)
+    try:
+        login_page(b, mac)
+        b.js("location.hash = '#/recent'; 1")        # 不在首页：没有 3 秒一次的轮询，全靠自己问
+        time.sleep(10)
+        info["平时在问 Mac"] = b.js("(document.querySelector('#rstat').title || '').includes('往返')")
+        # S1 手机段静默断流（半开）：不靠任何事件，自己发现、重连；断流时点的页面最后能打开
+        ctl("freeze")
+        b.js("location.hash = '#/p/p2'; 1")
+        info["S1 断流时点的页面多久打开"] = took(f"({main}).includes('状态一')", 30)
+        info["S1 又在线"] = b.until(online, 10)
+        ctl("kill-frozen")
+        # S2 Mac 段静默断流：手机显示 Mac 没回应（不重连自己）；Mac 35 秒内自己发现、重连，手机接上
+        time.sleep(2.5)                              # 诊断 2 秒落盘一次，等 S1 的记完
+        n0 = b.js(f"{diag}.filter(e => e.k === 'ws-open').length")
+        ctl("freeze", P_MCTL)
+        info["S2 多久显示没回应"] = took(f"({ONLINE}).includes('没回应') && ({bar}).includes('没回应')", 25)
+        b.shot(Path(os.environ.get("CHAIN_SHOTS", TMP)) / "link-mute.png")
+        info["S2 多久恢复"] = took(online, 45)
+        info["S2 横幅收起"] = b.until("!document.querySelector('#oldbar')", 5)
+        time.sleep(2.5)
+        info["S2 手机没跟着重连"] = b.js(f"{diag}.filter(e => e.k === 'ws-open').length") == n0
+        info["事件"] = b.js(f"(() => {{ const e = {diag}, t0 = e[0].t; return e.filter(x => !['req', 'poll'].includes(x.k)).map(x => [Math.round((x.t - t0) / 100) / 10, x.k, x.why || x.src || '', x.ms ?? ''].join(' ')); }})()")
+        ctl("kill-frozen", P_MCTL)
+        # Mac 睡着（它自己什么都发现不了）：中继 45 秒没动静就判定离线，手机写明从几点起；点没存过的页面马上有说法
+        relay.IDLE_DEAD = 999
+        mac.cut()
+        time.sleep(1)
+        assert b.until(online, 15), "没重连上"
+        ctl("freeze", P_MCTL)
+        info["Mac 睡着 多久显示离线"] = took(f"({ONLINE}).includes('离线') && /离线（\\d\\d:\\d\\d 起）/.test({bar})", 75)
+        b.shot(Path(os.environ.get("CHAIN_SHOTS", TMP)) / "link-off.png")
+        time.sleep(5)
+        b.js("location.hash = '#/search?q=abc'; 1")
+        info["离线时点页面多久有说法"] = took(f"({main}).includes('Mac 离线') && ({main}).includes('自动打开')", 5)
+        # 睡醒：心跳线程发现墙上时钟跳了 → 断开重连；刚才点的页面自己打开
+        relay.IDLE_DEAD = 35
+        mac.R.wake.set()
+        mac.R.ws.cut()
+        info["睡醒后多久恢复"] = took(online, 15)
+        info["刚才的页面自己打开"] = b.until(f"({main}).includes('搜索「abc」')", 5)
+        ctl("kill-frozen", P_MCTL)
+        time.sleep(2)
+        info["旧连接判定关闭后还在线"] = b.js(online)
+        # 中继重启（hub relay deploy）：两边的连接同时断
+        ctl("reset")
+        ctl("reset", P_MCTL)
+        time.sleep(0.2)
+        info["全断后多久恢复"] = took(f"!({online})", 3) * 0 + took(online, 15)
+        info["没有残留横幅"] = b.until("!document.querySelector('#oldbar')", 6)
+        # 旧 Mac（hello 里没有 ping 能力）：新页面不问，不会误报没回应
+        send, asked = mac.R.send, []
+        mac.R.send = lambda s_, h, b_=b"": (asked.append(1) if h.get("t") == "pong" else None, send(s_, {**h, "caps": ["tid"]} if h.get("t") == "hello" else h, b_))[1]
+        mac.cut()
+        time.sleep(1)
+        assert b.until(online, 15), "旧 Mac 没连上"
+        b.js("clearTimeout(LIVE.timer); location.hash = '#/recent'; 1")
+        asked.clear()
+        time.sleep(22)
+        info["旧 Mac 不问也不误报"] = not asked and b.js(online) and b.js("!document.querySelector('#oldbar')")
+        mac.R.send = send
+    finally:
+        relay.IDLE_DEAD = 35
+        mac.hub.__init__()
+        b.close()
+    ok = (info["平时在问 Mac"] and info["S1 断流时点的页面多久打开"] <= 20 and info["S1 又在线"] and info["S2 多久显示没回应"] <= 18 and info["S2 多久恢复"] <= 40
+          and info["S2 横幅收起"] and info["S2 手机没跟着重连"] and info["Mac 睡着 多久显示离线"] <= 65 and info["离线时点页面多久有说法"] <= 1.5
+          and info["睡醒后多久恢复"] <= 5 and info["刚才的页面自己打开"] and info["旧连接判定关闭后还在线"] and info["全断后多久恢复"] <= 5 and info["没有残留横幅"] and info["旧 Mac 不问也不误报"])
+    return bool(ok), info
 
 
 def update(mac):
@@ -809,7 +891,7 @@ def text(mac):
     return info == want, info
 
 
-SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "update": update}
+SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "update": update}
 
 
 def main():

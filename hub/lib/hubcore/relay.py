@@ -19,6 +19,7 @@ from pathlib import Path
 import hmac
 import json
 import mimetypes
+import random
 import os
 import re
 import secrets
@@ -39,7 +40,11 @@ from . import config, e2e, remote, wsclient
 CFG = config.HUB_HOME / "relay.json"
 DEVS = config.HUB_HOME / "devices.json"
 PAIR_TTL = 10 * 60          # 配对二维码有效期（秒）
-HEARTBEAT = 25
+HEARTBEAT = 15              # 多久给中继发一次心跳（秒）；中继 45 秒没收到就当 Mac 失联
+IDLE_DEAD = 35              # 这么久没收到中继任何数据就当断线，重连
+TICK = 5                    # 心跳线程多久醒一次；醒晚了 WOKE 秒以上 = 电脑刚睡醒，旧连接多半已死，马上重连
+WOKE = 10
+BACKOFF, STABLE = (0.5, 1, 2, 4, 8, 15), 30       # 重连间隔（各加 ±30% 随机）；连上稳定这么久后从头算
 INPUT_MAX = 64 * 1024
 LIVE_PUSH = 2               # 在线列表多久看一次有没有变化（秒）
 PW_ITER = 310_000           # 远程密码 PBKDF2-SHA256 轮数（浏览器 WebCrypto 同样算）
@@ -52,12 +57,16 @@ REHELLO_GAP = 10            # 「请重新握手」提示：同一台设备多�
 SMALL = 10 * 1024 * 1024    # ≤ 这么大的文件直接传原件
 ORIG_MAX = 300 * 1024 * 1024    # 取原件的上限（浏览器里要整份解密、拼起来）
 RANGE_CAP = 4 * 1024 * 1024     # 视频等按片段取时，一次最多给这么多
-PART = 768 * 1024           # 加密通道里一条消息最多带这么多正文
+PART = 128 * 1024           # 加密通道里一条消息最多带这么多正文（原来 768KB：慢网下一块好几秒，心跳、按键都排在后面）
 PREVIEW_DIR = config.HUB_HOME / "preview"
 SPEED_MAX = 8 * 1024 * 1024     # 测速：一次最多回这么多随机字节
 VIDEO_PV = ["-vf", "scale=-2:'min(720,ih)'", "-b:v", "1500k", "-maxrate", "2000k", "-bufsize", "3000k",
             "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", "-tag:v", "avc1"]   # 远程看视频的预览版：720p、约 1.6 Mbps
 PUSH_TTL = 4 * 3600         # 设备离线时推送服务替它留多久
+
+
+def retry_wait(fails):
+    return BACKOFF[min(fails, len(BACKOFF) - 1)] * random.uniform(0.7, 1.3)
 
 
 def push_box(s_key):
@@ -617,7 +626,7 @@ class Relay:
         ws.send(data)
 
     def _loop(self):
-        backoff = 2
+        fails = 0
         while True:
             cfg = self.cfg()
             if not (cfg.get("enabled") and cfg.get("url") and cfg.get("mac_token")):
@@ -629,9 +638,9 @@ class Relay:
             try:
                 self.state = "connecting"
                 url = cfg["url"].replace("https://", "wss://").replace("http://", "ws://") + "/ws/mac"
-                ws = wsclient.WS(url, {"Authorization": "Bearer " + cfg["mac_token"]})
-                ws.settimeout(HEARTBEAT * 3)
-                self.ws, self.state, self.err, self.since, backoff = ws, "online", None, time.time(), 2
+                ws = wsclient.WS(url, {"Authorization": "Bearer " + cfg["mac_token"]}, timeout=10)
+                ws.settimeout(IDLE_DEAD)
+                self.ws, self.state, self.err, self.since = ws, "online", None, time.time()
                 _log("relay online")
                 threading.Thread(target=self._heartbeat, args=(ws,), daemon=True).start()
                 while True:
@@ -643,6 +652,8 @@ class Relay:
                             _log(f"relay frame error {type(e).__name__}: {e}")
             except Exception as e:
                 self.err = f"{type(e).__name__}: {e}"[:200]
+                if self.ws is ws and ws and time.time() - self.since >= STABLE:
+                    fails = 0
                 lived = f" lived={int(time.time() - self.since)}s" if self.ws is ws and ws and self.since else ""
                 _log(f"relay down {self.err}{lived}")
             finally:
@@ -654,17 +665,28 @@ class Relay:
                 self.sess.clear()
                 self.online.clear()
                 self.state = "error" if self.err else "off"
-            self.wake.wait(backoff)
+            self.wake.wait(retry_wait(fails))
             self.wake.clear()
-            backoff = min(60, backoff * 2)
+            fails += 1
 
-    def _heartbeat(self, ws):
+    def _heartbeat(self, ws, sleep=time.sleep, clock=time.time):
+        """定时发心跳；顺带看电脑是不是刚睡醒：用墙上时钟量「该睡 TICK 秒、实际过了多久」（睡眠时线程不走，墙上时钟照走）。"""
+        last = 0
         while self.ws is ws:
-            try:
-                ws.send("ping")
-            except Exception:
+            now = clock()
+            if now - last >= HEARTBEAT or now < last:
+                last = now
+                try:
+                    ws.send("ping")
+                except Exception:
+                    break
+            sleep(TICK)
+            late = clock() - now - TICK
+            if late > WOKE and self.ws is ws:
+                _log(f"relay woke late={int(late)}s → 重连")
+                self.wake.set()                          # 不等重连间隔
+                ws.cut()
                 break
-            time.sleep(HEARTBEAT)
 
     def _on_frame(self, data):
         head, payload = parse(data)
@@ -765,6 +787,8 @@ class Relay:
             _save(DEVS, devs)
         name = rec.get("name") or d
         pid = head.get("pid")
+        if t == "ping":                                      # 页面问「Mac 还在吗」：中继自己回的心跳测不到 Mac 这一段
+            return self.send(sess, {"t": "pong", "n": head.get("n")})
         if t == "live":
             sess.live, sess.live_sig = bool(head.get("sub", True)), None
             self._push_live(sess, force=True)
@@ -881,7 +905,7 @@ class Relay:
         rec.update(seen=now, ks_used=now)
         _save(DEVS, devs)
         self.send(sess, {"t": "hello", "sn": sess.sn, "mac": socket.gethostname().split(".")[0],
-                      "caps": ["tid"], "boot": self.boot,
+                      "caps": ["tid", "ping"], "boot": self.boot,
                       "ks_until": min(now + KS_IDLE, (rec.get("ks_issued") or now) + KS_MAX)})
         _log(f"hello d={d} name={rec.get('name')!r} sessions={len(self.sessions(d))}")
 

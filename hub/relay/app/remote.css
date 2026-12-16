@@ -59,3 +59,7 @@ body.remote .dv-open, body.remote .rc-jump, body.remote #sumfile { display: none
 @keyframes oldbar { to { opacity: 1; } }
 body.gated #oldbar { display: none; }
 .live.stale .lgrid { opacity: .55; filter: grayscale(.7); }
+#oldbar.bad { pointer-events: auto; cursor: default; color: var(--text); border-color: #d6452b; animation-delay: 0s; }
+/* 网页终端开着时：横幅移到上面（下面是输入框），盖在终端上 */
+body:has(.tv) #oldbar { display: none; }
+body:has(.tv) #oldbar.bad { display: block; z-index: 45; bottom: auto; top: calc(env(safe-area-inset-top) + 58px); }

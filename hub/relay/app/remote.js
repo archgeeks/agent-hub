@@ -84,7 +84,12 @@ window.HUB_CACHE = {
   drop(path) { K.mem.delete(path); idb.del("c:" + path).catch(() => {}); },
   wrote() { K.wrote = Date.now(); },
   async clear() { K.mem.clear(); await idb.run("readwrite", s => s.delete(keepRange())).catch(() => {}); },
-  state(busy = "正在更新") { return C.sn ? busy + "…" : C.macOnline ? "正在连 Mac…" : C.macOff ? "Mac 不在线" : "正在连接…"; },
+  state(busy = "正在更新") { const x = linkState(); return x ? x.text : busy + "…"; },
+  alert() {                                      // 断了 1.5 秒以上才值得说（一闪而过的不打扰）；还没进过中台时由门那一页说
+    const x = linkState(); if (!x || !C.loaded) { C.badAt = 0; return null; }
+    C.badAt ||= Date.now(); return Date.now() - C.badAt > 1500 ? x.text : null;
+  },
+  tap() { const x = linkState(); if (!x || !x.retry) return false; clearTimeout(C.timer); C.backoff = 1000; connect(); status(); return true; },
 };
 
 /* ---------- 门（配对、密码、连接状态）：没登录好之前中台界面不出来 ---------- */
@@ -192,7 +197,9 @@ function dgPollFlush() {
   const p = DG.poll; DG.poll = null;
   if (p && p.ms.length) diag("poll", { n: p.ms.length, p50: pct(p.ms, .5), p90: pct(p.ms, .9), max: Math.max(...p.ms), fail: p.fail });
 }
-addEventListener("pagehide", () => { dgPollFlush(); dgFlush(); });
+function dgRtt(ms) { (DG.rtt ||= []).push(ms); if (DG.rtt.length >= 60) dgRttFlush(); }        // 到 Mac 的往返，攒着一起记
+function dgRttFlush() { const a = DG.rtt; DG.rtt = null; if (a && a.length) diag("rtt", { n: a.length, p50: pct(a, .5), p90: pct(a, .9) }); }
+addEventListener("pagehide", () => { dgPollFlush(); dgRttFlush(); dgFlush(); });
 function dgDown(why) { if (DG.downAt == null) DG.downAt = Date.now(); diag("drop", { why: String(why).slice(0, 40), lived: DG.wsAt ? Date.now() - DG.wsAt : null }); }
 function dgReady(src) {
   const since = DG.downAt != null ? DG.downAt : (src === "boot" ? T0 : null);
@@ -228,7 +235,8 @@ function dgSummary(from, to) {
     shown: { n: shown.length, p50: pct(shown, .5), p90: pct(shown, .9) },                       // 打开到看见上次的内容
     poll: { n: po.reduce((a, e) => a + e.n, 0), p50: pct(po.map(e => e.p50), .5), p90: pct(po.map(e => e.p90), .5), max: po.length ? Math.max(...po.map(e => e.max)) : null, fail: po.reduce((a, e) => a + e.fail, 0) },
     recover: { n: rec.length, p50: pct(rec, .5), p90: pct(rec, .9), max: rec.length ? Math.max(...rec) : null },
-    rehello: ev.filter(e => e.k === "rehello").length,
+    rehello: ev.filter(e => e.k === "rehello").length, mute: ev.filter(e => e.k === "mute").length,      // mute：中继通、Mac 没回应
+    rtt: (a => ({ n: a.reduce((s, e) => s + e.n, 0), p50: pct(a.map(e => e.p50), .5), p90: pct(a.map(e => e.p90), .5) }))(ev.filter(e => e.k === "rtt")),
     macOff: { n: ev.filter(e => e.k === "mac-off").length, totalMs: off.reduce((a, x) => a + x, 0) },
     term: { sent: ev.filter(e => e.k === "term-send").length, acked: (ops.term || []).length,      // 发出 − 有回执 = 回执丢了的
       over10s: (ops.term || []).filter(e => e.ms > 1e4).length, over15s: (ops.term || []).filter(e => e.ms > 15e3).length, max: ops.term ? Math.max(...ops.term.map(e => e.ms)) : null },
@@ -236,7 +244,7 @@ function dgSummary(from, to) {
   };
 }
 function dgReport() {
-  dgPollFlush();
+  dgPollFlush(); dgRttFlush();
   const now = Date.now(), ev = dgLoad(), marks = ev.filter(e => e.k === "mark");
   const segs = marks.map((m, i) => ({ mark: m.name, from: new Date(m.t).toISOString(), to: marks[i + 1] ? new Date(marks[i + 1].t).toISOString() : null, ...dgSummary(m.t, marks[i + 1] ? marks[i + 1].t : now) }));
   return { generated: new Date(now).toISOString(), device: creds()?.name || "", ua: navigator.userAgent.slice(0, 120), standalone: STANDALONE,
@@ -249,13 +257,14 @@ function diagPanel() {
   const fmt = ms => ms == null ? "—" : ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 1e4 ? 1 : 0) + " 秒";
   const block = (title, x) => `<p class="rd-h">${title}</p>断线 ${x.drops} 次 · 恢复 p50 ${fmt(x.recover.p50)} / p90 ${fmt(x.recover.p90)} / 最长 ${fmt(x.recover.max)}<br>
     Mac 离线 ${x.macOff.n} 次，共 ${fmt(x.macOff.totalMs)} · 重新握手 ${x.rehello} 次<br>` +
+    (x.mute ? `Mac 没回应 ${x.mute} 次<br>` : "") + (x.rtt.n ? `到 Mac 往返 p50 ${fmt(x.rtt.p50)} / p90 ${fmt(x.rtt.p90)}<br>` : "") +
     (x.shown.n ? `打开到看见上次的内容 ${x.shown.n} 次 p50 ${fmt(x.shown.p50)} / p90 ${fmt(x.shown.p90)}<br>` : "") +
     (x.open.n ? `打开到能用 ${x.open.n} 次 p50 ${fmt(x.open.p50)} / p90 ${fmt(x.open.p90)}<br>` : "") +
     (x.poll.n ? `后台刷新 ${x.poll.n} 次 p50 ${fmt(x.poll.p50)} / p90 ${fmt(x.poll.p90)}<br>` : "") +
     (Object.entries(x.ops).map(([c, o]) => `${{ list: "列表", session: "会话", image: "图片", file: "文件", term: "终端文字", other: "其他" }[c] || c} ${o.n} 次 p50 ${fmt(o.p50)} / p90 ${fmt(o.p90)}${o.fail ? `，失败 ${o.fail}` : ""}`).join("<br>") || "还没有操作记录") +
     (x.colo.length ? `<br>节点 ${escH(x.colo.join(" "))}` : "");
   const draw = () => {
-    dgPollFlush();
+    dgPollFlush(); dgRttFlush();
     const now = Date.now();
     m.innerHTML = `<div class="rm-st">连接诊断 · 只记类别、时长和大小</div><div class="rs-b rdiag">
       ${block("最近 2 小时", dgSummary(now - 2 * 3600e3))}${block("最近 24 小时", dgSummary(now - 864e5))}${block("全部（最多 7 天）", dgSummary(0))}</div>
@@ -281,6 +290,8 @@ const PAGE = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
 const C = { ws: null, box: null, login: null, sn: null, dn: null, seq: 0, inSeq: 0, mac: null, macOnline: false,
   backoff: 1000, timer: null, hb: null, rid: 0, pending: new Map(), waiters: [], loaded: false, term: null,
   macOff: false, usable: false, entering: null,      // 中继明说 Mac 不在线；连上过、脚本也装好了；正在装脚本
+  caps: [], rx: 0, mrx: 0, ping: null, rtt: 0, mute: 0, helloAt: 0, helloTry: 0,     // 最后收到中继 / Mac 消息的时间；发出去还没回的 ping；往返毫秒；Mac 从什么时候起没回应
+  offAt: 0, since: null, downAt: 0, tries: 0, nextAt: 0, conAt: 0,                  // Mac 离线（听到的时间、从几点起）；断线时间、第几次重试、下次什么时候试；这次开始连的时间
   epoch: null };                        // Mac 这次启动的编号；Mac 会按编号去重文字时才有（旧 Mac 没有 → 不自动补发）
 
 function connect() {
@@ -288,58 +299,118 @@ function connect() {
   if (!c) return;
   clearTimeout(C.timer);
   if (C.ws && C.ws.readyState <= 1) return;
+  C.conAt = Date.now(); C.nextAt = 0;
   const ws = C.ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/dev?d=${c.d}&k=${encodeURIComponent(c.k)}&p=${PAGE}`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     DG.wsAt = Date.now(); diag("ws-open", { net: navigator.connection?.effectiveType || null });
-    C.backoff = 1000; C.pong = Date.now(); clearInterval(C.hb);
-    C.hb = setInterval(() => { if (Date.now() - C.pong > 70000) return reconnect("心跳没回"); try { ws.send("ping"); } catch {} }, 25000);
-    pushSync();
+    C.backoff = 1000; C.rx = Date.now(); C.tries = 0; clearInterval(C.hb);
+    // 兜底心跳（后台也走）：有一次 ping 25 秒还没等到中继任何消息 = 断了。按「没回的那次」算，后台定时器被放慢也不会误判
+    let out = 0;
+    C.hb = setInterval(() => {
+      if (C.rx >= out) out = 0;
+      if (out && Date.now() - out > 25000) return reconnect("心跳没回");
+      try { ws.send("ping"); out ||= Date.now(); } catch {}
+    }, 15000);
+    status(); pushSync();
   };
   ws.onmessage = ev => {
-    if (typeof ev.data === "string") { if (ev.data === "pong") { C.pong = Date.now(); clearTimeout(C.probeT); } return; }
+    if (C.ws !== ws) return;
+    C.rx = Date.now(); clearTimeout(C.probeT);              // 收到什么都算：大块内容在路上时 pong 会排在后面
+    if (typeof ev.data === "string") return;
     onFrame(new Uint8Array(ev.data)).catch(e => console.warn(e));
   };
   ws.onclose = ev => {
     clearInterval(C.hb);
     if (C.ws !== ws) return;
     diag("ws-close", { code: ev.code, lived: DG.wsAt ? Date.now() - DG.wsAt : null }); dgDown("close " + ev.code);
-    failPending();
-    C.ws = null; C.sn = null; C.macOnline = false; status();
+    holdPending(); C.downAt ||= Date.now();
+    C.ws = null; C.sn = null; C.macOnline = false; C.macOff = false; C.mute = 0; C.ping = null;
     if (ev.code === 4003) return forget("这台设备的配对已被撤销（在 Mac 上撤销了，或密码连续输错）。要用得重新配对。");
     showWait("连不上中继，重试中…");
+    C.tries++; C.nextAt = Date.now() + C.backoff; status();
     C.timer = setTimeout(connect, C.backoff); C.backoff = Math.min(C.backoff * 2, 15000);
   };
 }
-/* 回到前台、网络切换时先问一声：3 秒没回 pong 就当连接已死，立刻重连（不用关掉 App 重开） */
+/* ---------- Mac 还在吗（2026-12-16） ----------
+   中继自己会回心跳，测不到 Mac 那一段：Mac 睡着、换网时页面还显示在线，请求一直转圈。所以页面在前台、Mac 8 秒没来消息时，
+   同时问两边：Mac（加密的 ping）和中继（文本 ping）。中继也没回 = 这台设备的网断了，重连；中继回了、Mac 没回 = Mac 没回应，
+   显示出来、继续等，不重连。Mac 来任何消息都算在。旧 Mac 不认识 ping（hello 里没有这个能力）就不问。 */
+const wait = () => Math.max(5000, 4 * C.rtt);
+function askMac() {
+  if (!C.sn || !C.caps.includes("ping") || C.ping) return;
+  C.ping = { n: ++C.rid, at: Date.now() };
+  send({ t: "ping", n: C.ping.n }); try { C.ws.send("ping"); } catch {}
+}
+function tick() {
+  if (document.hidden || !creds()) return;
+  const now = Date.now();
+  if (C.sn) {
+    if (C.ping && C.mrx >= C.ping.at) C.ping = null;                       // 回的是别的消息也算
+    if (C.ping && now - C.ping.at > wait()) {
+      const at = C.ping.at; C.ping = null;
+      if (C.rx < at) return reconnect("中继没回应");
+      if (!C.mute) { C.mute = at; diag("mute", {}); }
+      askMac();
+    } else if (!C.ping && now - C.mrx > 8000) askMac();
+  } else if (C.box && C.macOnline && C.helloAt && now - C.helloAt > Math.max(8000, 4 * C.rtt) * 2 ** C.helloTry) {      // 握手没回音：再握一次，间隔翻倍
+    if (!C.mute) { C.mute = C.helloAt; diag("mute", {}); }
+    C.helloTry++; hello();
+  } else if (C.ws && C.ws.readyState === 0 && now - C.conAt > 20000) reconnect("连不上");      // 换网后卡在「连接中」
+  if (knownOff() && C.pending.size) failPending();                      // 已经知道不在线：挂着的请求别再等
+  if (!C.sn || C.mute) status();                                        // 倒计时、「多久没回应」跟着走
+}
+setInterval(tick, 1000);
+/* 明知不在线：Mac 离线 5 秒以上（刚断的多半马上回来，先等等）、连不上中继 20 秒以上 */
+function knownOff() {
+  if (C.sn) return false;
+  const now = Date.now();
+  return !!(C.macOff && now - C.offAt > 5000) || !!(C.downAt && now - C.downAt > 20000 && !(C.ws && C.ws.readyState === 1));
+}
+const hm = t => { const d = new Date(t), p = n => String(n).padStart(2, "0"); return (d.toDateString() === new Date().toDateString() ? "" : `${p(d.getMonth() + 1)}-${p(d.getDate())} `) + `${p(d.getHours())}:${p(d.getMinutes())}`; };
+/* 现在什么状态：null = 正常；否则 {s 顶栏短语, text 横幅, retry 点一下立即重试} */
+function linkState() {
+  const now = Date.now();
+  if (C.mute) return now - C.mute < 20000 ? { s: "Mac 没回应", text: "Mac 没回应，等它回来…" } : { s: "Mac 没回应", text: "Mac 没回应，可能睡了或断网" };
+  if (C.sn) return null;
+  if (C.macOff) return now - C.offAt < 3000 ? { s: "恢复中", text: "恢复中…" } : { s: "Mac 离线", text: `Mac 离线${C.since ? `（${hm(C.since)} 起）` : ""}，回来会自动接上` };
+  if (C.downAt && now - C.downAt > 20000 && !(C.ws && C.ws.readyState === 1)) {
+    const left = Math.ceil((C.nextAt - now) / 1000);
+    return { s: "连不上中继", text: `连不上中继，第 ${Math.max(1, C.tries)} 次重试${left > 0 ? `（${left} 秒后）· 点这里马上试` : "…"}`, retry: left > 0 };
+  }
+  return C.usable ? { s: "恢复中", text: "恢复中…" } : { s: "连接中", text: C.macOnline ? "正在连 Mac…" : "正在连接…" };
+}
+/* 回到前台、网络切换时先问一声：3 秒（慢网按往返放宽）没收到任何消息就当连接已死，立刻重连（不用关掉 App 重开） */
 function probe() {
   if (!creds()) return;
   if (!C.ws || C.ws.readyState > 1) { C.ws = null; C.backoff = 1000; return connect(); }
-  if (C.ws.readyState !== 1) return;
+  if (C.ws.readyState !== 1) { if (Date.now() - C.conAt > 8000) reconnect("连不上"); return; }
   try { C.ws.send("ping"); } catch { return reconnect("发不出去"); }
-  clearTimeout(C.probeT); C.probeT = setTimeout(() => reconnect("回前台没回应"), 3000);
+  clearTimeout(C.probeT); C.probeT = setTimeout(() => reconnect("回前台没回应"), Math.max(3000, 3 * C.rtt));
+  C.ping = null; askMac();                     // Mac 那一段也问一下
 }
 function reconnect(why) {
   dgDown(why);
-  const w = C.ws; C.ws = null; C.sn = null; clearInterval(C.hb); clearTimeout(C.probeT);
+  const w = C.ws; C.ws = null; C.sn = null; C.macOnline = false; C.macOff = false; C.mute = 0; C.ping = null; C.downAt ||= Date.now(); C.tries++;
+  clearInterval(C.hb); clearTimeout(C.probeT);
   if (w) { try { w.close(); } catch {} }
-  failPending(); status(); C.backoff = 1000; connect();
+  holdPending(); C.backoff = 1000; connect(); status();
 }
-function failPending() {           // 断线时没回的请求立刻失败，页面下一轮自己重试（不再干等 3 分钟）
-  for (const [id, p] of C.pending) {
-    clearTimeout(p.t); dgReq(p, 503, p.got || 0, p.ct);
-    if (p.port) { if (p.started) p.port.postMessage({ fail: "连接断了" }); else p.port.postMessage({ status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"连接断了，重连中"}').buffer }); continue; }
-    p.res({ status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"连接断了，重连中"}').buffer });
-  }
-  C.pending.clear();
+/* 断线时：没开始回的 GET 先挂着，连上后在新会话里重发（各自的超时照走）；写操作、回了一半的立刻失败 */
+function holdPending() {
+  for (const [id, p] of C.pending) if (!(p.req && p.req.m === "GET" && !p.started)) failOne(id, p);
 }
-/* 会话被 Mac 丢了（rehello）：已发出、没回的 GET 在新会话里原样重发；写操作不重发（没有幂等保证），按「连接断了」失败 */
+const offBody = () => te.encode(JSON.stringify(knownOff() ? { error: C.macOff ? "Mac 离线" : "连不上中继", offline: true } : { error: "连接断了，请重试" })).buffer;
+function failOne(id, p) {
+  clearTimeout(p.t); C.pending.delete(id); dgReq(p, 503, p.got || 0, p.ct);
+  const r = { status: 503, headers: { "Content-Type": "application/json" }, body: offBody() };
+  if (!p.port) p.res(r); else if (p.started) p.port.postMessage({ fail: "连接断了" }); else p.port.postMessage(r);
+}
+function failPending() { for (const [id, p] of C.pending) failOne(id, p); }
+/* 换了新会话（断线重连、会话被 Mac 丢了）：已发出、没回的 GET 在新会话里原样重发；写操作不重发（没有幂等保证），按「连接断了」失败 */
 function resendPending() {
   for (const [id, p] of C.pending) {
-    if (p.req && p.req.m === "GET" && !p.started) { send({ t: "http", id, ...p.req }); continue; }
-    clearTimeout(p.t); C.pending.delete(id); dgReq(p, 503, p.got || 0, p.ct);
-    const r = { status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"连接断了，请重试"}').buffer };
-    if (p.port) { if (p.started) p.port.postMessage({ fail: "连接断了" }); else p.port.postMessage(r); } else p.res(r);
+    if (p.req && p.req.m === "GET" && !p.started) send({ t: "http", id, ...p.req }); else failOne(id, p);
   }
 }
 function wsSend(mode, env) {
@@ -358,7 +429,7 @@ async function sendLogin() {
   wsSend("P", await L.box.seal("d2m:" + c.d, pack({ t: "login", dn: L.dn, name: c.name, ua: navigator.userAgent.slice(0, 150) })));
 }
 async function hello() {
-  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0;
+  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0; C.helloAt = Date.now(); C.ping = null;
   wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ t: "hello", dn: C.dn, p: PAGE })));
 }
 async function send(head, body) {
@@ -373,15 +444,20 @@ async function onFrame(u) {
   if (head.colo && head.colo !== DG.colo) { DG.colo = head.colo; diag("colo", { v: String(head.colo).slice(0, 8) }); }
   if (head.ctl === "mac-online") {
     if (DG.macOffAt != null) { diag("mac-on", { ms: Date.now() - DG.macOffAt }); DG.macOffAt = null; }
-    C.macOnline = true; C.macOff = false; status();
+    C.macOnline = true; C.macOff = false; C.since = null; C.offAt = 0; C.mute = 0; C.helloTry = 0; status();
     if (C.login) return sendLogin();
     if (C.box) { showWait("正在连 Mac…"); return hello(); }
     return;
   }
-  if (head.ctl === "mac-offline") { if (DG.macOffAt == null) { DG.macOffAt = Date.now(); diag("mac-off", {}); } C.macOnline = false; C.macOff = true; C.sn = null; status(); return showWait("Mac 不在线（睡了或没联网）。它回来会自动连上。"); }
+  if (head.ctl === "mac-offline") { if (DG.macOffAt == null) { DG.macOffAt = Date.now(); diag("mac-off", {}); } 
+    if (!C.macOff && !(head.since && head.since === C.since)) C.offAt = Date.now();
+    C.macOnline = false; C.macOff = true; C.since = head.since || C.since; C.sn = null; C.mute = 0; C.ping = null; holdPending(); status();
+    return showWait(`Mac 离线${C.since ? `（${hm(C.since)} 起）` : ""}：睡了或没联网。它回来会自动连上。`);
+  }
   if (head.ctl === "push-ok") { if (head.error) say("通知没开成：" + head.error); return pushBtn(); }
   if (head.from !== "mac" || !payload.length) return;
   const mode = String.fromCharCode(payload[0]), body = payload.subarray(1), c = creds();
+  if (mode === "X") C.mrx = Date.now();
   if (mode === "X") {                                  // 明文提示：只当提示看
     const x = JSON.parse(td.decode(body));
     if (x.t === "badpw") { C.login = null; clearTimeout(C.loginTimer); return showPassword(`密码不对，还能试 ${x.left} 次`); }
@@ -410,10 +486,15 @@ async function onFrame(u) {
   let h, b;
   try { [h, b] = unpack(await C.box.open("m2d:" + c.d, body)); } catch { return; }
   if (h.dn !== C.dn || !(h.seq > C.inSeq)) return;          // 别的会话的、重放的：丢掉
-  C.inSeq = h.seq;
+  C.inSeq = h.seq; C.mrx = Date.now();
+  if (C.mute) { C.mute = 0; status(); }
+  if (h.t === "pong") { if (C.ping && C.ping.n === h.n) { const ms = Date.now() - C.ping.at; C.rtt = C.rtt ? C.rtt * .7 + ms * .3 : ms; C.ping = null; dgRtt(ms); } return; }
   if (h.t === "hello") {
     dgReady(C.resend ? "rehello" : C.usable ? "fresh" : "boot");
-    C.sn = h.sn; C.mac = h.mac; C.epoch = (h.caps || []).includes("tid") ? h.boot : null; status(); if (C.resend) { C.resend = false; resendPending(); } online(); return;
+    C.sn = h.sn; C.mac = h.mac; C.caps = h.caps || []; C.epoch = C.caps.includes("tid") ? h.boot : null;
+    if (!C.helloTry) { const ms = Date.now() - C.helloAt; C.rtt = C.rtt ? C.rtt * .7 + ms * .3 : ms; }       // 握手也是一次往返
+    C.helloTry = 0; C.helloAt = 0; C.downAt = 0; C.tries = 0; C.macOff = false; C.resend = false;
+    status(); resendPending(); online(); return;
   }
   if (h.t === "sent" && h.tid && DG.term.has(String(h.tid))) { diag("req", { c: "term", ms: Date.now() - DG.term.get(String(h.tid)), b: 0, s: h.ok ? 200 : 500 }); DG.term.delete(String(h.tid)); }
   if (h.t === "http") return onHttp(h, b);
@@ -427,12 +508,17 @@ async function onFrame(u) {
 }
 
 /* ---------- 加密通道：Service Worker 截下的 /api、/f 请求在这里发给 Mac ---------- */
+/* 等连上；明知不在线就不等，马上告诉页面（它连上后自己会再取） */
 function waitOnline(ms) {
   if (C.sn) return Promise.resolve(true);
-  return new Promise(res => { const t = setTimeout(() => res(false), ms); C.waiters.push(() => { clearTimeout(t); res(true); }); });
+  return new Promise(res => {
+    const t0 = Date.now(), iv = setInterval(() => { if (knownOff() || Date.now() - t0 > ms) fin(false); }, 250), fin = ok => { clearInterval(iv); res(ok); };
+    if (knownOff()) return fin(false);
+    C.waiters.push(() => fin(true));
+  });
 }
 async function tunnel(method, url, hdrs, body) {
-  if (!(await waitOnline(30000))) return { status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error":"Mac 不在线"}').buffer };
+  if (!(await waitOnline(30000))) return { status: 503, headers: { "Content-Type": "application/json" }, body: offBody() };
   const id = ++C.rid, u = new URL(url), h = {};
   if (hdrs && hdrs.range) h.range = hdrs.range;
   return new Promise(res => {
@@ -469,7 +555,7 @@ function onHttp(h, b) {
 const IDLE_MS = 60000;
 async function tunnelStream(m, port) {
   const fail = (status, msg) => port.postMessage({ status, headers: { "Content-Type": "application/json" }, body: te.encode(JSON.stringify({ error: msg })).buffer });
-  if (!(await waitOnline(30000))) return fail(503, "Mac 不在线");
+  if (!(await waitOnline(30000))) return port.postMessage({ status: 503, headers: { "Content-Type": "application/json" }, body: offBody() });
   const id = ++C.rid, u = new URL(m.url), h = {};
   if (m.headers && m.headers.range) h.range = m.headers.range;
   const p = { port, started: false, at: Date.now(), got: 0, req: { m: m.method, p: u.pathname + u.search, h } };
@@ -528,8 +614,8 @@ function addStatus() {
 function menu() {
   let m = q("#rmenu"); if (m) return m.close();            // 再点一次「⋯」= 收起
   m = document.createElement("div"); m.id = "rmenu"; m.className = "rmenu";
-  const ok = C.sn && C.macOnline;
-  m.innerHTML = `<div class="rm-st"><i class="${ok ? "ok" : ""}"></i>${escH(ok ? `${C.mac || "Mac"} 在线` : C.macOnline ? "连接中…" : "Mac 不在线")} · 这台：${escH(creds()?.name || "")}</div>
+  const ls = linkState();
+  m.innerHTML = `<div class="rm-st"><i class="${ls ? "" : "ok"}"></i>${escH(ls ? ls.text : `${C.mac || "Mac"} 在线`)} · 这台：${escH(creds()?.name || "")}</div>
     ${NEWVER ? `<button data-a="newver"><b>立即更新</b><span>有新版本，点一下刷新页面换上（没发出去的字会留着）</span></button>` : ""}
     <button data-a="push"><b>${PUSH_ON ? "关闭通知" : "开启通知"}</b><span>${PUSH_ON ? "已开：agent 等你确认、完成时推到这台设备" : "agent 等你确认、完成时推到这台设备" + (IOS && !STANDALONE ? "（iPhone 要先添加到主屏幕、从主屏幕打开）" : "")}</span></button>
     <button data-a="theme"><b>外观：${{ auto: "跟随系统", light: "白天", dark: "夜晚" }[window.hubTheme ? hubTheme.get() : "auto"]}</b><span>点一下换：跟随系统 → 白天 → 夜晚（只改这台设备）</span></button>
@@ -584,10 +670,10 @@ async function speedtest() {
 function status() {
   try { viewBar(); } catch {}
   const el = q("#rstat"); if (!el) return;
-  const ok = C.sn && C.macOnline;
-  el.className = "rstat " + (ok ? "ok" : "bad");
-  el.textContent = ok ? `${C.mac || "Mac"} 在线` : C.macOnline ? "连接中…" : "Mac 不在线";
-  el.title = el.textContent;
+  const x = linkState();
+  el.className = "rstat " + (x ? "bad" : "ok");
+  el.textContent = x ? x.s : `${C.mac || "Mac"} 在线`;
+  el.title = x ? x.text : el.textContent + (C.rtt ? `，往返约 ${Math.round(C.rtt)} 毫秒` : "");
 }
 
 /* ---------- 网页推送（通知） ----------

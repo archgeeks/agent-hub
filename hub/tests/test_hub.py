@@ -658,6 +658,46 @@ class RelayLink(unittest.TestCase):
         R.send(old, {"t": "x"})
         self.assertEqual(self.sent, [])
 
+    def test_ping_wake_backoff(self):
+        """1b：页面问 Mac 还在吗，马上答；心跳线程醒晚了（电脑睡过）就断开旧连接重连；重连间隔有上限、带随机。"""
+        import threading
+        d, ks, sn = self.session()
+        self.dev_send(d, ks, {"t": "ping", "n": 7, "sn": sn, "seq": 1})
+        h = self.mac_msgs(d, ks)[-1][0]
+        self.assertEqual((h["t"], h["n"]), ("pong", 7))
+        relay, R = self.relay_mod, self.R
+
+        class WS:
+            def __init__(self):
+                self.pings, self.cuts = 0, 0
+
+            def send(self, x):
+                self.pings += 1
+
+            def cut(self):
+                self.cuts += 1
+        # 正常：每 HEARTBEAT 秒一次，不断开
+        now = [1000.0]
+        ws = R.ws = WS()
+        n = [0]
+
+        def sleep(s):
+            now[0] += s
+            n[0] += 1
+            if n[0] >= 12:                              # 60 秒
+                R.ws = None
+        R._heartbeat(ws, sleep, lambda: now[0])
+        self.assertEqual((ws.pings, ws.cuts), (60 // relay.HEARTBEAT, 0))
+        # 睡了 10 分钟：醒来马上断开、叫醒重连
+        ws = R.ws = WS()
+        R.wake = threading.Event()
+        R._heartbeat(ws, lambda s: now.__setitem__(0, now[0] + 600), lambda: now[0])
+        self.assertEqual((ws.cuts, R.wake.is_set()), (1, True))
+        R.ws = None
+        for i in range(12):
+            b = relay.BACKOFF[min(i, len(relay.BACKOFF) - 1)]
+            self.assertTrue(b * 0.69 <= relay.retry_wait(i) <= b * 1.31 and relay.retry_wait(i) <= 20)
+
     def test_text_dedupe_by_device(self):
         """2026-12-16：同一段文字（同 tid）再发来不再执行、只补回执；按设备记，换了会话也认；没送成的可以再送；超出上限淘汰最旧的。"""
         d, ks, sn = self.session()
@@ -672,7 +712,7 @@ class RelayLink(unittest.TestCase):
         self.assertEqual(text(sn, 2, "a1"), (True, True, "a1"))
         self.dev_send(d, ks, {"t": "hello", "dn": "n2"})                     # 断线重连：新会话
         h = [h for h, _ in self.mac_msgs(d, ks) if h["t"] == "hello"][-1]
-        self.assertEqual((h["caps"], h["boot"]), (["tid"], R.boot))
+        self.assertEqual(("tid" in h["caps"], h["boot"]), (True, R.boot))
         self.assertEqual(text(h["sn"], 1, "a1"), (True, True, "a1"))
         self.assertEqual(len(fs.sends), 1)                                    # 一共只执行了一次
         self.assertEqual(text(h["sn"], 2, "a2"), (True, False, "a2"))         # 内容一样、编号不同 = 用户真的又发了一遍

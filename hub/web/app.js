@@ -10,10 +10,10 @@ async function api(path, body) {
   if (body !== undefined && window.HUB_CACHE && /^\/api\/(project|item|quick|summarize|scan|portal\/assign)/.test(path)) HUB_CACHE.wrote();
   const r = await fetch(path, opt);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw apiErr(j.error || r.status, r.status);
+  if (!r.ok) throw apiErr(j.error || r.status, r.status, j.offline);
   return j;
 }
-function apiErr(msg, status) { const e = new Error(msg); e.status = status; return e; }
+function apiErr(msg, status, offline) { const e = new Error(msg); e.status = status; e.offline = !!offline; return e; }
 
 /* ---------- 远程：先显示上次的内容，再取新的（2026-12-16 用户定） ----------
    window.HUB_CACHE 由远程外壳（relay/app/remote.js）提供：在这台设备上加密存着上次的列表、项目页。本机中台没有它，照旧每次现取。
@@ -23,7 +23,7 @@ const VIEW = { nav: 0, old: new Map(), run: new Set(), wait: 0, dirty: false, ma
 async function apiKeep(path) {                    // 现取一份并存下
   const t = Date.now(), r = await fetch(path), text = await r.text();
   let j; try { j = JSON.parse(text); } catch { j = {}; }
-  if (!r.ok) throw apiErr(j.error || r.status, r.status);
+  if (!r.ok) throw apiErr(j.error || r.status, r.status, j.offline);
   return { data: j, changed: HUB_CACHE.put(path, text, t) };
 }
 async function apiView(path, auto = true) {       // 页面主要内容用它取；auto = false：有新的也不自动重画（正在看的文件、视频）
@@ -71,11 +71,11 @@ function viewRetry() {                             // 外壳：连上 Mac 后叫
 function viewBar() {                               // 底部一条：这是几点的内容、在等什么
   if (!window.HUB_CACHE) return;
   let el = $("#oldbar");
-  const ts = [...VIEW.old.values()].map(o => o.t);
-  if (!ts.length && !VIEW.dirty && !VIEW.wait) { if (el) el.remove(); return; }
-  if (!el) { el = document.createElement("button"); el.id = "oldbar"; el.onclick = () => viewFreshen(true); document.body.appendChild(el); }
-  el.classList.toggle("new", VIEW.dirty);
-  el.textContent = VIEW.dirty ? "有新内容，点这里更新" : ts.length ? `${viewWhen(Math.min(...ts))} 的内容 · ${HUB_CACHE.state()}` : HUB_CACHE.state("加载中");
+  const ts = [...VIEW.old.values()].map(o => o.t), bad = HUB_CACHE.alert();
+  if (!ts.length && !VIEW.dirty && !VIEW.wait && !bad) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement("button"); el.id = "oldbar"; el.onclick = () => { if (!HUB_CACHE.tap()) viewFreshen(true); }; document.body.appendChild(el); }
+  el.classList.toggle("new", VIEW.dirty && !bad); el.classList.toggle("bad", !!bad);
+  el.textContent = bad && !ts.length ? bad : VIEW.dirty && !bad ? "有新内容，点这里更新" : ts.length ? `${viewWhen(Math.min(...ts))} 的内容 · ${HUB_CACHE.state()}` : HUB_CACHE.state("加载中");
 }
 function viewWhen(t) { const iso = new Date(t).toISOString(); return dayKey(iso) === dayKey(new Date().toISOString()) ? fmt(iso, false) : fmt(iso).slice(5); }
 ["pointerdown", "touchmove", "wheel", "keydown"].forEach(k => document.addEventListener(k, () => { VIEW.touch = Date.now(); }, { passive: true, capture: true }));
@@ -503,7 +503,7 @@ async function route(restore) {
       await HUB_CACHE.clear(); VIEW.old.clear(); OV = null; return route(restore);
     }
     VIEW.fail = e.status >= 500;                   // 没连上：连上后自动再来一次
-    $("#main").innerHTML = `<div class="empty">出错了：${esc(e.message)}</div>`;
+    $("#main").innerHTML = `<div class="empty">${e.offline ? `${esc(e.message)}，这一页这台设备上没有存过。连上后自动打开。` : `出错了：${esc(e.message)}`}</div>`;
   }
 }
 async function renderRoute(path, params) {

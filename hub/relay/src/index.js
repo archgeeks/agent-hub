@@ -8,6 +8,7 @@ import { DurableObject } from "cloudflare:workers";
 import * as WP from "./webpush.js";
 
 const te = new TextEncoder(), td = new TextDecoder();
+const MAC_STALE = 45e3;           // Mac 这么久没有任何动静就当失联
 function frame(head, payload) {
   const h = te.encode(JSON.stringify(head)), p = payload ? new Uint8Array(payload) : new Uint8Array(0);
   const out = new Uint8Array(2 + h.length + p.length);
@@ -50,6 +51,7 @@ export class Hub extends DurableObject {
     if (url.pathname === "/ws/mac") {
       const tok = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/, "");
       if (!tok || !this.env.MAC_TOKEN_HASH || (await sha256hex(tok)) !== this.env.MAC_TOKEN_HASH) return new Response("forbidden", { status: 403 });
+      await this.ctx.storage.delete("macLeft");
       for (const ws of this.ctx.getWebSockets("mac")) { try { ws.close(4000, "replaced"); } catch {} }
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["mac"]);
@@ -75,8 +77,8 @@ export class Hub extends DurableObject {
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["dev:" + d]);
       server.serializeAttachment({ role: "dev", d, p, id: crypto.randomUUID(), at: Date.now() });
-      const mac = this.mac();
-      server.send(frame({ ctl: mac ? "mac-online" : "mac-offline", colo }));
+      const mac = await this.liveMac();
+      server.send(frame(mac ? { ctl: "mac-online", colo } : { ctl: "mac-offline", colo, since: await this.ctx.storage.get("macLeft") }));
       if (mac) { try { mac.send(frame({ ctl: "dev-online", d })); } catch {} }
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -92,6 +94,25 @@ export class Hub extends DurableObject {
     let best = null, at = -1;
     for (const w of this.open("mac")) { const a = w.deserializeAttachment() || {}; if ((a.at || 0) > at) { best = w; at = a.at || 0; } }
     return best;
+  }
+  /* Mac 睡着、换网时，它的连接常常半开着：中继以为它还在，设备发来的请求没人接。Mac 每 15 秒（旧版 25 秒）一次心跳，
+     由自动回复处理、不唤醒这里，但能查到最后一次的时间；设备连上、发消息时顺便看一眼，太久没动静就关掉它、告诉设备。
+     不用定时器，没人用的时候不额外唤醒。 */
+  macSeen(w) {
+    const t = this.ctx.getWebSocketAutoResponseTimestamp(w);            // 第一次心跳之前是 null → 用连上的时间
+    return Math.max(t ? t.getTime() : 0, (w.deserializeAttachment() || {}).at || 0, this.macRx || 0);
+  }
+  async liveMac() {
+    const w = this.mac(); if (!w) return null;
+    const seen = this.macSeen(w); if (Date.now() - seen < MAC_STALE) return w;
+    try { w.close(4001, "stale"); } catch {}
+    await this.macGone(seen);
+    return null;
+  }
+  async macGone(since) {                       // 记下离开的时间（休眠会丢内存，所以存着）；重复的通知不改时间
+    const left = await this.ctx.storage.get("macLeft") || since;
+    await this.ctx.storage.put("macLeft", left);
+    if (!this.mac()) this.toDevs({ ctl: "mac-offline", since: left });       // 存的时候新连接可能已经上来了
   }
   onlineDevs() {
     return [...new Set(this.open().map(w => w.deserializeAttachment()).filter(a => a && a.role === "dev").map(a => a.d))];
@@ -140,6 +161,7 @@ export class Hub extends DurableObject {
     let head, payload;
     try { [head, payload] = parse(msg); } catch { return; }
     if (a.role === "mac") {
+      this.macRx = Date.now();                  // 正发大块内容时心跳会排队：有消息来就算在
       if (head.ctl === "pair-offer") {
         if (!/^[0-9a-f]{16}$/.test(head.d || "") || !/^[0-9a-f]{64}$/.test(head.th || "")) return;
         const exp = Math.min(Number(head.exp) || 0, Date.now() + 15 * 60e3);
@@ -172,8 +194,8 @@ export class Hub extends DurableObject {
         } else return ws.send(frame({ ctl: "push-ok", on: false, error: "推送地址不认识" }));
         return this.pushDevsToMac();
       }
-      const mac = this.mac();
-      if (!mac) return ws.send(frame({ ctl: "mac-offline" }));
+      const mac = await this.liveMac();
+      if (!mac) { try { ws.send(frame({ ctl: "mac-offline", since: await this.ctx.storage.get("macLeft") })); } catch {} return; }
       try { mac.send(frame({ from: a.d }, payload)); } catch {}
     }
   }
@@ -181,7 +203,7 @@ export class Hub extends DurableObject {
   async webSocketClose(ws, code, reason) {
     const a = ws.deserializeAttachment() || {};
     try { ws.close(code, reason); } catch {}
-    if (a.role === "mac" && !this.open("mac", a.id).length) this.toDevs({ ctl: "mac-offline" });
+    if (a.role === "mac" && !this.open("mac", a.id).length) await this.macGone(Date.now());
     if (a.role === "dev" && !this.open("dev:" + a.d, a.id).length) {      // 这台设备还有别的连接（重连上来的新连接）就不算下线
       const m = this.mac();
       if (m) { try { m.send(frame({ ctl: "dev-offline", d: a.d })); } catch {} }

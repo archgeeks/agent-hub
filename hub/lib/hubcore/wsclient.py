@@ -6,6 +6,7 @@ import socket
 import ssl
 import struct
 import threading
+import time
 from urllib.parse import urlparse
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -28,9 +29,16 @@ class WS:
         secure = u.scheme in ("wss", "https")
         port = u.port or (443 if secure else 80)
         sock = socket.create_connection((u.hostname, port), timeout=timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)          # 终端按键这类小消息马上发，不攒
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPALIVE", getattr(socket, "TCP_KEEPIDLE", 0x10)), 20)
+        except OSError:
+            pass                                    # 只是辅助手段，系统不支持就算了
         if secure:
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
         self.sock, self.buf, self.wlock = sock, bytearray(), threading.Lock()
+        self.tx_at = 0                              # 大块内容最近一次还在往外走的时间
         key = base64.b64encode(os.urandom(16)).decode()
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
         host = u.hostname + (f":{u.port}" if u.port else "")
@@ -61,7 +69,13 @@ class WS:
 
     def _exact(self, n):
         while len(self.buf) < n:
-            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            try:
+                chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            except socket.timeout:
+                t = self.sock.gettimeout()
+                if t and time.time() - self.tx_at < t:      # 正在发大块内容、还在走：对方的 pong 排在后面，不算断
+                    continue
+                raise
             if not chunk:
                 raise Closed("连接断了")
             self.buf += chunk
@@ -82,8 +96,20 @@ class WS:
         else:
             head = bytes([0x80 | op, 0x80 | 127]) + struct.pack(">Q", n)
         mask = os.urandom(4)
+        out = memoryview(head + mask + _mask(bytes(data), mask))
         with self.wlock:
-            self.sock.sendall(head + mask + _mask(bytes(data), mask))
+            try:
+                if len(out) <= 65536:
+                    return self.sock.sendall(out)
+                for o in range(0, len(out), 65536):
+                    self.sock.sendall(out[o:o + 65536])
+                    self.tx_at = time.time()
+            except OSError:                         # 一帧只发出去一半，后面的全会错位：这条连接不能再用，断开让读线程去重连
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except (OSError, ValueError):
+                    pass
+                raise
 
     def recv(self):
         """返回 (opcode, 内容)：1 文本、2 二进制。对方关闭抛 Closed。"""
