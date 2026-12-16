@@ -169,7 +169,7 @@ async function npAttach(cwd, before) {
     await new Promise(r => setTimeout(r, 1500));
     let data; try { data = await api("/api/live"); } catch { continue; }
     const a = (data.agents || []).find(x => x.remote && x.cwd === cwd && !before.has(x.pid));
-    if (a) { LIVE.data = data; if (window.rcOpen) window.rcOpen(a.pid); return; }
+    if (a) { LIVE.data = data; LIVE.stale = 0; if (window.rcOpen) window.rcOpen(a.pid); return; }
   }
   toast("Mac 上的会话还没出现：稍后在首页在线面板里点它");
 }

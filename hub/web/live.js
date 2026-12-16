@@ -1,6 +1,6 @@
 "use strict";
 /* 在线 agent：首页顶部一条，按「等你 > 完成 > 干活 > 空闲」排；点卡片跳到那个终端标签。 */
-const LIVE = { data: null, skew: 0, timer: null, ticker: null, busy: false };
+const LIVE = { stale: 0, want: null, data: null, skew: 0, timer: null, ticker: null, busy: false };
 const LV_NAME = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
 const LV_STATE = { waiting: "等你确认", done: "完成 · 未看", working: "干活中", idle: "空闲" };
 
@@ -73,6 +73,7 @@ const LV_TRASH = '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" st
 function liveClose(pid, after) {
   const e = LIVE.data && LIVE.data.agents.find(x => x.pid === +pid);
   if (!e) return toast("这个 agent 已经不在了");
+  if (LIVE.stale) return toast("还没连上 Mac，连上后再关");
   if (document.querySelector(".np-mask.lc-confirm")) return;          // 已经弹着一个了：不叠
   const where = e.project || (e.cwd || "").split("/").filter(Boolean).pop() || "";
   const d = npModal("关闭会话", `
@@ -110,7 +111,7 @@ function lvToggles(s, phone) {
 
 /* 结构没变（同样的卡片、状态、标签）就只改时间文字和环，不整块重画：不吞点击、不打断悬停 */
 function lvSig(d) {
-  return JSON.stringify([d.settings, d.phone_ready, d.agents.map(e => [e.pid, e.state, e.guess, e.title, e.project, e.project_id, e.tool, e.watching, e.precise, e.ctx, e.jumpable, e.key, e.remote, e.bg])]);
+  return JSON.stringify([LIVE.stale, d.settings, d.phone_ready, d.agents.map(e => [e.pid, e.state, e.guess, e.title, e.project, e.project_id, e.tool, e.watching, e.precise, e.ctx, e.jumpable, e.key, e.remote, e.bg])]);
 }
 function liveTick() {
   const box = document.getElementById("live"), d = LIVE.data;
@@ -135,7 +136,8 @@ function liveRender() {
   const sum = ["waiting", "done", "working", "idle"].filter(k => n(k))
     .map(k => `<span class="sm s-${k}"><i class="led"></i>${{ waiting: "等你", done: "完成", working: "干活", idle: "空闲" }[k]} ${n(k)}</span>`).join("");
   const focused = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.pid : null;
-  box.innerHTML = `<div class="live-h"><h2>在线 agent</h2>${sum ? `<span class="sums">${sum}</span>` : ""}<span class="spacer"></span><span class="tgs">${lvToggles(d.settings, d.phone_ready)}</span></div>
+  box.classList.toggle("stale", !!LIVE.stale);
+  box.innerHTML = `<div class="live-h"><h2>在线 agent</h2>${LIVE.stale ? `<span class="sub">${viewWhen(LIVE.stale)} 的状态</span>` : ""}${sum ? `<span class="sums">${sum}</span>` : ""}<span class="spacer"></span><span class="tgs">${lvToggles(d.settings, d.phone_ready)}</span></div>
     ${list.length ? `<div class="lgrid">${list.map(e => lvCard(e, now)).join("")}</div>`
       : `<div class="lempty">现在没有开着的 agent。在 Terminal 里开 Claude / Codex / Antigravity（claude / codex / agy），几秒内会出现在这里。</div>`}`;
   if (focused) { const el = box.querySelector(`.lc[data-pid="${focused}"]`); if (el) el.focus(); }
@@ -254,9 +256,17 @@ async function liveFetch() {
   if (LIVE.busy) return;
   LIVE.busy = true;
   try {
-    const d = await api("/api/live");
+    if (!LIVE.data && window.HUB_CACHE) {          // 远程刚打开：先摆上次的卡片（标灰），连上马上换成现在的
+      const h = await HUB_CACHE.get("/api/live");
+      if (h) { LIVE.stale = h.t; LIVE.data = h.data; LIVE.skew = h.data.now - Date.now() / 1000; liveRender(); usageFill(); }
+    }
+    const d = window.HUB_CACHE ? (await apiKeep("/api/live")).data : await api("/api/live");
     LIVE.skew = d.now - Date.now() / 1000;
-    LIVE.data = d;
+    LIVE.data = d; LIVE.stale = 0;
+    if (LIVE.want) {                               // 没连上时点的卡片：现在还在、还是同一个会话才打开
+      const w = LIVE.want, a = d.agents.find(x => x.pid === w.pid && x.agent === w.agent && x.key === w.key); LIVE.want = null;
+      if (Date.now() - w.at < 60000) { if (a && a.remote) rcOpen(a.pid); else toast("那个终端已经关了，或换了会话"); }
+    }
     liveRender(); liveBadge(); flowBadge(d.flow); usageFill(); rcHead(); rcFromHash();
   } catch (e) { /* 服务重启中，下一轮再试 */ }
   LIVE.busy = false;
@@ -268,6 +278,11 @@ function liveSchedule() {
   if (document.hidden) return;
   const home = !!document.getElementById("live");
   LIVE.timer = setTimeout(async () => { await liveFetch(); liveSchedule(); }, home ? 3000 : 10000);
+}
+/* 卡片还是旧的：记下点了哪个，连上、确认它还在再打开 */
+function liveWait(pid) {
+  const a = LIVE.data && LIVE.data.agents.find(x => x.pid === +pid); if (!a) return;
+  LIVE.want = { pid: a.pid, agent: a.agent, key: a.key, at: Date.now() }; toast("还没连上 Mac，连上就打开");
 }
 function liveMount() {
   liveBind();
@@ -284,7 +299,7 @@ function rcHead() {}
 /* 直达链接 #/…?rc=<pid>：打开那个终端（手机推送点开就用它） */
 function rcFromHash() {
   const m = location.hash.match(/[?&]rc=(\d+)/);
-  if (!m || !LIVE.data) return;
+  if (!m || !LIVE.data || LIVE.stale) return;
   history.replaceState(null, "", location.hash.replace(/([?&])rc=\d+&?/, "$1").replace(/[?&]$/, "") || "#/");
   const e = LIVE.data.agents.find(x => x.pid === +m[1]);
   if (e && e.remote) rcOpen(e.pid); else toast("这个终端已经关了，或不是经 hub run 启动的");

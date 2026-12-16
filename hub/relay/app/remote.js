@@ -25,7 +25,7 @@ function savePair(link) {
   const m = String(link).match(/#pair=([0-9a-f]{16})\.([\w-]{20,})\.([\w-]{40,})\.([\w-]{16,})/);
   if (!m) return false;
   localStorage.setItem(STORE, JSON.stringify({ d: m[1], k: m[2], s: m[3], salt: m[4], name: creds()?.name || defaultName(), at: Date.now() }));
-  idb.del("ks"); idb.del("push");               // 新配对 = 新的半把钥匙：推送钥匙连上中继时重算
+  idb.del("ks"); idb.del("push"); keepWipe();   // 新配对 = 新的半把钥匙：推送钥匙连上中继时重算
   return true;
 }
 const idb = {
@@ -35,6 +35,56 @@ const idb = {
   get(k) { return this.run("readonly", s => s.get(k)); },
   put(k, v) { return this.run("readwrite", s => s.put(v, k)); },
   del(k) { return this.run("readwrite", s => s.delete(k)); },
+};
+
+/* ---------- 上次的内容（2026-12-16 用户定）：打开先显示它，再取新的 ----------
+   只存列表类：总览、在线卡片、项目页、成果信息、最近交付；不存会话全文、搜索结果、文件、终端画面。
+   用会话钥匙推出的另一把钥匙加密后放 IndexedDB：没登录（钥匙作废）就解不开，也不显示。锁定、撤销、登录过期、重新配对时整个清掉；
+   自己超过 3 天（和会话钥匙「3 天没用作废」一致）也清掉——设备连不上网、收不到「已撤销」时，最多只能看到 3 天内存下的。 */
+const KEEP_MS = 3 * 864e5, KEEP_MAX = 60, KEEP_SIZE = 2e6;
+const KEEP_OK = /^\/api\/(overview|files|live|recent(\?[\w=&]*)?|project\/[^/?]+|item\/[^/?]+\/[^/?]+)$/;
+const K = { box: null, d: null, mem: new Map(), wrote: 0 };          // mem：路径 → {t 取的时间, got 到手时间, text, disk 落盘时间}
+const keepRange = () => IDBKeyRange.bound("c:", "c:\uffff");
+async function keepOpen(ks) {
+  const r = new Uint8Array(await crypto.subtle.sign("HMAC", ks.mac, te.encode("hub-cache"))), keys = await deriveKeys(r); r.fill(0);
+  K.mem.clear(); K.d = creds().d; K.box = boxFromKeys(keys);
+}
+async function keepWipe() { K.box = null; K.mem.clear(); await idb.run("readwrite", s => s.delete(keepRange())).catch(() => {}); }
+async function keepPrune() {                     // 过期的、太多的（先删最旧的）
+  const [ks, vs] = await Promise.all([idb.run("readonly", s => s.getAllKeys(keepRange())), idb.run("readonly", s => s.getAll(keepRange()))]);
+  const a = ks.map((k, i) => ({ k, t: vs[i].t })).sort((x, y) => y.t - x.t), now = Date.now();
+  for (const [i, x] of a.entries()) if (i >= KEEP_MAX || !(now - x.t < KEEP_MS) || x.t > now + 6e5) await idb.del(x.k);
+}
+window.HUB_CACHE = {
+  async get(path) {
+    if (!K.box || !KEEP_OK.test(path)) return null;
+    let m = K.mem.get(path);
+    if (!m) {
+      const box = K.box;
+      try {
+        const v = await idb.get("c:" + path); if (!v) return null;
+        m = { t: v.t, got: 0, disk: v.t, text: td.decode(await box.open(`cache:${K.d}:${v.t}:${path}`, v.env)) };
+      } catch { idb.del("c:" + path).catch(() => {}); return null; }         // 解不开：换过钥匙的旧东西
+      if (K.box !== box) return null;
+      if (K.mem.has(path)) m = K.mem.get(path); else K.mem.set(path, m);
+    }
+    if (m.t < K.wrote || Date.now() - m.t > KEEP_MS) return null;            // 刚改过东西：存的不算数
+    try { return { t: m.t, fresh: Date.now() - m.got < 4000, data: JSON.parse(m.text) }; } catch { return null; }
+  },
+  put(path, text, t) {                           // 返回：和上次的不一样吗
+    const old = K.mem.get(path), box = K.box, plain = s => path === "/api/overview" ? s.replace(/"last_scan": ?\{[^{}]*(\{[^{}]*\}[^{}]*)*\}/, "") : s;
+    const changed = !old || plain(old.text) !== plain(text);
+    if (!box || !KEEP_OK.test(path) || text.length > KEEP_SIZE) return changed;
+    const m = { t, got: Date.now(), disk: old ? old.disk : 0, text }; K.mem.set(path, m);
+    if (path === "/api/live" && Date.now() - m.disk < 30000) return changed;       // 在线卡片 3 秒一次，半分钟落一次盘
+    m.disk = Date.now();
+    box.seal(`cache:${K.d}:${t}:${path}`, te.encode(text)).then(env => { if (K.box === box) return idb.put("c:" + path, { t, env }); }).catch(() => {});
+    return changed;
+  },
+  drop(path) { K.mem.delete(path); idb.del("c:" + path).catch(() => {}); },
+  wrote() { K.wrote = Date.now(); },
+  async clear() { K.mem.clear(); await idb.run("readwrite", s => s.delete(keepRange())).catch(() => {}); },
+  state(busy = "正在更新") { return C.sn ? busy + "…" : C.macOnline ? "正在连 Mac…" : C.macOff ? "Mac 不在线" : "正在连接…"; },
 };
 
 /* ---------- 门（配对、密码、连接状态）：没登录好之前中台界面不出来 ---------- */
@@ -105,15 +155,24 @@ function showPassword(msg) {
   };
   g.querySelector("#gforget").onclick = ev => { ev.preventDefault(); if (confirm("清除这台设备的配对？要重新扫码才能再用。")) forget("已清除配对"); };
 }
-function forget(msg) {
-  pushOff(true).catch(() => {});
-  localStorage.removeItem(STORE); idb.del("ks"); C.box = null; if (C.ws) C.ws.close(); showPair(msg);
+async function forget(msg) {
+  const off = pushOff(true).catch(() => {});
+  localStorage.removeItem(STORE); idb.del("ks"); C.box = null; if (C.ws) C.ws.close();
+  if (C.term) { try { C.term.close(); } catch {} }            // 关终端会把没发的字存下，所以先关再清
+  for (const k of Object.keys(localStorage)) if (/^hub\.(term\.|quick\.draft)/.test(k)) localStorage.removeItem(k);      // 没发的、发过的终端文字，随手问草稿
+  const wiped = [keepWipe(), ...["hub-cov", "hub-pdf"].map(n => caches.delete(n).catch(() => {}))];      // 存着的内容、封面、PDF 页图一起清
+  if (!C.loaded) return showPair(msg);
+  document.body.classList.add("gated"); showWait(msg);
+  await Promise.race([Promise.all([off, ...wiped]), new Promise(r => setTimeout(r, 3000))]);
+  relogin(msg);
 }
+/* 已经进了中台又被踢出来（撤销、过期）：整页重来，页面上、内存里都不留内容 */
+function relogin(msg) { sessionStorage.setItem("hub.msg", msg); location.reload(); }
 function showWait(msg) { if (document.body.classList.contains("gated")) gate(`<p class="gwait">${escH(msg)}</p>`); }
 
 /* ---------- 连接诊断（2026-12-14）：本机事件环，只记类别、时长、大小，不记路径和内容 ---------- */
 const DIAG_KEY = "hub.diag", DIAG_MAX = 3000, DIAG_DAYS = 7, T0 = Date.now();
-const DG = { ev: null, dirty: false, timer: null, downAt: null, macOffAt: null, wsAt: 0, colo: null, term: new Map() };
+const DG = { ev: null, dirty: false, timer: null, downAt: null, macOffAt: null, wsAt: 0, colo: null, term: new Map(), poll: null };
 function dgLoad() { if (!DG.ev) { try { DG.ev = JSON.parse(localStorage.getItem(DIAG_KEY)) || []; } catch { DG.ev = []; } } return DG.ev; }
 function dgFlush() {
   clearTimeout(DG.timer); DG.timer = null; if (!DG.dirty) return; DG.dirty = false;
@@ -124,7 +183,16 @@ function diag(k, o) {
   dgLoad().push({ t: Date.now(), k, ...o }); DG.dirty = true;
   if (!DG.timer) DG.timer = setTimeout(dgFlush, 2000);
 }
-addEventListener("pagehide", dgFlush);
+/* 定时轮询（在线列表、传送门状态）几秒一次，逐条记会把真正的操作挤掉（2026-12-16：3000 条里 2600 多条是它）→ 每 10 分钟合成一条 */
+function dgPoll(ms, ok) {
+  const p = DG.poll ||= { at: Date.now(), ms: [], fail: 0 }; p.ms.push(ms); if (!ok) p.fail++;
+  if (Date.now() - p.at > 600e3) dgPollFlush();
+}
+function dgPollFlush() {
+  const p = DG.poll; DG.poll = null;
+  if (p && p.ms.length) diag("poll", { n: p.ms.length, p50: pct(p.ms, .5), p90: pct(p.ms, .9), max: Math.max(...p.ms), fail: p.fail });
+}
+addEventListener("pagehide", () => { dgPollFlush(); dgFlush(); });
 function dgDown(why) { if (DG.downAt == null) DG.downAt = Date.now(); diag("drop", { why: String(why).slice(0, 40), lived: DG.wsAt ? Date.now() - DG.wsAt : null }); }
 function dgReady(src) {
   const since = DG.downAt != null ? DG.downAt : (src === "boot" ? T0 : null);
@@ -140,26 +208,35 @@ function reqCat(path, ct) {
 }
 function dgReq(p, status, bytes, ct) {
   if (!p.at) return;
+  if (p.req && p.req.m === "GET" && /^\/api\/(live|portal)$/.test(p.req.p.split("?")[0])) { dgPoll(Date.now() - p.at, status >= 200 && status < 400); p.at = 0; return; }
   diag("req", { c: reqCat(p.req ? p.req.p : "", ct), ms: Date.now() - p.at, b: bytes || 0, s: status, ...(p.first ? { first: p.first - p.at } : {}) });
   p.at = 0;
 }
-const pct = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return Math.round(s[Math.min(s.length - 1, Math.floor(q * s.length))]); };
+const pct = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return Math.round(s[Math.max(0, Math.ceil(q * s.length) - 1)]); };
 function dgSummary(from, to) {
   const ev = dgLoad().filter(e => e.t >= from && e.t <= (to || Infinity));
   const rec = ev.filter(e => e.k === "ready" && e.src !== "boot" && e.ms != null).map(e => e.ms);
   const off = ev.filter(e => e.k === "mac-on" && e.ms != null).map(e => e.ms);
   const ops = {};
   for (const e of ev) if (e.k === "req") (ops[e.c] ||= []).push(e);
-  const opSum = Object.fromEntries(Object.entries(ops).map(([c, a]) => { const ms = a.map(e => e.ms); return [c, { n: a.length, p50: pct(ms, .5), p90: pct(ms, .9), fail: a.filter(e => !(e.s >= 200 && e.s < 400)).length }]; }));
+  const opSum = Object.fromEntries(Object.entries(ops).map(([c, a]) => { const ms = a.map(e => e.ms); return [c, { n: a.length, p50: pct(ms, .5), p90: pct(ms, .9), max: Math.max(...ms), kb: Math.round(pct(a.map(e => e.b || 0), .5) / 102.4) / 10, fail: a.filter(e => !(e.s >= 200 && e.s < 400)).length }]; }));
+  const why = {}; for (const e of ev) if (e.k === "drop") why[e.why] = (why[e.why] || 0) + 1;
+  const po = ev.filter(e => e.k === "poll"), boots = ev.filter(e => e.k === "usable").map(e => e.ms), shown = ev.filter(e => e.k === "shown").map(e => e.ms);
   return {
-    events: ev.length, drops: ev.filter(e => e.k === "drop").length,
+    events: ev.length, drops: ev.filter(e => e.k === "drop").length, why,
+    open: { n: boots.length, p50: pct(boots, .5), p90: pct(boots, .9) },                         // 打开到能用
+    shown: { n: shown.length, p50: pct(shown, .5), p90: pct(shown, .9) },                       // 打开到看见上次的内容
+    poll: { n: po.reduce((a, e) => a + e.n, 0), p50: pct(po.map(e => e.p50), .5), p90: pct(po.map(e => e.p90), .5), max: po.length ? Math.max(...po.map(e => e.max)) : null, fail: po.reduce((a, e) => a + e.fail, 0) },
     recover: { n: rec.length, p50: pct(rec, .5), p90: pct(rec, .9), max: rec.length ? Math.max(...rec) : null },
     rehello: ev.filter(e => e.k === "rehello").length,
     macOff: { n: ev.filter(e => e.k === "mac-off").length, totalMs: off.reduce((a, x) => a + x, 0) },
+    term: { sent: ev.filter(e => e.k === "term-send").length, acked: (ops.term || []).length,      // 发出 − 有回执 = 回执丢了的
+      over10s: (ops.term || []).filter(e => e.ms > 1e4).length, over15s: (ops.term || []).filter(e => e.ms > 15e3).length, max: ops.term ? Math.max(...ops.term.map(e => e.ms)) : null },
     ops: opSum, colo: [...new Set(ev.filter(e => e.k === "colo").map(e => e.v))], net: [...new Set(ev.filter(e => e.net).map(e => e.net))],
   };
 }
 function dgReport() {
+  dgPollFlush();
   const now = Date.now(), ev = dgLoad(), marks = ev.filter(e => e.k === "mark");
   const segs = marks.map((m, i) => ({ mark: m.name, from: new Date(m.t).toISOString(), to: marks[i + 1] ? new Date(marks[i + 1].t).toISOString() : null, ...dgSummary(m.t, marks[i + 1] ? marks[i + 1].t : now) }));
   return { generated: new Date(now).toISOString(), device: creds()?.name || "", ua: navigator.userAgent.slice(0, 120), standalone: STANDALONE,
@@ -172,9 +249,13 @@ function diagPanel() {
   const fmt = ms => ms == null ? "—" : ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 1e4 ? 1 : 0) + " 秒";
   const block = (title, x) => `<p class="rd-h">${title}</p>断线 ${x.drops} 次 · 恢复 p50 ${fmt(x.recover.p50)} / p90 ${fmt(x.recover.p90)} / 最长 ${fmt(x.recover.max)}<br>
     Mac 离线 ${x.macOff.n} 次，共 ${fmt(x.macOff.totalMs)} · 重新握手 ${x.rehello} 次<br>` +
+    (x.shown.n ? `打开到看见上次的内容 ${x.shown.n} 次 p50 ${fmt(x.shown.p50)} / p90 ${fmt(x.shown.p90)}<br>` : "") +
+    (x.open.n ? `打开到能用 ${x.open.n} 次 p50 ${fmt(x.open.p50)} / p90 ${fmt(x.open.p90)}<br>` : "") +
+    (x.poll.n ? `后台刷新 ${x.poll.n} 次 p50 ${fmt(x.poll.p50)} / p90 ${fmt(x.poll.p90)}<br>` : "") +
     (Object.entries(x.ops).map(([c, o]) => `${{ list: "列表", session: "会话", image: "图片", file: "文件", term: "终端文字", other: "其他" }[c] || c} ${o.n} 次 p50 ${fmt(o.p50)} / p90 ${fmt(o.p90)}${o.fail ? `，失败 ${o.fail}` : ""}`).join("<br>") || "还没有操作记录") +
     (x.colo.length ? `<br>节点 ${escH(x.colo.join(" "))}` : "");
   const draw = () => {
+    dgPollFlush();
     const now = Date.now();
     m.innerHTML = `<div class="rm-st">连接诊断 · 只记类别、时长和大小</div><div class="rs-b rdiag">
       ${block("最近 2 小时", dgSummary(now - 2 * 3600e3))}${block("最近 24 小时", dgSummary(now - 864e5))}${block("全部（最多 7 天）", dgSummary(0))}</div>
@@ -198,7 +279,9 @@ function diagPanel() {
 // 页面编号：中继据此关掉这个页面半开着的旧连接；Mac 据此替换这个页面自己的旧会话（2026-12-14）
 const PAGE = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
 const C = { ws: null, box: null, login: null, sn: null, dn: null, seq: 0, inSeq: 0, mac: null, macOnline: false,
-  backoff: 1000, timer: null, hb: null, rid: 0, pending: new Map(), waiters: [], loaded: false, term: null };
+  backoff: 1000, timer: null, hb: null, rid: 0, pending: new Map(), waiters: [], loaded: false, term: null,
+  macOff: false, usable: false, entering: null,      // 中继明说 Mac 不在线；连上过、脚本也装好了；正在装脚本
+  epoch: null };                        // Mac 这次启动的编号；Mac 会按编号去重文字时才有（旧 Mac 没有 → 不自动补发）
 
 function connect() {
   const c = creds();
@@ -280,8 +363,9 @@ async function hello() {
 }
 async function send(head, body) {
   if (!C.sn) return false;
-  if (head.t === "text" && head.tid) DG.term.set(String(head.tid), Date.now());
-  return wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ ...head, sn: C.sn, seq: ++C.seq }, body)));
+  const ok = wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ ...head, sn: C.sn, seq: ++C.seq }, body)));
+  if (ok && head.t === "text" && head.tid) { DG.term.set(String(head.tid), Date.now()); diag("term-send", {}); }
+  return ok;
 }
 
 async function onFrame(u) {
@@ -289,12 +373,12 @@ async function onFrame(u) {
   if (head.colo && head.colo !== DG.colo) { DG.colo = head.colo; diag("colo", { v: String(head.colo).slice(0, 8) }); }
   if (head.ctl === "mac-online") {
     if (DG.macOffAt != null) { diag("mac-on", { ms: Date.now() - DG.macOffAt }); DG.macOffAt = null; }
-    C.macOnline = true; status();
+    C.macOnline = true; C.macOff = false; status();
     if (C.login) return sendLogin();
     if (C.box) { showWait("正在连 Mac…"); return hello(); }
     return;
   }
-  if (head.ctl === "mac-offline") { if (DG.macOffAt == null) { DG.macOffAt = Date.now(); diag("mac-off", {}); } C.macOnline = false; C.sn = null; status(); return showWait("Mac 不在线（睡了或没联网）。它回来会自动连上。"); }
+  if (head.ctl === "mac-offline") { if (DG.macOffAt == null) { DG.macOffAt = Date.now(); diag("mac-off", {}); } C.macOnline = false; C.macOff = true; C.sn = null; status(); return showWait("Mac 不在线（睡了或没联网）。它回来会自动连上。"); }
   if (head.ctl === "push-ok") { if (head.error) say("通知没开成：" + head.error); return pushBtn(); }
   if (head.from !== "mac" || !payload.length) return;
   const mode = String.fromCharCode(payload[0]), body = payload.subarray(1), c = creds();
@@ -307,14 +391,18 @@ async function onFrame(u) {
       if (C.box && C.sn && (!x.sn || x.sn === C.sn)) { diag("rehello", {}); dgDown("rehello"); C.resend = true; hello(); }
       return;
     }
-    if (x.t === "expired") { await idb.del("ks"); C.box = null; C.sn = null; if (!C.login) showPassword("这台设备的登录过期了（3 天没用或满 30 天），请重新输入密码"); }
+    if (x.t === "expired") {
+      await idb.del("ks"); await keepWipe(); C.box = null; C.sn = null; if (C.login) return;
+      const msg = "这台设备的登录过期了（3 天没用或满 30 天），请重新输入密码";
+      return C.loaded ? relogin(msg) : showPassword(msg);
+    }
     return;
   }
   if (mode === "P" && C.login) {
     let h; try { [h] = unpack(await C.login.box.open("m2d:" + c.d, body)); } catch { return; }
     if (h.t !== "login" || h.dn !== C.login.dn) return;
     const raw = unb64u(h.ks), keys = await deriveKeys(raw); raw.fill(0);
-    await idb.put("ks", keys);
+    await keepWipe(); await idb.put("ks", keys); await keepOpen(keys);
     C.box = boxFromKeys(keys); C.login = null; clearTimeout(C.loginTimer);
     showWait("正在连 Mac…"); return hello();
   }
@@ -324,13 +412,17 @@ async function onFrame(u) {
   if (h.dn !== C.dn || !(h.seq > C.inSeq)) return;          // 别的会话的、重放的：丢掉
   C.inSeq = h.seq;
   if (h.t === "hello") {
-    dgReady(C.resend ? "rehello" : C.loaded ? "fresh" : "boot");
-    C.sn = h.sn; C.mac = h.mac; status(); if (C.resend) { C.resend = false; resendPending(); } online(); return;
+    dgReady(C.resend ? "rehello" : C.usable ? "fresh" : "boot");
+    C.sn = h.sn; C.mac = h.mac; C.epoch = (h.caps || []).includes("tid") ? h.boot : null; status(); if (C.resend) { C.resend = false; resendPending(); } online(); return;
   }
   if (h.t === "sent" && h.tid && DG.term.has(String(h.tid))) { diag("req", { c: "term", ms: Date.now() - DG.term.get(String(h.tid)), b: 0, s: h.ok ? 200 : 500 }); DG.term.delete(String(h.tid)); }
   if (h.t === "http") return onHttp(h, b);
   if (h.t === "sent" && !h.ok && !h.tid) say("没送进去：" + (h.error || ""));   // 带 tid 的是文字：网页终端自己提示并放回输入框
   if (h.t === "error") say(h.msg || "出错了");
+  if (h.t === "sent" && h.tid && TM && !(C.term && C.term.pid === h.pid)) {      // 发完就关了终端、换了终端：回执照样记账
+    TM.settle(h); if (!h.ok) say("刚才发的那段没送到 Mac，下次打开那个终端会放回输入框");
+    return;
+  }
   if (C.term) C.term.onMessage(h, b);
 }
 
@@ -402,21 +494,26 @@ navigator.serviceWorker?.addEventListener("message", async ev => {
 /* ---------- 进中台 ---------- */
 async function online() {
   C.waiters.splice(0).forEach(f => f());
-  if (C.loaded) {                          // 重连回来：终端重新接上，在线面板马上刷新
-    if (C.term) C.term.attach();
-    try { liveFetch(); } catch {}
-    return;
-  }
-  C.loaded = true;
+  if (C.loaded) {                          // 重连回来（或刚才先显示了上次的内容）：终端重新接上，在线面板马上刷新，旧内容换成新的
+    if (C.term) { C.term.attach(); C.term.resend(); }
+    await C.entering;
+    try { liveFetch(); viewRetry(); } catch {}
+  } else await enter();
+  if (!C.usable) { C.usable = true; diag("usable", { ms: Date.now() - T0 }); }
+}
+function enter() { C.loaded = true; return C.entering = enterHub(); }
+async function enterHub() {
   ungate();
-  for (const src of HUB_SCRIPTS) {
-    await new Promise((ok, bad) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = bad; document.body.appendChild(s); });
-  }
+  let ready; window.HUB_READY = new Promise(r => { ready = r; });        // 装齐了 app.js 才开始画
+  // 同时下载、按清单顺序执行（async = false）。原来一个等一个，9 个脚本就是 9 趟往返
+  await Promise.all(HUB_SCRIPTS.map(src => new Promise((ok, bad) => {
+    const s = document.createElement("script"); s.async = false; s.src = src; s.onload = ok; s.onerror = bad; document.body.appendChild(s);
+  }))).catch(() => say("有脚本没装上，刷新一下再试"));
   // 在线面板：点卡片 / 「遥控」= 打开网页终端（远程跳不了 Mac 上的 Terminal）
   const pick = pid => { try { return LIVE.data.agents.find(x => x.pid === +pid); } catch { return null; } };   // LIVE 是 live.js 里的全局 const
-  window.liveJump = pid => { const a = pick(pid); if (a && a.remote) openTerm(a); else say("这个终端不是经 hub run 启动的，只能看状态"); };
-  window.rcOpen = pid => { const a = pick(pid); if (a) openTerm(a); };
-  addStatus(); status();
+  window.liveJump = pid => { const a = pick(pid); if (a && a.remote && LIVE.stale) return liveWait(pid); if (a && a.remote) openTerm(a); else say("这个终端不是经 hub run 启动的，只能看状态"); };
+  window.rcOpen = pid => { const a = pick(pid); if (a && LIVE.stale) return liveWait(pid); if (a) openTerm(a); };
+  addStatus(); ready(); status();
 }
 function addStatus() {
   const box = q(".scan"); if (!box || q("#rstat")) return;
@@ -433,6 +530,7 @@ function menu() {
   m = document.createElement("div"); m.id = "rmenu"; m.className = "rmenu";
   const ok = C.sn && C.macOnline;
   m.innerHTML = `<div class="rm-st"><i class="${ok ? "ok" : ""}"></i>${escH(ok ? `${C.mac || "Mac"} 在线` : C.macOnline ? "连接中…" : "Mac 不在线")} · 这台：${escH(creds()?.name || "")}</div>
+    ${NEWVER ? `<button data-a="newver"><b>立即更新</b><span>有新版本，点一下刷新页面换上（没发出去的字会留着）</span></button>` : ""}
     <button data-a="push"><b>${PUSH_ON ? "关闭通知" : "开启通知"}</b><span>${PUSH_ON ? "已开：agent 等你确认、完成时推到这台设备" : "agent 等你确认、完成时推到这台设备" + (IOS && !STANDALONE ? "（iPhone 要先添加到主屏幕、从主屏幕打开）" : "")}</span></button>
     <button data-a="theme"><b>外观：${{ auto: "跟随系统", light: "白天", dark: "夜晚" }[window.hubTheme ? hubTheme.get() : "auto"]}</b><span>点一下换：跟随系统 → 白天 → 夜晚（只改这台设备）</span></button>
     <button data-a="diag"><b>连接诊断</b><span>断线次数、恢复耗时、各类操作的耗时；可打标记分段、复制报告</span></button>
@@ -445,11 +543,12 @@ function menu() {
   m.onclick = async ev => {
     const b = ev.target.closest("button"); if (!b) return;
     m.close();
+    if (b.dataset.a === "newver") return location.reload();
     if (b.dataset.a === "push") return pushClick();
     if (b.dataset.a === "speed") return speedtest();
     if (b.dataset.a === "diag") return diagPanel();
     if (b.dataset.a === "theme") return document.getElementById("themeBtn")?.click();     // 同一个开关（theme.js），手机顶栏放不下它
-    if (confirm("锁定这台设备？下次打开要重新输远程密码。")) { await idb.del("ks"); location.reload(); }
+    if (confirm("锁定这台设备？下次打开要重新输远程密码。")) { await idb.del("ks"); await keepWipe(); location.reload(); }
   };
 }
 /* ---------- 测速（2026-12-05）：经加密通道问 Mac 要随机字节 / 送随机字节，量往返和上下行 ---------- */
@@ -483,6 +582,7 @@ async function speedtest() {
   } catch (e) { show("没测完：" + escH(e.message || String(e))); }
 }
 function status() {
+  try { viewBar(); } catch {}
   const el = q("#rstat"); if (!el) return;
   const ok = C.sn && C.macOnline;
   el.className = "rstat " + (ok ? "ok" : "bad");
@@ -560,10 +660,25 @@ async function pushOff(quiet) {
 let TM = null;
 async function openTerm(a) {
   TM ||= await import("/hub/term.js");
-  const t = await TM.openTerm(a, { ready: () => !!C.sn, send: (h, b) => send(h, b), say }, { touch: TOUCH });
+  const t = await TM.openTerm(a, { ready: () => !!C.sn, send: (h, b) => send(h, b), say, epoch: () => C.epoch }, { touch: TOUCH });
   C.term = t; t.onClose = () => { if (C.term === t) C.term = null; };
 }
 function closeTerm() { if (C.term) C.term.close(); }
+
+/* ---------- 新版本 ----------
+   外壳先用缓存，所以部署后第一次打开还是旧版；新版在后台下载齐了就接管（controllerchange）。还在门口就直接刷新；
+   已经在用就不打断，提示一句，「⋯」里多一项「立即更新」。长期开着不关的（手机主屏幕 App）回到前台时查一次，最多一小时一次。 */
+let NEWVER = false, verAt = Date.now(), hadSW = !!navigator.serviceWorker?.controller;
+navigator.serviceWorker?.addEventListener("controllerchange", () => {
+  if (!hadSW) { hadSW = true; return; }             // 第一次打开、刚被接管，不是换版
+  NEWVER = true;
+  if (!C.loaded && !C.login && !q("#gpass")?.value && !q("#glink")?.value) return location.reload();
+  say("中台有新版本：下次打开自动用上，也可以点「⋯ → 立即更新」");
+});
+function checkVer() {
+  if (NEWVER || Date.now() - verAt < 3600e3) return;
+  verAt = Date.now(); navigator.serviceWorker?.getRegistration().then(r => r && r.update()).catch(() => {});
+}
 
 /* ---------- 启动 ---------- */
 async function boot() {
@@ -577,13 +692,21 @@ async function boot() {
   sessionStorage.removeItem("hub.reload");
   const c0 = creds();
   if (c0 && !(c0.s && c0.salt)) { localStorage.removeItem(STORE); return showPair("配对方式升级了（加了远程密码），请在 Mac 上出一个新码重新配对"); }
-  if (!c0) return showPair();
+  const msg = sessionStorage.getItem("hub.msg") || undefined; sessionStorage.removeItem("hub.msg");
+  if (!c0) return showPair(msg);
   const ks = await idb.get("ks").catch(() => null);
-  if (ks && ks.aes && ks.mac) { C.box = boxFromKeys(ks); showWait("正在连 Mac…"); }
-  else showPassword();
+  if (ks && ks.aes && ks.mac) {
+    C.box = boxFromKeys(ks); connect();             // 先去连；同时有上次的内容就先进中台
+    const hit = await keepPrune().then(() => keepOpen(ks)).then(() => HUB_CACHE.get("/api/overview")).catch(() => null);
+    if (C.loaded || !C.box) return;
+    if (hit) { await enter(); diag("shown", { ms: Date.now() - T0 }); }
+    else if (!C.macOnline) showWait("正在连 Mac…");
+    return;
+  }
+  await keepWipe(); showPassword(msg);
   connect();
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) probe(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { probe(); checkVer(); } });
 addEventListener("pageshow", () => probe());
 addEventListener("online", () => probe());
 boot().catch(e => gate(`<p class="gmsg">启动出错：${escH(e.message)}</p>`));

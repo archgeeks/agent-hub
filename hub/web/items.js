@@ -209,7 +209,7 @@ async function remoteVideo(el) {
   el.innerHTML = `<div class="panel sub">加载中…</div>`;
   tick();
 }
-async function fileBase() { if (!FILES) FILES = (await api("/api/files")).base; return FILES; }
+async function fileBase() { if (!FILES) FILES = (await apiView("/api/files")).base; return FILES; }
 const furl = (pid, rel) => FILES + pid + "/" + rel.split("/").map(enc).join("/");
 const isImg = f => /\.(png|jpe?g|webp|gif|svg)$/i.test(f || "");
 
@@ -253,9 +253,11 @@ function byDay(list, one) {
 
 /* ---------- 最近交付（全局） ---------- */
 async function viewRecent() {
+  const nav = VIEW.nav;
   await fileBase();
   renderSide("recent");
-  const r = await api("/api/recent?limit=80");
+  const r = await apiView("/api/recent?limit=80");
+  if (nav !== VIEW.nav) return;
   $("#main").innerHTML = `<h1>最近交付</h1><div class="sub" style="margin-bottom:16px">agent 在终端里用 <code>hub add</code> 登记的阶段性成果，以及随手问里生成的图和文件，按交付日期排，最新的在最上面。</div>` +
     (r.length ? byDay(r, it => card(it, it.pid, true)) : `<div class="empty">还没有交付。agent 交付成果时会给出链接，点开就到这里。</div>`);
 }
@@ -390,9 +392,12 @@ function notesHtml(notes) {
 }
 
 async function viewItem(pid, iid) {
+  const nav = VIEW.nav;
   await fileBase();
-  if (typeof portalLoad === "function" && !PT) await portalLoad();      // 直接打开成果页时，传送门状态可能还没取到
-  const r = await api(`/api/item/${enc(pid)}/${enc(iid)}`);
+  let late = null;
+  if (typeof portalLoad === "function" && !PT) { late = portalLoad(); if (!window.HUB_CACHE) await late; }      // 直接打开成果页时，传送门状态可能还没取到；远程不等它，到了再补按钮
+  const r = await apiView(`/api/item/${enc(pid)}/${enc(iid)}`, false);
+  if (nav !== VIEW.nav) return;
   const it = r.item;
   renderSide(pid);
   anchorNow = null;
@@ -402,7 +407,7 @@ async function viewItem(pid, iid) {
       ${REMOTE ? (hasFile && !["folder", "gallery", "html"].includes(it.kind) ? origBtn(furl(pid, it.files[0])) : "")
         : (hasFile ? (it.kind === "folder" ? `<button class="btn" id="openf">在访达中打开</button>` : `<button class="btn" id="openf">用本机程序打开</button><button class="btn ghost" id="revealf">在访达中显示</button>`) : "")}
       ${(it.kind === "html" || it.kind === "pdf") && !REMOTE ? `<a class="btn ghost" target="_blank" href="${furl(pid, it.files[0])}">新窗口打开</a>` : ""}
-      ${hasFile && typeof portalItemBtn === "function" ? portalItemBtn() : ""}</div>
+      <span id="ptSlot">${hasFile && typeof portalItemBtn === "function" ? portalItemBtn() : ""}</span></div>
     <div class="sub">${esc(it.path || "")}${it.source && it.source !== "自动发现" ? ` · ${esc(it.source)} 交付于 ${fmt(it.created)}` : ""}</div>
     ${it.note ? `<div class="panel note-from md">${md(it.note)}</div>` : ""}
     <section class="vwrap" style="margin-top:14px">${viewer(it, pid)}</section>
@@ -427,6 +432,7 @@ async function viewItem(pid, iid) {
   $("#main").querySelectorAll(".sbtns .btn").forEach(b => b.onclick = () => post("/api/item/status", { status: b.dataset.s || null }, b.dataset.s ? "已标记：" + STATUS[b.dataset.s] : "已清除"));
   if ($("#openf")) $("#openf").onclick = () => api("/api/item/open", { pid, iid }).then(() => toast(it.kind === "folder" ? "已在访达中打开" : "已用本机程序打开")).catch(e => toast(e.message));
   if (typeof portalItemWire === "function") portalItemWire(pid, iid);
+  if (late && hasFile && !$("#toPortal")) late.then(() => { if (nav === VIEW.nav && $("#ptSlot") && !$("#toPortal")) { $("#ptSlot").innerHTML = portalItemBtn(); portalItemWire(pid, iid); } });
   if ($("#revealf")) $("#revealf").onclick = () => api("/api/item/reveal", { pid, iid }).catch(e => toast(e.message));
   $("#nsend").onclick = () => { const text = $("#ntext").value.trim(); if (!text) return toast("是空的"); post("/api/item/comment", { text, anchor: $("#anchor").value.trim() }, "已记下"); };
 }

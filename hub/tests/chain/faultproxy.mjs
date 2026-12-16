@@ -5,7 +5,7 @@
 //   /kill-frozen   把冻住的连接直接断开（相当于中继终于判定它死了）
 //   /reset         断开所有连接
 //   /rate?kbps=N   下行（目标 → 客户端）限速；0 = 不限
-//   /delay?ms=N    每块数据加延迟；0 = 不加
+//   /delay?ms=N    单向加延迟（往返 = 2N）；0 = 不加
 //   /stats         当前连接数、冻住数
 import net from "node:net";
 import http from "node:http";
@@ -20,8 +20,9 @@ function pipe(from, to, c, down) {
   let chain = Promise.resolve();
   from.on("data", buf => {
     if (c.frozen) return;                         // 静默吞掉：不转发、不关
+    const due = Date.now() + delay;               // 整体平移：连着来的几块不重复等
     chain = chain.then(async () => {
-      if (delay) await new Promise(r => setTimeout(r, delay));
+      const w = due - Date.now(); if (w > 0) await new Promise(r => setTimeout(r, w));
       if (down && kbps) await new Promise(r => setTimeout(r, buf.length * 8 / kbps));
       if (!c.frozen && !to.destroyed) to.write(buf);
     });

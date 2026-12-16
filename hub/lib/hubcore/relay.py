@@ -47,6 +47,7 @@ KS_IDLE = 3 * 86400         # 会话钥匙：这台设备连续这么久没用�
 KS_MAX = 30 * 86400         # 会话钥匙：最长有效期
 MAX_FAILS = 5               # 同一设备连续输错密码这么多次就锁死（撤销）
 SESS_MAX = 3                # 每台设备最多同时保留几个会话（多个页面 / 标签页各一个；超出淘汰最旧的）
+TID_MAX = 200               # 每台设备记住最近多少段送到过的文字编号（去重用，只在内存里）
 REHELLO_GAP = 10            # 「请重新握手」提示：同一台设备多少秒最多发一次
 SMALL = 10 * 1024 * 1024    # ≤ 这么大的文件直接传原件
 ORIG_MAX = 300 * 1024 * 1024    # 取原件的上限（浏览器里要整份解密、拼起来）
@@ -483,6 +484,8 @@ class Relay:
         self.transport = transport          # 测试时换成假的：transport(bytes) 代替 ws.send
         self.state, self.err, self.since = "off", None, None
         self.sess, self.online, self.boxes = {}, set(), {}     # sess：会话编号 → Session
+        self.tids = {}                                          # 设备 → {(pid, 文字编号)}：送到过的，重发时不再执行
+        self.boot = secrets.token_hex(6)                        # 这次启动的编号：重启后上面那份记录就没了，页面据此决定敢不敢自动补发
         self.rehello_at = {}                                    # 设备 → 上次发「请重新握手」的时间
         self.colo = None                                        # 中继告诉的 Cloudflare 节点（诊断用）
         self.push_devs, self.push_results, self.push_seq = set(), {}, 0     # 开了通知的设备；最近的发送结果
@@ -525,8 +528,9 @@ class Relay:
             raise RuntimeError("还没设置中继：先运行 hub relay setup <网址>")
         cfg["enabled"] = bool(on)
         _save(CFG, cfg)
-        if not on and self.ws:
-            self.ws.close()
+        ws = self.ws
+        if not on and ws:
+            ws.cut()
         self.wake.set()
         return self.status()
 
@@ -551,6 +555,7 @@ class Relay:
         devs.pop(d, None)
         _save(DEVS, devs)
         self._drop_sessions(d)
+        self.tids.pop(d, None)
         try:
             self._raw(frame({"ctl": "revoke", "d": d}))
         except Exception:
@@ -801,11 +806,20 @@ class Relay:
             s = self.live.screen(pid) if isinstance(pid, int) else None
             self.live.mark_seen(pid)
             self.send(sess, {"t": "screen", "pid": pid, "ok": bool(s and s.get("ok")), "text": (s or {}).get("text", "")})
+        elif t == "text" and (pid, str(head.get("tid") or "")[:40]) in self.tids.get(d, {}):
+            # 同一段又发来一次（回执丢了，页面重连后自动补发 / 用户原样再点发送）：不再执行，只补回执（2026-12-16）
+            _log(f"text dup via=relay:{name} pid={pid}")
+            self.send(sess, {"t": "sent", "pid": pid, "ok": True, "dup": True, "tid": str(head["tid"])[:40]})
         elif t in ("keys", "text"):
             res = self.live.send(pid if isinstance(pid, int) else 0, keys=head.get("keys") if t == "keys" else None,
                                  text=head.get("text") if t == "text" else None, submit=bool(head.get("submit")),
                                  via=f"relay:{name}")
             tid = head.get("tid")                              # 页面给这段文字的编号：回执带回去，页面才知道哪段送到了（2026-12-07）
+            if t == "text" and tid and res.get("ok"):          # 按设备记，不按会话：断线重连会换会话
+                seen = self.tids.setdefault(d, {})
+                seen[(pid, str(tid)[:40])] = True
+                while len(seen) > TID_MAX:
+                    seen.pop(next(iter(seen)))
             self.send(sess, {"t": "sent", "pid": pid, "ok": bool(res.get("ok")), "error": res.get("error"),
                           **({"tid": str(tid)[:40]} if tid else {})})
 
@@ -867,6 +881,7 @@ class Relay:
         rec.update(seen=now, ks_used=now)
         _save(DEVS, devs)
         self.send(sess, {"t": "hello", "sn": sess.sn, "mac": socket.gethostname().split(".")[0],
+                      "caps": ["tid"], "boot": self.boot,
                       "ks_until": min(now + KS_IDLE, (rec.get("ks_issued") or now) + KS_MAX)})
         _log(f"hello d={d} name={rec.get('name')!r} sessions={len(self.sessions(d))}")
 

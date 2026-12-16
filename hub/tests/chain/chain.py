@@ -96,27 +96,74 @@ def stop_infra():
 
 class FakeLive:
     entries, runs = [], {}
+    delay, lose, texts = 0, False, []           # 测试用：回执晚多少秒、丢回执（执行了但回执没到）、收到过的文字
 
-    def send(self, *a, **k):
+    def send(self, pid, keys=None, text=None, **k):
+        if text is not None:
+            self.texts.append(text)
+        time.sleep(self.delay)
         return {"ok": True}
 
     def mark_seen(self, pid):
         pass
 
 
+class FakeHub:
+    """假的中台接口：两个编造的项目、一个在线 agent；测试里改 names / title 就相当于 Mac 上有了新内容。"""
+    def __init__(self):
+        self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
+
+    def __call__(self, m, p, b):
+        path = p.split("?")[0]
+        self.hits.append(path)
+        if path.startswith("/api/project/") and self.slow:
+            time.sleep(self.slow)
+        j = {"ok": True, "p": p}
+        if path == "/api/overview":
+            j = {"projects": [{"id": k, "name": n, "kind": "project", "root": "/示例/" + k, "total": 1, "sessions": {"claude": 1}, "exists": True, "thumbs": [],
+                               "latest": "最近在做的事", "last_active": "2026-01-02T03:04:05Z", "items": {"delivered": 0}} for k, n in self.names.items()],
+                 "totals": {"claude": 2}, "last_scan": {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "stats": {"n": len(self.hits)}},
+                 "summaries": {"done": 0, "auto": False, "last": None}}
+        elif path == "/api/live":
+            j = {"now": time.time(), "settings": {}, "phone_ready": True, "usage": {}, "agents": [
+                {"pid": 501, "agent": "codex", "state": "working", "title": self.title, "project": "示例项目甲", "project_id": "p1", "cwd": "/示例/p1", "key": "codex:k1",
+                 "remote": True, "since": time.time() - 60, "last_reply": None, "ttl_min": 60, "jumpable": False}]}
+        elif path.startswith("/api/project/"):
+            pid = path.split("/")[-1]
+            if pid not in self.names and pid != "quick":
+                return 404, "application/json", '{"error": "没有这个项目"}'.encode()
+            j = {"project": {"id": pid, "name": self.names.get(pid, "随手问"), "kind": "project", "root": "/示例/" + pid}, "sessions": [], "items": [], "recent": [],
+                 "status": "## 当前状态\n" + self.status, "summaries_on": False, "exists": True}
+        elif path == "/api/recent":
+            j = []
+        elif path == "/api/portal":
+            j = {"installed": False}
+        return 200, "application/json", json.dumps(j, ensure_ascii=False).encode()
+
+
 class Mac:
-    """真实的 Relay（Mac 端），接口换成假的：/api/* 回 {"ok": true, "p": 路径}。"""
+    """真实的 Relay（Mac 端），接口换成假的（FakeHub）。"""
 
     def __init__(self, token):
         relay._save(relay.CFG, {"url": f"http://127.0.0.1:{P_MPROXY}", "mac_token": token, "enabled": True})
         relay._save(relay.DEVS, {})
         relay.set_password(PW)
-        self.R = relay.Relay(FakeLive(), api=lambda m, p, b: (200, "application/json", json.dumps({"ok": True, "p": p}).encode()))
+        self.hub = FakeHub()
+        self.R = relay.Relay(FakeLive(), api=self.hub)
+        send = self.R.send
+        self.R.send = lambda s, h, b=b"": None if h.get("t") == "sent" and self.R.live.lose else send(s, h, b)
         self.R.start()
         end = time.time() + 20
         while self.R.state != "online" and time.time() < end:
             time.sleep(0.1)
         assert self.R.state == "online", f"Mac 没连上中继：{self.R.err}"
+
+    def cut(self):
+        """Mac 与中继断线（约 2 秒后自己重连）。直接 close() 叫不醒正在读的线程，要 shutdown。"""
+        try:
+            self.R.ws.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def log_lines(self):
         p = Path(os.environ["HUB_HOME"]) / "logs" / "remote.log"
@@ -392,7 +439,377 @@ def web(mac):
     return ok, info
 
 
-SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web}
+def login_page(b, mac):
+    """浏览器里配对并登录，等到显示在线。返回设备编号。"""
+    url = mac.R.pair()["url"].split("#pair=")[1]
+    time.sleep(0.3)
+    b.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{P_PROXY}/#pair={url}"})
+    assert b.until("!!document.querySelector('#gpass')", 30), "没出现密码框"
+    b.js(f"document.querySelector('#gpass').value = {json.dumps(PW)}; document.querySelector('#gpw').requestSubmit(); 1")
+    assert b.until(f"({ONLINE}).includes('在线') && !({ONLINE}).includes('不在线')", 40), "登录后没显示在线"
+    return url.split(".")[0]
+
+
+ONLINE = "(document.querySelector('#rstat')||{}).textContent||''"
+
+
+def boot(mac):
+    """S9 冷启动（登录过的设备再打开）：往返 300 毫秒时，多久看到外壳、多久能用；中继 3 秒延迟时外壳照样 1 秒内出来。"""
+    b = Browser()
+    info = {}
+
+    def open_once(ms):
+        b.cdp.call("Page.navigate", {"url": "about:blank"})
+        time.sleep(0.5)
+        ctl(f"delay?ms={ms}")
+        t = time.time()
+        b.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{P_PROXY}/"})
+        shell = content = ready = None
+        while time.time() - t < 60 and (ready is None or content is None):
+            r = b.js(f"[location.pathname === '/' && !!document.querySelector('.gwait, #rstat'), ({ONLINE}).includes('在线') && !({ONLINE}).includes('不在线'), !!document.querySelector('#main .card')]") or [0, 0, 0]
+            shell = shell or (round(time.time() - t, 2) if r[0] else None)
+            content = content or (round(time.time() - t, 2) if r[2] else None)
+            ready = ready or (round(time.time() - t, 2) if r[1] else None)
+            time.sleep(0.02)
+        return shell, ready, content
+    try:
+        login_page(b, mac)
+        time.sleep(2)
+        runs = [open_once(150) for _ in range(3)]
+        info["往返300ms 外壳秒"] = sorted(r[0] for r in runs)[1]
+        info["往返300ms 能用秒"] = sorted(r[1] for r in runs)[1]
+        info["往返300ms 看到内容秒"] = sorted(r[2] for r in runs)[1]
+        info["往返6s 外壳秒"], _, info["往返6s 看到内容秒"] = open_once(3000)
+    finally:
+        ctl("delay?ms=0")
+        b.close()
+    return info["往返300ms 外壳秒"] <= 1 and (info["往返6s 外壳秒"] or 99) <= 1 and (info["往返6s 看到内容秒"] or 99) <= 1.5, info
+
+
+def cache(mac):
+    """上次的内容（2026-12-16）：打开先显示、连上换新；在设备上是密文；锁定、撤销、过期、超过 3 天都清掉；正在打字不重画。"""
+    b, hub, info = Browser(), mac.hub, {}
+    main = "document.querySelector('#main').innerText"
+    bar = "(document.querySelector('#oldbar') || {}).textContent || ''"
+    rows = """(async () => { const db = await new Promise(ok => { const r = indexedDB.open('hub', 1); r.onsuccess = () => ok(r.result); });
+      const s = db.transaction('kv').objectStore('kv'), g = r => new Promise(ok => { r.onsuccess = () => ok(r.result); });
+      const ks = (await g(s.getAllKeys())).filter(k => k.startsWith('c:')), out = [];
+      for (const k of ks) { const v = await g(db.transaction('kv').objectStore('kv').get(k)); out.push([k, new TextDecoder().decode(v.env).includes('示例')]); } return out; })()"""
+    online = f"({ONLINE}).includes('在线') && !({ONLINE}).includes('不在线')"
+
+    def reopen(ms=0, hash_=""):
+        b.cdp.call("Page.navigate", {"url": "about:blank"})
+        time.sleep(0.4)
+        ctl(f"delay?ms={ms}")
+        b.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{P_PROXY}/{hash_}"})
+        assert b.until("location.host && !!document.querySelector('#gate, #main .card, #main h1')", 10), "没打开"
+    nav = lambda h: b.js(f"location.hash = {json.dumps(h)}; 1")
+    try:
+        d = login_page(b, mac)
+        assert b.until(f"({main}).includes('示例项目甲')", 10), "总览没出来"
+        nav("#/p/p1")
+        assert b.until(f"({main}).includes('状态一')", 10), "项目页没出来"
+        nav("#/recent")
+        time.sleep(1)
+        r = b.js(rows)
+        info["存了哪些"] = sorted(x[0][2:] for x in r)
+        info["存的是密文"] = not any(x[1] for x in r)
+        # ① 很慢的网络（往返 3 秒）重开：先看到旧的（标灰、写明时间），点卡片先记着；连上换成新的、终端自动打开
+        hub.names["p1"], hub.title = "改名后的项目", "会话标题二"
+        t = time.time()
+        reopen(1500, "#/")
+        assert b.until(f"({main}).includes('示例项目甲')", 5), "没先显示上次的内容"
+        info["看到旧内容秒"] = round(time.time() - t - 0.4, 1)
+        time.sleep(0.5)
+        info["旧内容提示"] = "的内容 · " in (b.js(bar) or "")
+        info["卡片标灰"] = b.js("document.querySelector('#live').classList.contains('stale') && document.querySelector('#live').innerText.includes('会话标题一')")
+        time.sleep(0.6)
+        b.shot(Path(os.environ.get("CHAIN_SHOTS", TMP)) / "cache-stale.png")
+        b.js("document.querySelector('#live .rc-open').click(); 1")
+        info["没连上时不开终端"] = b.js("!document.querySelector('#ttxt')")
+        assert b.until(f"({main}).includes('改名后的项目')", 40), "连上后没换成新的：" + str(b.js(bar))
+        assert b.until("!document.querySelector('#live').classList.contains('stale')", 15), "卡片还是旧的"
+        info["连上后自动打开终端"] = b.until("!!document.querySelector('#ttxt')", 15)
+        info["提示条收起"] = b.until("!document.querySelector('#oldbar')", 10)
+        # ② 内容没变：不重画
+        reopen(300)
+        b.js("document.querySelector('#main .card').dataset.same = 1; 1")
+        assert b.until(online, 20), "没连上"
+        time.sleep(4)
+        info["没变就不重画"] = b.js("!!document.querySelector('#main .card[data-same]') && !document.querySelector('#oldbar')")
+        # ③ 慢的时候连着点：先点没存过的项目乙，马上回总览，项目乙晚到不能盖过来
+        hub.slow = 2
+        nav("#/p/p2")
+        time.sleep(0.3)
+        nav("#/")
+        time.sleep(4)
+        info["晚到的不盖过来"] = b.js(f"({main}).includes('总览')")
+        hub.slow = 0
+        # ④ 正在打字：有新内容不重画，给提示，点了才换
+        nav("#/quick")
+        time.sleep(1.5)
+        hub.names["quick"] = "随手问二"
+        time.sleep(4.5)
+        ctl("delay?ms=700")
+        nav("#/")
+        time.sleep(0.3)
+        nav("#/quick")
+        assert b.until("!!document.querySelector('#qkText')", 1), "随手问没立刻出来"
+        b.js("const t = document.querySelector('#qkText'); t.focus(); t.value = '打了一半'; t.dataset.same = 1; t.oninput(); 1")
+        info["打字时给提示"] = b.until(f"({bar}).includes('有新内容')", 10)
+        info["打字没被打断"] = b.js("!!document.querySelector('#qkText[data-same]') && document.querySelector('#qkText').value")
+        b.js("document.querySelector('#oldbar').click(); 1")
+        time.sleep(0.5)
+        info["点了才换、字还在"] = b.js("!document.querySelector('#qkText[data-same]') && document.querySelector('#qkText').value")
+        ctl("delay?ms=0")
+        b.js("localStorage.removeItem('hub.quick.draft'); 1")
+        # ⑤ 项目没了：存着的不能一直糊弄人
+        del hub.names["p1"]
+        time.sleep(4.5)
+        nav("#/p/p1")
+        info["项目没了照实说"] = b.until(f"({main}).includes('没有这个项目')", 8)
+        # ⑥ Mac 不在线：照样能看上次的，写明不在线
+        mac.R.set_enabled(False)
+        time.sleep(1)
+        reopen(0, "#/")
+        info["Mac 不在线能看"] = b.until(f"({main}).includes('示例项目乙') && ({bar}).includes('Mac 不在线')", 8)
+        mac.R.set_enabled(True)
+        assert b.until(online, 30), "Mac 回来后没连上"
+        info["回来后收起提示"] = b.until("!document.querySelector('#oldbar')", 15)
+        # ⑦ 存了超过 3 天：不显示，清掉
+        b.js("""(async () => { const db = await new Promise(ok => { const r = indexedDB.open('hub', 1); r.onsuccess = () => ok(r.result); });
+          clearTimeout(LIVE.timer); const s = db.transaction('kv', 'readwrite').objectStore('kv');
+          await new Promise(ok => { const r = s.openCursor(); r.onsuccess = () => { const c = r.result; if (!c) return ok(); if (String(c.key).startsWith('c:')) c.update({ ...c.value, t: c.value.t - 3.1 * 864e5 }); c.continue(); }; }); return 1; })()""")
+        ctl("freeze")                               # 连不上，看它自己清不清
+        mac.R.set_enabled(False)
+        reopen(0)
+        time.sleep(1)
+        info["超过3天"] = [b.js("!!document.querySelector('#gate')"), b.js(rows)]
+        ctl("kill-frozen")
+        mac.R.set_enabled(True)
+        assert b.until(online, 40), "没连上"
+        assert b.until(f"({main}).includes('示例项目乙')", 10), "总览没回来"
+        # ⑧ 登录过期：整页退回密码页，存的清掉；重新登录能用
+        devs = relay._load(relay.DEVS, {})
+        devs[d]["ks_issued"] = 0
+        relay._save(relay.DEVS, devs)
+        b.js("fetch('/api/ping').catch(() => 0); 1")
+        assert b.until("!!document.querySelector('#gpass')", 20), "过期后没回密码页"
+        info["过期后"] = [b.js("document.querySelector('.gmsg').textContent.includes('过期')"), b.js("!document.querySelector('#main .card')"), b.js(rows)]
+        b.js(f"document.querySelector('#gpass').value = {json.dumps(PW)}; document.querySelector('#gpw').requestSubmit(); 1")
+        assert b.until(online, 40), "重新登录没进去"
+        assert b.until(f"({main}).includes('示例项目乙')", 10), "重新登录后总览没出来"
+        time.sleep(1)
+        info["重新登录后又存上"] = len(b.js(rows)) >= 2
+        # ⑨ 锁定：清掉，回密码页
+        b.js("window.confirm = () => true; document.querySelector('#rmore').click(); document.querySelector('#rmenu [data-a=lock]').click(); 1")
+        assert b.until("!!document.querySelector('#gpass')", 15), "锁定后没回密码页"
+        info["锁定后"] = b.js(rows)
+        b.js(f"document.querySelector('#gpass').value = {json.dumps(PW)}; document.querySelector('#gpw').requestSubmit(); 1")
+        assert b.until(online, 40), "锁定后没登录上"
+        time.sleep(2)
+        # ⑩ 在 Mac 上撤销：回配对页，存的清掉（连同终端文字）
+        b.js("localStorage.setItem('hub.term.hist', '[\"发过的\"]'); localStorage.setItem('hub.term.box', '{\"1\":{}}'); 1")
+        mac.R.revoke(d)
+        assert b.until("!!document.querySelector('#gscan')", 20), "撤销后没回配对页"
+        info["撤销后"] = [b.js("document.querySelector('.gmsg').textContent.includes('撤销')"), b.js("!document.querySelector('#main .card')"), b.js(rows), b.js("Object.keys(localStorage).filter(k => k.startsWith('hub.term.')).length")]
+    finally:
+        ctl("delay?ms=0")
+        hub.__init__()
+        b.close()
+    want = {"存了哪些": ["/api/files", "/api/live", "/api/overview", "/api/project/p1", "/api/recent?limit=80"], "存的是密文": True, "旧内容提示": True, "卡片标灰": True,
+            "没连上时不开终端": True, "连上后自动打开终端": True, "提示条收起": True, "没变就不重画": True, "晚到的不盖过来": True, "打字时给提示": True,
+            "打字没被打断": "打了一半", "点了才换、字还在": "打了一半", "项目没了照实说": True, "Mac 不在线能看": True, "回来后收起提示": True, "超过3天": [True, []],
+            "过期后": [True, True, []], "重新登录后又存上": True, "锁定后": [], "撤销后": [True, True, [], 0]}
+    bad = {k: info.get(k) for k, v in want.items() if info.get(k) != v}
+    if bad:
+        info["不对的"] = bad
+    return not bad and info["看到旧内容秒"] < 2, info
+
+
+def update(mac):
+    """外壳缓存优先之后的换版：正在用时不打断、提示并给「立即更新」；刷新后整套换新；新版缺一个文件就整套不换，继续用旧的。"""
+    b = Browser()
+    info = {}
+    dist = TMP / "dist"
+    css = "fetch('/remote.css').then(r => r.text()).then(t => (t.match(/ver-\\w+/) || ['原版'])[0])"
+    vers = "caches.keys().then(k => k.filter(x => /^hub-[0-9a-z]{12}$/.test(x)).length)"
+
+    def publish(tag, drop=None, lag=None):
+        """相当于 hub relay deploy 一版：外壳内容变了，sw.js 里的版本跟着变。"""
+        f = dist / "remote.css"
+        f.write_text(f.read_text(encoding="utf-8") + f"\n/* ver-{tag} */\n", encoding="utf-8")
+        sw = dist / "sw.js"
+        import re
+        if drop:
+            (dist / drop).unlink()
+        s = re.sub(r'"hub-[0-9a-z]{12}"', f'"hub-{tag:0>12}"', sw.read_text(encoding="utf-8"))
+        s = re.sub(r'("/remote\.css": ")[0-9a-f]{16}', r"\g<1>" + hashlib.sha256(f.read_bytes()).hexdigest()[:16], s)
+        if lag:                                     # 这个文件节点上还是旧的：清单里的哈希是新版的，拿到的对不上
+            s = re.sub(r'("%s": ")[0-9a-f]{16}' % re.escape(lag), r"\g<1>" + "0" * 16, s)
+        sw.write_text(s, encoding="utf-8")
+        ok = wait(lambda: f"{tag:0>12}" in urllib.request.urlopen(f"http://127.0.0.1:{P_RELAY}/sw.js", timeout=5).read().decode(), 30)
+        assert ok, "wrangler dev 没换上新文件"
+        time.sleep(3)                               # wrangler dev 换文件要一会儿，等它整套换完
+    try:
+        login_page(b, mac)
+        info["起始"] = b.js(css)
+        publish("two")
+        b.js("window.__same = 1; navigator.serviceWorker.getRegistration().then(r => r.update()).then(() => 1)")
+        has_btn = "(() => { document.querySelector('#rmore').click(); const r = !!document.querySelector('#rmenu [data-a=newver]'); document.querySelector('#rmore').click(); return r; })()"
+        info["提示立即更新"] = b.until(has_btn, 15)
+        info["没被打断"] = b.js("window.__same") == 1
+        b.js("document.querySelector('#rmore').click(); document.querySelector('#rmenu [data-a=newver]').click(); 1")
+        time.sleep(1)
+        assert b.until(f"({ONLINE}).includes('在线')", 30), "更新后没连上"
+        info["更新后"] = b.js(css)
+        info["缓存份数"] = b.js(vers)
+        publish("lag", lag="/hub/live.js")
+        b.js("navigator.serviceWorker.getRegistration().then(r => r.update()).then(() => 1).catch(() => 0)")
+        time.sleep(9)
+        info["新旧混着时"] = [b.js(css), b.js("fetch('/hub/live.js').then(r => r.status)")]
+        publish("three", drop="hub/flow.js")
+        b.js("navigator.serviceWorker.getRegistration().then(r => r.update()).then(() => 1).catch(() => 0)")
+        time.sleep(4)
+        b.cdp.call("Page.reload")
+        time.sleep(1)
+        assert b.until(f"({ONLINE}).includes('在线')", 30), "坏版本发布后打不开"
+        info["新版不完整"] = b.js(css)
+        info["旧文件还在"] = b.js("fetch('/hub/flow.js').then(r => r.status)")
+    finally:
+        b.close()
+        relay_build.build(dist)
+        time.sleep(2)
+    want = {"起始": "原版", "提示立即更新": True, "没被打断": True, "更新后": "ver-two", "缓存份数": 1, "新旧混着时": ["ver-two", 200], "新版不完整": "ver-two", "旧文件还在": 200}
+    return info == want, info
+
+
+def text(mac):
+    """终端文字的回执（2026-12-16）：15 秒才放回；放回后回执迟到 → 自动清掉（改过的不动、后面新打的字留着）；
+    没连上立刻放回；发完就关终端：有回执不再放回，没回执下次打开放回。"""
+    live = mac.R.live
+    b = Browser()
+    info = {}
+    box = "document.querySelector('#ttxt').value"
+    setbox = lambda v: b.js(f"(() => {{ const t = document.querySelector('#ttxt'); t.value = {json.dumps(v)}; t.oninput(); return 1; }})()")
+    go = lambda: b.js("document.querySelector('#tgo').click(); 1")
+
+    def open_term(pid=501):
+        b.js("LIVE.data = { agents: [501, 502].map(pid => ({ pid, remote: true, agent: 'codex', project: '测试' })) }; rcOpen(%d); 1" % pid)
+        assert b.until("!!document.querySelector('#ttxt')", 10), "终端没打开"
+        time.sleep(0.5)
+
+    def close_term():
+        b.js("document.querySelector('#tback').click(); 1")
+        assert b.until("!document.querySelector('#ttxt')", 5), "终端没关掉"
+    try:
+        login_page(b, mac)
+        st = ONLINE
+        back_online = lambda: b.until(f"({st}).includes('在线') && !({st}).includes('不在线')", 20)
+        open_term()
+        # ① 回执晚 17 秒：12 秒时还没放回，16 秒时放回，回执到了自动清掉，后面新打的字留着
+        live.delay = 17
+        setbox("第一段")
+        go()
+        setbox("后面的")
+        time.sleep(12)
+        info["12 秒"] = b.js(box)
+        time.sleep(4)
+        info["16 秒"] = b.js(box)
+        time.sleep(3)
+        info["回执到后"] = b.js(box)
+        # ② 放回后改过：回执到了不动它
+        setbox("第二段")
+        go()
+        time.sleep(16)
+        setbox(b.js(box) + "，改过")
+        time.sleep(3)
+        info["改过的"] = b.js(box)
+        setbox("")
+        # ③ 发完马上关终端，回执 2 秒后到：再打开是空的
+        live.delay = 2
+        setbox("第三段")
+        go()
+        time.sleep(0.3)
+        close_term()
+        time.sleep(3)
+        open_term()
+        info["关掉后有回执"] = b.js(box)
+        # ④ 发完马上关终端，回执丢了：过了 15 秒再打开，放回输入框
+        live.delay, live.lose = 0, True
+        setbox("第四段")
+        go()
+        time.sleep(0.3)
+        close_term()
+        time.sleep(17)
+        open_term()
+        info["关掉后没回执"] = b.js(box)
+        live.lose = False
+        # ⑤ Mac 断开中：点发送立刻放回，Mac 没收到
+        setbox("第五段")
+        mac.cut()
+        assert b.until(f"!({st}).includes('在线') || ({st}).includes('不在线')", 5), "没显示离线"
+        go()
+        time.sleep(0.3)
+        info["离线时"] = b.js(box)
+        assert back_online(), "没重连上"
+        setbox("")
+        # ⑥ 回执随断线丢了：重连后自动补发，Mac 认出重复、只补回执（输入框一直是空的，只执行一次）
+        live.lose = True
+        setbox("第六段")
+        go()
+        time.sleep(0.5)
+        live.lose = False
+        mac.cut()
+        time.sleep(0.5)
+        assert back_online(), "没重连上"
+        time.sleep(1)
+        info["自动补发后"] = [b.js(box), b.js("localStorage.getItem('hub.term.box')")]
+        # ⑦ 等不到回执放回来，原样再点发送：不重复执行
+        live.lose = True
+        setbox("第七段")
+        go()
+        time.sleep(16)
+        live.lose = False
+        info["第七段放回"] = b.js(box)
+        go()
+        time.sleep(1)
+        info["原样再发"] = [b.js(box), live.texts.count("第七段")]
+        # ⑧ 放回后清空、又亲手打了同样的字：是新的一遍，照常执行
+        live.lose = True
+        setbox("第八段")
+        go()
+        time.sleep(16)
+        live.lose = False
+        setbox("")
+        setbox("第八段")
+        go()
+        time.sleep(1)
+        info["重新打的"] = live.texts.count("第八段")
+        # ⑨ 断线期间中台重启过（去重记录没了）：不自动补发，放回让人看
+        live.lose = True
+        setbox("第九段")
+        go()
+        time.sleep(0.5)
+        live.lose = False
+        mac.R.boot, mac.R.tids = "another", {}
+        mac.cut()
+        time.sleep(0.5)
+        assert back_online(), "没重连上"
+        time.sleep(1)
+        info["中台重启过"] = b.js(box)
+        info["Mac 收到"] = list(live.texts)
+    finally:
+        live.delay, live.lose = 0, False
+        b.close()
+    want = {"12 秒": "后面的", "16 秒": "第一段\n后面的", "回执到后": "后面的", "改过的": "第二段，改过",
+            "关掉后有回执": "", "关掉后没回执": "第四段", "离线时": "第五段", "自动补发后": ["", "{}"], "第七段放回": "第七段", "原样再发": ["", 1],
+            "重新打的": 2, "中台重启过": "第九段",
+            "Mac 收到": ["第一段", "第二段", "第三段", "第四段", "第六段", "第七段", "第八段", "第八段", "第九段"]}
+    return info == want, info
+
+
+SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "update": update}
 
 
 def main():

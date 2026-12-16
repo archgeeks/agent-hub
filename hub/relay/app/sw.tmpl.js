@@ -1,6 +1,7 @@
 /* 数智中台远程外壳的 Service Worker：
    - /api/、/f/ 的请求（中台网页的接口、项目文件，包括 <img>、<video> 的）一律截下，交给页面经端到端加密通道问 Mac；
-   - 其余是网页本身：网络优先，断网时用缓存（打得开，显示 Mac 不在线）。 */
+   - 其余是网页本身（外壳）：先用本机缓存，马上显示（2026-12-16 用户：每次打开都从零加载）。缓存名带内容哈希，每次部署都变；
+     新版由浏览器在后台检查 sw.js 发现，整套下载齐了才换（缺一个就不换，继续用旧的一整套），不会新旧混用。 */
 const V = "hub-__VERSION__";
 /* 卡片封面（/api/cover/…?v=版本，长边 640 的小 JPEG）：版本在地址里，内容不会变 → 先用本机缓存，没有再经加密通道取。
    只存最近 COV_MAX 张（约 50–100KB 一张，封顶几十 MB），多了先删最早放进去的；网页更新换版本时不清它。 */
@@ -10,7 +11,22 @@ const COV = "hub-cov", COV_MAX = 400;
    Mac 那边也缓存着转好的页（省重转），两边各管一件事。 */
 const PDFC = "hub-pdf", PDF_MAX = 300;
 const SHELL = __SHELL__;
-self.addEventListener("install", e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).catch(() => {})); self.skipWaiting(); });
+/* 每个文件的哈希（打包时算好）：刚部署完的几十秒里，Cloudflare 各节点新旧文件混着给（2026-12-16 实测），光凭「都下载到了」会把新旧混存到下次部署。
+   对不上就等几秒重取，还不对就不换、继续用旧的一整套，下次再试。首页（/）不核对：平台可能往 HTML 里加东西。 */
+const HASH = __HASH__;
+async function grab(c, u) {
+  for (let i = 0; ; i++) {
+    const r = await fetch(new Request(u, { cache: "reload" }));
+    if (!r.ok) throw new Error(u + " " + r.status);
+    const b = await r.clone().arrayBuffer(), h = [...new Uint8Array(await crypto.subtle.digest("SHA-256", b))].map(x => x.toString(16).padStart(2, "0")).join("");
+    if (!HASH[u] || h.startsWith(HASH[u])) return c.put(u, r);
+    if (i >= 3) { if (self.registration.active) throw new Error(u + " 还是旧的"); return c.put(u, r); }      // 第一次装、没有旧的可用：先用着
+    await new Promise(ok => setTimeout(ok, 1000 * (i + 1)));
+  }
+}
+self.addEventListener("install", e => {
+  e.waitUntil(caches.open(V).then(c => Promise.all(SHELL.map(u => grab(c, u)))).then(() => self.skipWaiting()));
+});
 self.addEventListener("activate", e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V && k !== COV && k !== PDFC).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
@@ -21,10 +37,13 @@ self.addEventListener("fetch", e => {
   if (u.pathname.startsWith("/f/") && u.searchParams.get("page") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, PDFC, PDF_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/api/") || u.pathname.startsWith("/f/")) return e.respondWith(viaPage(e));
   if (e.request.method !== "GET") return;
+  const path = u.pathname === "/index.html" ? "/" : u.pathname;           // /index.html 会被跳转到 /，存的是 /
+  const shell = SHELL.includes(path) && (e.request.mode === "navigate" || !u.search);
+  if (shell) return e.respondWith(caches.open(V).then(c => c.match(path)).then(r => r || fetch(e.request)));
   e.respondWith(fetch(e.request).then(r => {
     if (r.ok) { const c = r.clone(); caches.open(V).then(x => x.put(e.request, c)); }
     return r;
-  }).catch(() => caches.match(e.request).then(r => r || caches.match("/index.html"))));
+  }).catch(() => caches.match(e.request).then(r => r || Response.error())));
 });
 async function cached(e, name, max, type) {      // 地址里带版本、内容不会变的东西：本机有就用，没有经加密通道取了存下
   const c = await caches.open(name), key = new Request(e.request.url);

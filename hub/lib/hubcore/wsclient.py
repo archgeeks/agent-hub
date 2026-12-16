@@ -127,3 +127,15 @@ class WS:
             self.sock.close()
         except OSError:
             pass
+
+    def cut(self):
+        """从别的线程断开：只断不关，正在 recv 的线程醒来抛异常，由它自己 close()。
+        直接 close() 叫不醒它（2026-12-16：关掉远程再打开，要等心跳超时才重连）。"""
+        try:
+            self.send(struct.pack(">H", 1000), 8)
+        except OSError:
+            pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass

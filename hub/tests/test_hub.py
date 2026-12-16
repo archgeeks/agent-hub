@@ -658,6 +658,34 @@ class RelayLink(unittest.TestCase):
         R.send(old, {"t": "x"})
         self.assertEqual(self.sent, [])
 
+    def test_text_dedupe_by_device(self):
+        """2026-12-16：同一段文字（同 tid）再发来不再执行、只补回执；按设备记，换了会话也认；没送成的可以再送；超出上限淘汰最旧的。"""
+        d, ks, sn = self.session()
+        R, M, fs = self.R, self.relay_mod, self.fs
+
+        def text(sn, seq, tid, s="你好", pid=501):
+            self.sent.clear()
+            self.dev_send(d, ks, {"t": "text", "sn": sn, "seq": seq, "pid": pid, "text": s, "submit": True, "tid": tid})
+            h = self.mac_msgs(d, ks)[-1][0]
+            return h["ok"], bool(h.get("dup")), h["tid"]
+        self.assertEqual(text(sn, 1, "a1"), (True, False, "a1"))
+        self.assertEqual(text(sn, 2, "a1"), (True, True, "a1"))
+        self.dev_send(d, ks, {"t": "hello", "dn": "n2"})                     # 断线重连：新会话
+        h = [h for h, _ in self.mac_msgs(d, ks) if h["t"] == "hello"][-1]
+        self.assertEqual((h["caps"], h["boot"]), (["tid"], R.boot))
+        self.assertEqual(text(h["sn"], 1, "a1"), (True, True, "a1"))
+        self.assertEqual(len(fs.sends), 1)                                    # 一共只执行了一次
+        self.assertEqual(text(h["sn"], 2, "a2"), (True, False, "a2"))         # 内容一样、编号不同 = 用户真的又发了一遍
+        self.assertEqual(len(fs.sends), 2)
+        self.assertFalse(text(h["sn"], 3, "a3", pid=999)[0])                  # 没送成：不记，可以再送
+        self.assertEqual(text(h["sn"], 4, "a3", pid=999)[:2], (False, False))
+        for i in range(M.TID_MAX):
+            R.tids[d][(501, f"x{i}")] = True
+        text(h["sn"], 5, "a4")
+        self.assertEqual(len(R.tids[d]), M.TID_MAX)
+        R.revoke(d)
+        self.assertNotIn(d, R.tids)
+
     def test_wrong_password_locks(self):
         d, tok, s, salt = self.pair()
         for left in (4, 3, 2, 1):
@@ -870,6 +898,12 @@ class RelayBuild(unittest.TestCase):
         sw = (out / "sw.js").read_text()
         self.assertIn(r["version"], sw)
         self.assertNotIn("__SHELL__", sw)
+        self.assertNotIn("__HASH__", sw)
+        import hashlib
+        hashes = json.loads(re.search(r"const HASH = (\{.*?\});", sw).group(1))          # 外壳每个文件都有哈希，装的时候核对，不会新旧混存
+        self.assertIn("/hub/live.js", hashes)
+        for u, h in hashes.items():
+            self.assertTrue(hashlib.sha256((out / u[1:]).read_bytes()).hexdigest().startswith(h), u)
         for f in (out / "hub").glob("*.js"):
             self.assertIsNone(re.search(r'\son(click|error|load)="', f.read_text()), f.name)
         self.assertIn('addEventListener("push"', sw)

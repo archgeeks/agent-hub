@@ -50,3 +50,12 @@ body.remote .dv-open, body.remote .rc-jump, body.remote #sumfile { display: none
 .rdiag { max-height: 52vh; overflow: auto; font-size: 12.5px; line-height: 1.6; }
 .rdiag .rd-h { margin: 6px 0 2px; font-weight: 600; font-size: 13px; }
 .rdiag .rd-h:first-child { margin-top: 0; }
+
+/* 先显示上次的内容（2026-12-16）：底部一条说明是几点的；很快就更新完的不出现（晚 0.7 秒才淡入）。在线卡片没更新前标灰 */
+#oldbar { position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 14px); transform: translateX(-50%); z-index: 7; max-width: calc(100vw - 32px);
+  border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 999px; padding: 6px 14px; font: inherit; font-size: 12.5px; white-space: nowrap;
+  box-shadow: 0 4px 16px rgba(0,0,0,.18); pointer-events: none; opacity: 0; animation: oldbar .2s .7s forwards; }
+#oldbar.new { pointer-events: auto; cursor: pointer; color: #fff; background: var(--accent); border-color: transparent; }
+@keyframes oldbar { to { opacity: 1; } }
+body.gated #oldbar { display: none; }
+.live.stale .lgrid { opacity: .55; filter: grayscale(.7); }

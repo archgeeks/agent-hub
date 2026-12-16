@@ -2,7 +2,7 @@
 
 - index.html 由 web/index.html 改出：样式换到 /hub/、去掉中台脚本（外壳登录好之后按 hub-scripts 顺序加载）、
   加上 manifest、外壳样式和 /remote.js。
-- sw.js 由 relay/app/sw.tmpl.js 填进版本号（文件内容的哈希）和要缓存的外壳文件。
+- sw.js 由 relay/app/sw.tmpl.js 填进版本号（文件内容的哈希）、要缓存的外壳文件和每个文件的哈希。
 本机的「远程设备」面板（devices.js、二维码库）不带上去：配对、撤销只能在 Mac 本机。
 """
 import hashlib
@@ -59,8 +59,9 @@ def build(out=DIST):
     (out / "index.html").write_text(html, encoding="utf-8")
     files = sorted(p for p in out.rglob("*") if p.is_file())
     ver = hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()[:12]
-    shell = ["/", "/index.html", "/remote.js", "/remote.css", "/e2e.js", "/manifest.webmanifest", "/icon-192.png",
+    shell = ["/", "/remote.js", "/remote.css", "/e2e.js", "/manifest.webmanifest", "/icon-192.png",
              "/vendor/xterm.mjs", "/vendor/xterm.css", "/vendor/addon-fit.mjs"] + ["/hub/" + s for s in HUB_SCRIPTS + ["style.css", "term.js", "theme.js"]]
     sw = (APP / "sw.tmpl.js").read_text(encoding="utf-8").replace("__VERSION__", ver).replace("__SHELL__", json.dumps(shell))
+    sw = sw.replace("__HASH__", json.dumps({u: hashlib.sha256((out / u[1:]).read_bytes()).hexdigest()[:16] for u in shell if u != "/"}))
     (out / "sw.js").write_text(sw, encoding="utf-8")
     return {"dir": str(out), "files": len(files) + 1, "version": ver}

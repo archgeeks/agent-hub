@@ -20,7 +20,8 @@ function qkList(sessions) {
 }
 
 async function viewQuick() {
-  const [r, outs] = await Promise.all([api("/api/project/quick"), api("/api/recent?project=quick&all=1&limit=12"), fileBase()]);
+  const nav = VIEW.nav, [r, outs] = await Promise.all([apiView("/api/project/quick"), apiView("/api/recent?project=quick&all=1&limit=12"), fileBase()]);
+  if (nav !== VIEW.nav) return;
   renderSide("quick");
   const ss = r.sessions, agents = [...new Set(ss.map(s => s.agent))];
   const lastAg = localStorage.getItem("hub.quick.agent") || "claude";

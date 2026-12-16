@@ -7,11 +7,78 @@ let OV = null;
 
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Hub": "1" }, body: JSON.stringify(body) };
+  if (body !== undefined && window.HUB_CACHE && /^\/api\/(project|item|quick|summarize|scan|portal\/assign)/.test(path)) HUB_CACHE.wrote();
   const r = await fetch(path, opt);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.status);
+  if (!r.ok) throw apiErr(j.error || r.status, r.status);
   return j;
 }
+function apiErr(msg, status) { const e = new Error(msg); e.status = status; return e; }
+
+/* ---------- 远程：先显示上次的内容，再取新的（2026-12-16 用户定） ----------
+   window.HUB_CACHE 由远程外壳（relay/app/remote.js）提供：在这台设备上加密存着上次的列表、项目页。本机中台没有它，照旧每次现取。
+   取到新的、和旧的不一样才重画，停在原来的位置；正在打字、点着、开着弹窗时先不动，给一条「有新内容，点这里更新」。 */
+const OVP = "/api/overview";
+const VIEW = { nav: 0, old: new Map(), run: new Set(), wait: 0, dirty: false, manual: false, fail: false, touch: 0, timer: null };   // old：正显示着的旧内容 路径 → {t, auto}
+async function apiKeep(path) {                    // 现取一份并存下
+  const t = Date.now(), r = await fetch(path), text = await r.text();
+  let j; try { j = JSON.parse(text); } catch { j = {}; }
+  if (!r.ok) throw apiErr(j.error || r.status, r.status);
+  return { data: j, changed: HUB_CACHE.put(path, text, t) };
+}
+async function apiView(path, auto = true) {       // 页面主要内容用它取；auto = false：有新的也不自动重画（正在看的文件、视频）
+  if (!window.HUB_CACHE) return api(path);
+  const hit = await HUB_CACHE.get(path);
+  if (hit && hit.fresh) return hit.data;
+  if (hit) { VIEW.old.set(path, { t: hit.t, auto }); viewRefresh(path); viewBar(); return hit.data; }
+  VIEW.wait++; viewBar();
+  try { return (await apiKeep(path)).data; } finally { VIEW.wait--; viewBar(); }
+}
+function viewRefresh(path) {
+  if (VIEW.run.has(path)) return;
+  VIEW.run.add(path);
+  const done = changed => {
+    const o = VIEW.old.get(path);
+    if (path === OVP) renderSide();
+    if (o) { VIEW.old.delete(path); if (changed && (path !== OVP || CUR === "home")) { VIEW.dirty = true; if (!o.auto) VIEW.manual = true; } }
+    if (VIEW.dirty && ![...VIEW.old.keys()].some(p => VIEW.run.has(p))) viewFreshen(); else viewBar();
+  };
+  apiKeep(path).then(r => { VIEW.run.delete(path); if (path === OVP) OV = r.data; done(r.changed); }, e => {
+    VIEW.run.delete(path);
+    if (e.status >= 400 && e.status < 500) { HUB_CACHE.drop(path); return done(true); }      // 已经没有了（项目删了）：重画一次，照实报
+    viewBar();                                     // 没连上：留着旧的，连上后 viewRetry 再取
+  });
+}
+function viewBusy() {
+  const a = document.activeElement;
+  return Date.now() - VIEW.touch < 1200 || !!$(".np-mask, .lb") || !!(a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== "checkbox" && a.value) || !!String(getSelection());
+}
+async function viewFreshen(force) {
+  clearTimeout(VIEW.timer);
+  if (!VIEW.dirty) return viewBar();
+  if (!force && (VIEW.manual || viewBusy())) { if (!VIEW.manual) VIEW.timer = setTimeout(viewFreshen, 1000); return viewBar(); }
+  VIEW.dirty = VIEW.manual = false;
+  const nav = VIEW.nav, main = $("#main"), top = main.scrollTop, [path, params] = hashParts();
+  try { await renderRoute(path, params); if (nav === VIEW.nav) main.scrollTop = top; }
+  catch (e) { if (nav === VIEW.nav) main.innerHTML = `<div class="empty">出错了：${esc(e.message)}</div>`; }
+  viewBar();
+}
+function viewRetry() {                             // 外壳：连上 Mac 后叫一声
+  if (VIEW.fail) { VIEW.fail = false; return route(true); }
+  for (const p of VIEW.old.keys()) viewRefresh(p);
+  viewBar();
+}
+function viewBar() {                               // 底部一条：这是几点的内容、在等什么
+  if (!window.HUB_CACHE) return;
+  let el = $("#oldbar");
+  const ts = [...VIEW.old.values()].map(o => o.t);
+  if (!ts.length && !VIEW.dirty && !VIEW.wait) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement("button"); el.id = "oldbar"; el.onclick = () => viewFreshen(true); document.body.appendChild(el); }
+  el.classList.toggle("new", VIEW.dirty);
+  el.textContent = VIEW.dirty ? "有新内容，点这里更新" : ts.length ? `${viewWhen(Math.min(...ts))} 的内容 · ${HUB_CACHE.state()}` : HUB_CACHE.state("加载中");
+}
+function viewWhen(t) { const iso = new Date(t).toISOString(); return dayKey(iso) === dayKey(new Date().toISOString()) ? fmt(iso, false) : fmt(iso).slice(5); }
+["pointerdown", "touchmove", "wheel", "keydown"].forEach(k => document.addEventListener(k, () => { VIEW.touch = Date.now(); }, { passive: true, capture: true }));
 function toast(msg, ms = 2600) {
   const t = $("#toast"); t.textContent = msg; t.hidden = false;
   clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms);
@@ -114,7 +181,7 @@ function renderSide(cur) {
   const ls = OV.last_scan;
   $("#scanInfo").textContent = ls ? `上次扫描 ${ago(ls.at)}` : "";
 }
-async function loadOverview() { OV = await api("/api/overview"); }
+async function loadOverview() { if (window.HUB_CACHE) { OV = (await apiKeep(OVP)).data; VIEW.old.delete(OVP); } else OV = await api(OVP); }
 
 /* 侧栏图标：线条、单色（跟文字颜色），自绘 */
 const SIDE_ICO = {
@@ -200,9 +267,10 @@ function projOverview(id, r) {
   </section><aside>${statusPanel(r)}</aside></div>`;
 }
 async function viewProject(id, tab) {
-  const r = await api(`/api/project/${enc(id)}`);
+  const nav = VIEW.nav, r = await apiView(`/api/project/${enc(id)}`);
   tab = tab || "overview";
   await fileBase();
+  if (nav !== VIEW.nav) return;                    // 等的时候已经去了别的页面：不要盖过去
   renderSide(id);
   const p = r.project;
   const agents = [...new Set(r.sessions.map(s => s.agent))];
@@ -295,7 +363,8 @@ const SESS_PAGE = 120;
 async function viewSession(key, seq, latest) {
   latest = latest ?? (seq == null && SESS_TOUCH);
   const start = seq != null ? Math.max(0, seq - 30) : latest ? -SESS_PAGE : undefined;
-  const r = await api(`/api/session/${enc(key)}${start != null ? "?start=" + start : ""}`);
+  const nav = VIEW.nav, r = await api(`/api/session/${enc(key)}${start != null ? "?start=" + start : ""}`);
+  if (nav !== VIEW.nav) return;
   const s = r.session;
   renderSide(s.project_id);
   const files = r.files.filter(f => f.path);
@@ -392,7 +461,8 @@ async function viewSearch(q) {
   renderSide(null);
   $("#q").value = q;
   $("#main").innerHTML = `<div class="empty">搜索中…</div>`;
-  const r = await api(`/api/search?q=${enc(q)}`);
+  const nav = VIEW.nav, r = await api(`/api/search?q=${enc(q)}`);
+  if (nav !== VIEW.nav) return;
   const snip = s => esc(s).replace(/\x02/g, "<mark>").replace(/\x03/g, "</mark>");
   $("#main").innerHTML = `<h1>搜索「${esc(q)}」</h1><div class="sub" style="margin-bottom:16px">${r.length} 个会话</div>` +
     (r.map(h => `<div class="hit-s">
@@ -413,25 +483,32 @@ document.addEventListener("click", e => {
   navByLink = true;
 }, true);
 function go(hash) { navByLink = true; location.hash = hash; }
+function hashParts() { const [path, qs] = (location.hash.slice(1) || "/").split("?"); return [path, new URLSearchParams(qs || "")]; }
 async function route(restore) {
-  const h = location.hash.slice(1) || "/";
-  const [path, qs] = h.split("?");
-  const params = new URLSearchParams(qs || "");
+  const [path, params] = hashParts(), nav = ++VIEW.nav;
+  for (const p of VIEW.old.keys()) if (p !== OVP) VIEW.old.delete(p);       // 换了页面：上一页的旧内容不用管了（总览侧栏还用着）
+  VIEW.dirty = VIEW.manual = VIEW.fail = false; viewBar();
+  if (path !== "/search") { const qi = $("#q"); if (qi.value) qi.value = ""; }     // 离开搜索页，搜索词跟着清掉
   try {
-    if (!OV) await loadOverview();
+    if (!OV) OV = await apiView(OVP);
     await renderRoute(path, params);
+    if (nav !== VIEW.nav) return;
     const saved = SCROLL[location.hash || "#/"];
     if (restore && saved != null) { $("#main").scrollTop = saved; setTimeout(() => { $("#main").scrollTop = saved; }, 120); }
     else if (!params.has("seq") && !window.KEEP_SCROLL) $("#main").scrollTop = 0;      // 会话「看最新」自己定了位置
     window.KEEP_SCROLL = false;
   } catch (e) {
+    if (nav !== VIEW.nav) return;
+    if (!e.status && VIEW.old.size) {              // 存着的旧内容画不出来（换过版本、格式变了）：清掉，重新取
+      await HUB_CACHE.clear(); VIEW.old.clear(); OV = null; return route(restore);
+    }
+    VIEW.fail = e.status >= 500;                   // 没连上：连上后自动再来一次
     $("#main").innerHTML = `<div class="empty">出错了：${esc(e.message)}</div>`;
   }
 }
 async function renderRoute(path, params) {
   {
     document.onkeydown = null;
-    if (path !== "/search") { const qi = $("#q"); if (qi.value) qi.value = ""; }     // 离开搜索页，搜索词跟着清掉
     if (path === "/quick" || path === "/p/quick") return await viewQuick();
     if (path === "/flow") return await viewFlow();
     if (path === "/portal") return await viewPortal();
@@ -468,5 +545,5 @@ $("#sideBtn").onclick = () => {
 };
 $("#side").addEventListener("click", e => { if (NARROW.matches && e.target.closest("a")) document.body.classList.remove("side-open"); });
 $(".layout").addEventListener("click", e => { if (document.body.classList.contains("side-open") && !e.target.closest("#side")) document.body.classList.remove("side-open"); }, true);
-setInterval(async () => { try { await loadOverview(); renderSide(); } catch (e) {} }, 60000);
-route();
+setInterval(async () => { if (window.HUB_CACHE) return viewRefresh(OVP); try { await loadOverview(); renderSide(); } catch (e) {} }, 60000);
+if (window.HUB_READY) HUB_READY.then(() => route()); else route();       // 远程：脚本是陆续装上的，内容又可能马上就有 → 等装齐再画

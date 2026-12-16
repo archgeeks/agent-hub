@@ -15,6 +15,22 @@ const escH = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<":
 let cur = null;
 
 export function current() { return cur; }
+/* 回执到的时候那个终端已经关了 / 换成了别的终端：送到了就把「待确认」划掉，免得下次打开又放回输入框。
+   没送到的留着，下次打开那个终端时放回。 */
+const BK = "hub.term.box";
+// 从输入框内容里拿掉放回的那一段（后面可能接着新打的字）；那段已经改过就返回 null
+const strip = (box, text) => { const head = text.replace(/\s*$/, "\n"); return box === text ? "" : box.startsWith(head) ? box.slice(head.length) : null; };
+export function settle(h) {
+  if (!h.ok) return;
+  try {
+    const all = JSON.parse(localStorage.getItem(BK)) || {}, e = all[String(h.pid)]; if (!e || !e.p) return;
+    e.p = e.p.filter(x => x.id !== h.tid);
+    const r = (e.r || []).find(x => x.id === h.tid);
+    if (r) { const left = strip(e.d || "", r.text); if (left != null) e.d = left; e.r = e.r.filter(x => x !== r); }
+    if (!e.d && !e.p.length) delete all[String(h.pid)];
+    localStorage.setItem(BK, JSON.stringify(all));
+  } catch {}
+}
 
 // 回看：时钟加逆时针箭头（历史）
 const ICON_REV = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10a6.5 6.5 0 1 0 2-4.7"/><path d="M3 3.5v3.3h3.3"/><path d="M10 6.5V10l2.5 1.6"/></svg>';
@@ -349,49 +365,87 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; };
   /* 防丢字（2026-12-07 用户：网络一抖点了发送，字没了也没送到 Mac，只能重打）：
      ① 草稿：边打边存在这台设备（按终端分），返回、刷新、关页面再打开都在；
-     ② 发送待确认：点发送后这段先记成「待确认」，等 Mac 的回执（带编号 tid）；送失败或 10 秒没回执 → 放回输入框；
-        页面在等回执时被关掉，下次打开这个终端也放回去；
+     ② 发送待确认：点发送后这段先记成「待确认」，等 Mac 的回执（带编号 tid）；送失败或 15 秒没回执 → 放回输入框
+        （2026-12-16 用户：10 秒偏短，刚放回就看到终端里已经在干活）；放回后回执才到、这段又没改过 → 自动清掉，免得重发；
+        没连上、根本没发出去 → 马上放回，不等；等回执时终端或页面被关掉，下次打开这个终端也放回去；
+        断线重连后还没回执的自动补发一次（2026-12-16）：带原来的编号，Mac 认得出就不再执行、只补回执。放回输入框的没改过、
+        又点发送，也沿用原编号，所以不会发两遍。只在一分钟内、Mac 上的中台没重启过时补发，否则放回让人自己看；
      ③ 历史：电脑上空输入框按 ↑ / ↓ 翻最近发过的话（所有终端共用，最多 30 条）。存 7 天。 */
-  const BK = "hub.term.box", HK = "hub.term.hist", k = String(a.pid), WAIT = 10000;
+  const HK = "hub.term.hist", k = String(a.pid), WAIT = 15000, RESEND = 60000;
+  const back = new Map();                     // 放回过输入框的：编号 → 原文（回执迟到时认出来清掉、原样再发时沿用编号）；改过的记 null
+  const reused = new Set(), timers = {};
   const rd = key => { try { return JSON.parse(localStorage.getItem(key)) || null; } catch { return null; } };
   const keep = fn => {
     const all = rd(BK) || {}, e = all[k] || { d: "", p: [] }; fn(e); e.ts = Date.now();
+    e.r = [...back].filter(x => x[1] != null).map(([id, text]) => ({ id, text }));
     if (!e.d && !e.p.length) delete all[k]; else all[k] = e;
     for (const x in all) if (Date.now() - (all[x].ts || 0) > 7 * 864e5) delete all[x];
     try { localStorage.setItem(BK, JSON.stringify(all)); } catch {}
   };
+  const take = tid => { let x = null; keep(e => { x = e.p.find(y => y.id === tid); e.p = e.p.filter(y => y.id !== tid); }); return x; };
   const putBack = text => { ta.value = ta.value.trim() ? text.replace(/\s*$/, "\n") + ta.value : text; grow(); keep(e => { e.d = ta.value; }); };
+  const takeBack = text => {
+    const left = strip(ta.value, text); if (left == null) return false;
+    ta.value = left; grow(); keep(e => { e.d = left; }); return true;
+  };
+  const touched = () => { for (const [id, s] of back) if (s != null && strip(ta.value, s) == null) back.set(id, null); };
   { const e = (rd(BK) || {})[k];              // 打开时：上次没确认送到的 + 草稿
     if (e) {
       const lost = (e.p || []).map(x => x.text);
+      for (const x of [...(e.r || []), ...(e.p || [])]) back.set(x.id, x.text);
       ta.value = [...lost, e.d].filter(x => x && x.trim()).join("\n");
       keep(x => { x.p = []; x.d = ta.value; });
       if (lost.length) io.say("上次发的话没确认送到 Mac，已放回输入框：先看看 agent 收到没有，再决定要不要重发");
       requestAnimationFrame(grow);
     } }
-  const timers = {};
   t.onSent = h => {                           // Mac 的回执（远程经中继、本机经接口，都走 onMessage）
     if (!h.tid) return;
     clearTimeout(timers[h.tid]); delete timers[h.tid];
-    let mine = null; keep(e => { mine = e.p.find(x => x.id === h.tid); e.p = e.p.filter(x => x.id !== h.tid); });
-    if (h.ok) { if (!mine) io.say("刚才放回输入框的那段其实已经送到了，不用再发"); return; }
-    if (mine) { putBack(mine.text); io.say(`没送到 Mac${h.error ? "（" + h.error + "）" : ""}，内容已放回输入框`); }
+    const mine = take(h.tid);
+    if (!h.ok) { if (mine) { putBack(mine.text); io.say(`没送到 Mac${h.error ? "（" + h.error + "）" : ""}，内容已放回输入框`); } return; }
+    if (mine) { if (h.dup && reused.has(h.tid)) io.say("这段之前已经送到了，没有重复发"); return; }
+    if (!back.has(h.tid)) return;
+    const s = back.get(h.tid); back.delete(h.tid);
+    io.say(s != null && takeBack(s) ? "刚才那段其实已经送到了，已从输入框清掉" : "刚才放回输入框的那段其实已经送到了，不用再发");
+  };
+  const restore = (tid, msg) => {
+    clearTimeout(timers[tid]); delete timers[tid];
+    if (cur !== t) return;                    // 终端已经关了：留在「待确认」里，下次打开时放回（原来这里直接丢了）
+    const x = take(tid); if (x) { back.set(tid, x.text); putBack(x.text); io.say(msg); }
+  };
+  const epoch = () => (io.epoch && io.epoch()) || null;                       // Mac 认得重复的编号时才有；中台重启就变
+  const arm = (tid, ms) => {
+    clearTimeout(timers[tid]);
+    timers[tid] = setTimeout(() => {
+      const x = cur === t && ((rd(BK) || {})[k]?.p || []).find(y => y.id === tid), left = x ? RESEND - (Date.now() - x.at) : 0;
+      if (x && x.ep && !io.ready() && left > 0) { io.say("连接断了，恢复后自动补发刚才那段"); return arm(tid, left); }
+      restore(tid, io.ready() ? `${WAIT / 1000} 秒没收到 Mac 的回执，内容已放回输入框（可能没送到${x && x.ep ? "；原样再发也不会重复" : "；先看看终端里有没有，再决定重发"}）` : "还没连上 Mac，内容已放回输入框（可能没送到；先看看终端里有没有，再决定重发）");
+    }, ms);
+  };
+  const post = (tid, text) => {
+    arm(tid, WAIT);
+    Promise.resolve(send({ t: "text", text, submit: true, tid })).then(ok => { if (ok === false) restore(tid, "正在重连 Mac，这段还没发出去，已放回输入框"); });   // 远程没连上时 send 回 false
+  };
+  t.resend = () => {                          // 重连好了：还没回执的补发
+    for (const x of (rd(BK) || {})[k]?.p || []) {
+      if (x.ep && x.ep === epoch() && Date.now() - x.at < RESEND) post(x.id, x.text);
+      else restore(x.id, "断线前发的那段没确认送到，已放回输入框：先看看终端里有没有，再决定重发");
+    }
   };
   const go = () => {
     const s = ta.value; if (!s.trim()) return;
-    const tid = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    keep(e => { e.p.push({ id: tid, text: s }); e.d = ""; });
+    const old = [...back].find(x => x[1] === s);                              // 放回来的原样再发：沿用原编号，Mac 收到过就不会再执行
+    const tid = old ? old[0] : Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    if (old) { reused.add(tid); back.delete(tid); }
+    for (const id of back.keys()) back.set(id, null);
+    ta.value = ""; grow();
+    keep(e => { e.p.push({ id: tid, text: s, at: Date.now(), ep: epoch() }); e.d = ""; });
     const hist = (rd(HK) || []).filter(x => x !== s); hist.unshift(s); try { localStorage.setItem(HK, JSON.stringify(hist.slice(0, 30))); } catch {}
     hi = -1;
-    send({ t: "text", text: s, submit: true, tid }); ta.value = ""; grow();
-    timers[tid] = setTimeout(() => {
-      delete timers[tid];
-      let mine = null; keep(e => { mine = e.p.find(x => x.id === tid); e.p = e.p.filter(x => x.id !== tid); });
-      if (mine && cur === t) { putBack(mine.text); io.say("10 秒没收到 Mac 的回执，内容已放回输入框（可能没送到；先看看终端里有没有，再决定重发）"); }
-    }, WAIT);
+    post(tid, s);
   };
   let hi = -1;
-  ta.oninput = () => { grow(); hi = -1; keep(e => { e.d = ta.value; }); };
+  ta.oninput = () => { grow(); hi = -1; touched(); keep(e => { e.d = ta.value; }); };
   ta.onkeydown = ev => {
     if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); go(); return; }
     if (touch || ev.isComposing || (ev.key !== "ArrowUp" && ev.key !== "ArrowDown")) return;
