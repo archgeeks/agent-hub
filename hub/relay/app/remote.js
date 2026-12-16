@@ -291,8 +291,9 @@ const PAGE = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
 const C = { ws: null, box: null, login: null, sn: null, dn: null, seq: 0, inSeq: 0, mac: null, macOnline: false,
   backoff: 1000, timer: null, hb: null, rid: 0, pending: new Map(), waiters: [], loaded: false, term: null,
   macOff: false, usable: false, entering: null,      // 中继明说 Mac 不在线；连上过、脚本也装好了；正在装脚本
-  caps: [], rx: 0, mrx: 0, ping: null, rtt: 0, mute: 0, helloAt: 0, helloTry: 0,     // 最后收到中继 / Mac 消息的时间；发出去还没回的 ping；往返毫秒；Mac 从什么时候起没回应
+  caps: [], rx: 0, mrx: 0, ping: null, rtt: 0, rttLow: 0, mute: 0, helloAt: 0, helloTry: 0,     // 最后收到中继 / Mac 消息的时间；发出去还没回的 ping；往返毫秒；Mac 从什么时候起没回应
   offAt: 0, since: null, downAt: 0, tries: 0, nextAt: 0, conAt: 0,                  // Mac 离线（听到的时间、从几点起）；断线时间、第几次重试、下次什么时候试；这次开始连的时间
+  rb: 0, rbSaid: 0, rbT: null,          // 这个会话收到的文件字节：累计、已经报过的
   keep: null,           // 断线前的会话 {sn, boot, at}：两分钟内连回来接着用（序号也接着走），不用重新握手
   epoch: null };                        // Mac 这次启动的编号；Mac 会按编号去重文字时才有（旧 Mac 没有 → 不自动补发）
 
@@ -307,7 +308,7 @@ function connect() {
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     DG.wsAt = Date.now(); diag("ws-open", { net: navigator.connection?.effectiveType || null });
-    C.backoff = 1000; C.rx = Date.now(); C.tries = 0; clearInterval(C.hb);
+    C.backoff = 1000; C.rx = Date.now(); C.tries = 0; C.rttLow = 0; clearInterval(C.hb);
     // 兜底心跳（后台也走）：有一次 ping 25 秒还没等到中继任何消息 = 断了。按「没回的那次」算，后台定时器被放慢也不会误判
     let out = 0;
     C.hb = setInterval(() => {
@@ -340,6 +341,7 @@ function connect() {
    中继自己会回心跳，测不到 Mac 那一段：Mac 睡着、换网时页面还显示在线，请求一直转圈。所以页面在前台、Mac 8 秒没来消息时，
    同时问两边：Mac（加密的 ping）和中继（文本 ping）。中继也没回 = 这台设备的网断了，重连；中继回了、Mac 没回 = Mac 没回应，
    显示出来、继续等，不重连。Mac 来任何消息都算在。旧 Mac 不认识 ping（hello 里没有这个能力）就不问。 */
+function gotRtt(ms) { C.rtt = C.rtt ? C.rtt * .7 + ms * .3 : ms; C.rttLow = C.rttLow ? Math.min(ms, C.rttLow * 1.2) : ms; }      // rttLow：不排队时的往返，慢慢放宽（换了网会变）
 const wait = () => Math.max(5000, 4 * C.rtt);
 function askMac() {
   if (!C.sn || !C.caps.includes("ping") || C.ping) return;
@@ -445,18 +447,25 @@ async function sendLogin() {
 function resume() {
   C.sn = C.keep.sn; C.keep = null; C.helloAt = 0; C.helloTry = 0; C.mrx = Date.now();
   C.ping = { n: ++C.rid, at: Date.now() };                  // 也当一次「Mac 在吗」
-  send({ t: "resume", n: C.ping.n, got: C.inSeq });
+  send({ t: "resume", n: C.ping.n, got: C.inSeq, rb: C.rb }); C.rbSaid = C.rb;
   dgReady("resumed"); C.downAt = 0; C.tries = 0; C.macOff = false;
   status(); resendPending(); online(true);
 }
 /* 能解压才声明（iOS 16.4 起有；deflate-raw 比 gzip 晚，试一下才知道） */
-const CAPS = (() => { try { new DecompressionStream("deflate-raw"); return ["z"]; } catch { return []; } })();
+const CAPS = (() => { try { new DecompressionStream("deflate-raw"); return ["ack", "z"]; } catch { return ["ack"]; } })();
+/* 文件、图片（带 q 的）收到多少报给 Mac：它据此控制路上排着多少，免得大文件把按键、列表堵在后面 */
+function gotBulk(n) {
+  C.rb += n;
+  if (C.rb - C.rbSaid >= 128 * 1024) return sayBulk();
+  C.rbT ||= setTimeout(sayBulk, 100);
+}
+function sayBulk() { clearTimeout(C.rbT); C.rbT = null; if (C.sn && C.rb > C.rbSaid) { C.rbSaid = C.rb; send({ t: "ack", got: C.rb, rt: Math.round(C.rttLow) || undefined }); } }
 const inflate = async b => new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
 /* 在线列表、「总览变了」由 Mac 推：页面在前台才订 */
 function subLive() { if (C.sn && C.caps.includes("push")) { send({ t: "live", sub: !document.hidden, full: 1 }); C.sub = !document.hidden; } }
 async function hello() {
   C.keep = null;
-  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0; C.helloAt = Date.now(); C.ping = null;
+  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0; C.rb = C.rbSaid = 0; C.helloAt = Date.now(); C.ping = null;
   wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ t: "hello", dn: C.dn, p: PAGE, caps: CAPS })));
 }
 /* 排着队加密、发出：加密是异步的，大请求后面紧跟的小消息会抢先发出去，Mac 看到序号倒退就把大的丢了（2026-12-16） */
@@ -523,16 +532,16 @@ async function onFrame(u) {
   C.inSeq = h.seq; C.mrx = Date.now();
   if (C.mute) { C.mute = 0; status(); }
   if (h.t === "resumed" && C.term) { if (h.attached.includes(C.term.pid)) C.term.resync(); else C.term.attach(); }      // 漏了输出的才重新接
-  if (h.t === "pong" || h.t === "resumed") { if (C.ping && C.ping.n === h.n) { const ms = Date.now() - C.ping.at; C.rtt = C.rtt ? C.rtt * .7 + ms * .3 : ms; C.ping = null; dgRtt(ms); } return; }
+  if (h.t === "pong" || h.t === "resumed") { if (C.ping && C.ping.n === h.n) { const ms = Date.now() - C.ping.at; gotRtt(ms); C.ping = null; dgRtt(ms); } return; }
   if (h.t === "hello") {
     dgReady(C.resend ? "rehello" : C.usable ? "fresh" : "boot");
     C.sn = h.sn; C.mac = h.mac; C.caps = h.caps || []; C.boot = h.boot; C.epoch = C.caps.includes("tid") ? h.boot : null;
-    if (!C.helloTry) { const ms = Date.now() - C.helloAt; C.rtt = C.rtt ? C.rtt * .7 + ms * .3 : ms; }       // 握手也是一次往返
+    if (!C.helloTry) gotRtt(Date.now() - C.helloAt);       // 握手也是一次往返
     C.helloTry = 0; C.helloAt = 0; C.downAt = 0; C.tries = 0; C.macOff = false; C.resend = false;
     status(); resendPending(); online(); return;
   }
   if (h.t === "sent" && h.tid && DG.term.has(String(h.tid))) { diag("req", { c: "term", ms: Date.now() - DG.term.get(String(h.tid)), b: 0, s: h.ok ? 200 : 500 }); DG.term.delete(String(h.tid)); }
-  if (h.t === "http") return onHttp(h, b);
+  if (h.t === "http") { if (h.q) gotBulk(b.length); return onHttp(h, b); }
   if (h.t === "live") { if (h.full) { const t = td.decode(h.z ? await inflate(b) : b); HUB_CACHE.put("/api/live", t, Date.now()); C.entering?.then(() => livePush(JSON.parse(t))); } return; }
   if (h.t === "changed") { C.entering?.then(() => hubChanged(h.what || [])); return; }
   if (h.t === "sent" && !h.ok && !h.tid) say("没送进去：" + (h.error || ""));   // 带 tid 的是文字：网页终端自己提示并放回输入框
@@ -609,7 +618,7 @@ async function tunnelStream(m, port) {
   const p = { id, port, started: false, at: Date.now(), got: 0, boot: C.boot, body: m.body ? new Uint8Array(m.body) : undefined, req: { m: m.method, p: u.pathname + u.search, h } };
   p.idle = () => { C.pending.delete(p.id); dgReq(p, 504, p.got, p.ct); if (p.started) port.postMessage({ fail: "超时" }); else fail(504, "超时"); };
   p.t = setTimeout(p.idle, u.pathname.startsWith("/api/") ? 30000 : IDLE_MS);
-  port.onmessage = ev => { if (ev.data && ev.data.cancel) { clearTimeout(p.t); C.pending.delete(p.id); } };   // 播放器不要这段了
+  port.onmessage = ev => { if (ev.data && ev.data.cancel) { clearTimeout(p.t); if (C.pending.delete(p.id)) send({ t: "cancel", id: p.id }); } };   // 播放器不要这段了
   C.pending.set(id, p);
   send({ t: "http", id, ...p.req }, p.body);
 }

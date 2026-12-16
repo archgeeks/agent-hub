@@ -733,13 +733,19 @@ def make_file_handler(hub, port):
     return F
 
 
+class Web(ThreadingHTTPServer):
+    """默认只让 5 个连接排队（request_queue_size）：浏览器一次要十几个脚本，忙的时候多出来的直接被拒，脚本缺了页面就卡在「加载中」
+    （2026-12-16 压力测试：195 次打开 24 次中招）。"""
+    request_queue_size = 128
+
+
 def serve(port=None, db_path=None, scan_interval=None, initial_scan=True, live_interval=None):
     port = port or config.PORT
     hub = Hub(db_path, scan_interval)
     if initial_scan:
         hub.scan()
-    srv = ThreadingHTTPServer((config.HOST, port), make_handler(hub, port, port + 1))
-    fsrv = ThreadingHTTPServer((config.HOST, port + 1), make_file_handler(hub, port + 1))
+    srv = Web((config.HOST, port), make_handler(hub, port, port + 1))
+    fsrv = Web((config.HOST, port + 1), make_file_handler(hub, port + 1))
     threading.Thread(target=fsrv.serve_forever, daemon=True).start()
     threading.Thread(target=hub.loop, daemon=True).start()
     if live_interval is None:

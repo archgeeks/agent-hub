@@ -68,7 +68,7 @@ async function viewFlow() {
     if (o) {
       const r = runs.find(x => x.id === o.closest(".fb").dataset.id), ok = r ? r.items.filter(i => i.link) : [];
       const k = ok.findIndex(i => i.id === o.dataset.open);
-      if (k >= 0) lightbox(ok.map(i => ({ url: furl(i.link.pid, i.link.rel), video: i.link.video, thumb: fbThumb(r, i), name: `${r.title} · ${i.id}` })), k);
+      if (k >= 0) lightbox(ok.map(i => ({ url: picUrl(furl(i.link.pid, i.link.rel), null, 2048), video: i.link.video, thumb: fbThumb(r, i), name: `${r.title} · ${i.id}` })), k);
       return;
     }
     const b = ev.target.closest("button[data-op]");

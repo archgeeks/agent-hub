@@ -45,7 +45,30 @@ document.addEventListener("error", e => {
   if (t.classList && t.classList.contains("hs-img")) { t.hidden = true; t.parentElement.querySelector(".hs-err").hidden = false; }
 }, true);
 /* 不用写在标签里的事件代码（远程页面的安全策略不允许）：点图切换适应 / 放大，加载失败的图拿掉 */
-document.addEventListener("click", e => { const el = e.target.closest("[data-tog]"); if (el) el.classList.toggle(el.dataset.tog); });
+document.addEventListener("click", e => {
+  const el = e.target.closest("[data-tog]"); if (!el) return;
+  el.classList.toggle(el.dataset.tog);
+  if (el.dataset.orig && !el.classList.contains("fit")) {          // 远程：要看原尺寸了才取原图
+    const u = el.dataset.orig, big = new Image(); delete el.dataset.orig; toast("正在取原图…");
+    big.onload = () => { if (el.isConnected) el.src = u; }; big.onerror = () => { el.dataset.orig = u; toast("原图没取到，再点两下重试"); }; big.src = u;
+  }
+});
+/* 远程看图先小后大（2026-12-16）：格子里 480 宽，大图按屏幕宽度取（几档，好缓存）；先铺手边已有的小图，到了再换；原尺寸才取原图。
+   v = 版本：带上它 Service Worker 就把这张存在设备上，再看不走网络。本机直接用原图。 */
+const PIC_W = [1200, 1600, 2048].find(w => w >= innerWidth * devicePixelRatio) || 2048;
+const picUrl = (u, v, w) => REMOTE && /\.(png|jpe?g|webp)$/i.test(u) ? `${u}?w=${w}${v ? "&v=" + encodeURIComponent(v) : ""}` : u;
+function picBig(u, v, under, title) {
+  const big = picUrl(u, v, PIC_W), t = title ? ` title="${title}"` : "";
+  return big === u ? `<img src="${u}" class="fit" data-tog="fit"${t}>`
+    : `<img src="${under || big}" class="fit${under ? " lowq" : ""}" data-tog="fit" data-orig="${u}"${under ? ` data-big="${big}"` : ""}${t}>`;
+}
+function picWire(root) {
+  root.querySelectorAll("img[data-big]").forEach(img => {
+    const u = img.dataset.big, big = new Image(); delete img.dataset.big;
+    const swap = () => { if (img.isConnected && img.dataset.orig) img.src = u; img.classList.remove("lowq"); };
+    big.onload = swap; big.onerror = () => { img.classList.remove("lowq"); toast("大图没取到，先看小图"); }; big.src = u;
+  });
+}
 document.addEventListener("error", e => { if (e.target && e.target.dataset && e.target.dataset.gone) e.target.remove(); }, true);
 const origBtn = u => REMOTE ? `<button class="btn" data-orig="${esc(u + (u.includes("?") ? "&" : "?") + "orig=1")}">取原件</button>` : "";
 /* 取原件（2026-12-07 改为分块续传）：页面自己经加密通道按 1MB 一块（Range）取，取完再交给浏览器保存。
@@ -224,12 +247,12 @@ function thumb(it, pid) {
     return `<div class="th th-k"><span>${typeLabel(it)}</span><img class="cov" loading="lazy" src="${covUrl(pid, it.id, it.cov)}" data-gone="1"></div>`;
   if (it.kind === "folder") {
     const es = it.entries || [], im = es.find(e => e.kind === "image");
-    if (im) return `<div class="th" style="background-image:url('${furl(pid, im.rel)}')"></div>`;
+    if (im) return `<div class="th" style="background-image:url('${picUrl(furl(pid, im.rel), im.mtime && `${Math.floor(im.mtime)}-${im.size}`, 480)}')"></div>`;
     return es.length ? `<div class="th th-doc">${esc(es.slice(0, 7).map(e => baseName(e.rel)).join("\n"))}</div>`
       : `<div class="th th-k"><span>文件夹</span></div>`;
   }
   const img = (it.files || []).find(isImg);
-  if (img) return `<div class="th" style="background-image:url('${furl(pid, img)}')"></div>`;
+  if (img) return `<div class="th" style="background-image:url('${picUrl(furl(pid, img), null, 480)}')"></div>`;
   if (it.excerpt) return `<div class="th th-doc">${esc(it.excerpt.replace(/^#+\s*/gm, "").split("\n").filter(l => l.trim()).slice(0, 7).join("\n"))}</div>`;
   const cov = ["pdf", "html", "file", "video"].includes(it.kind)
     ? `<img class="cov" loading="lazy" src="/api/thumb/${enc(pid)}/${enc(it.id)}" data-gone="1">` : "";
@@ -280,7 +303,7 @@ let anchorNow = null;
 function viewer(it, pid) {
   const f0 = (it.files || [])[0];
   switch (it.kind) {
-    case "image": return `<div class="vimg"><img src="${furl(pid, f0)}" class="fit" data-tog="fit" title="点击切换适应窗口 / 原尺寸"></div>`;
+    case "image": return `<div class="vimg">${picBig(furl(pid, f0), (it.vs || {})[f0], it.cov && covUrl(pid, it.id, it.cov), "点击切换适应窗口 / 原尺寸")}</div>`;
     case "gallery": return `<div id="gal"></div>`;
     case "pdf": if (REMOTE) return `<div class="pdfp" id="pdfp" data-u="${furl(pid, f0)}">加载中…</div>`;
     // fallthrough
@@ -294,13 +317,13 @@ function viewer(it, pid) {
   }
 }
 function gallery(it, pid) {
-  const files = it.files; let cur = -1, pick = [];
+  const files = it.files, ver = f => (it.vs || {})[f], small = f => picUrl(furl(pid, f), ver(f), 480); let cur = -1, pick = [];
   const box = $("#gal");
   const grid = () => {
     cur = -1; anchorNow = null; setAnchor();
     box.innerHTML = `<div class="row" style="margin-bottom:8px"><span class="sub">点图放大，左右键翻页；勾两张可以对比</span><span class="spacer"></span>
       <button class="btn" id="cmp" ${pick.length === 2 ? "" : "disabled"}>对比所选 ${pick.length}/2</button></div>
-      <div class="ggrid">${files.map((f, i) => `<div class="gi${pick.includes(i) ? " pk" : ""}"><img loading="lazy" src="${furl(pid, f)}" data-i="${i}">
+      <div class="ggrid">${files.map((f, i) => `<div class="gi${pick.includes(i) ? " pk" : ""}"><img loading="lazy" src="${small(f)}" data-i="${i}">
         <label><input type="checkbox" data-i="${i}" ${pick.includes(i) ? "checked" : ""}> ${esc(f.split("/").pop())}</label></div>`).join("")}</div>`;
     box.querySelectorAll("img").forEach(im => im.onclick = () => one(+im.dataset.i));
     box.querySelectorAll("input").forEach(cb => cb.onchange = () => {
@@ -313,14 +336,15 @@ function gallery(it, pid) {
     box.innerHTML = `<div class="row" style="margin-bottom:8px"><button class="btn" id="back">← 全部</button>
       <button class="btn" id="prev">上一张</button><button class="btn" id="next">下一张</button>
       <span class="sub">${i + 1} / ${files.length} · ${esc(files[i])}</span></div>
-      <div class="vimg"><img src="${furl(pid, files[i])}" class="fit" data-tog="fit"></div>`;
+      <div class="vimg">${picBig(furl(pid, files[i]), ver(files[i]), small(files[i]))}</div>`;
+    picWire(box);
     $("#back").onclick = grid; $("#prev").onclick = () => one((i - 1 + files.length) % files.length); $("#next").onclick = () => one((i + 1) % files.length);
   };
   const compare = () => {
     const [a, b] = pick; anchorNow = `${files[a].split("/").pop()} ↔ ${files[b].split("/").pop()}`; setAnchor();
     box.innerHTML = `<div class="row" style="margin-bottom:8px"><button class="btn" id="back">← 全部</button>
       <span class="sub">左：${esc(files[a].split("/").pop())}　右：${esc(files[b].split("/").pop())}　拖动滑杆</span></div>
-      <div class="cmp"><img src="${furl(pid, files[b])}"><div class="top" id="ctop"><img src="${furl(pid, files[a])}"></div></div>
+      <div class="cmp"><img src="${picUrl(furl(pid, files[b]), ver(files[b]), PIC_W)}"><div class="top" id="ctop"><img src="${picUrl(furl(pid, files[a]), ver(files[a]), PIC_W)}"></div></div>
       <input type="range" id="crng" min="0" max="100" value="50" style="width:100%">`;
     const set = v => { $("#ctop").style.clipPath = `inset(0 ${100 - v}% 0 0)`; };
     set(50); $("#crng").oninput = e => set(+e.target.value); $("#back").onclick = grid;
@@ -351,7 +375,7 @@ function folderView(it, pid, iid) {
       ${REMOTE ? origBtn(u) : `<button class="btn" data-op="open">用本机程序打开</button><button class="btn ghost" data-op="reveal">在访达中显示</button>`}</div>`;
     let body;
     switch (e.kind) {
-      case "image": body = `<div class="vimg"><img src="${u}" class="fit" data-tog="fit"></div>`; break;
+      case "image": body = `<div class="vimg">${picBig(u, e.mtime && `${Math.floor(e.mtime)}-${e.size}`)}</div>`; break;
       case "pdf": body = REMOTE ? `<div class="pdfp" id="pdfp" data-u="${u}">加载中…</div>` : `<iframe class="vframe" src="${u}"></iframe>`; break;
       case "html": body = REMOTE ? remoteHtml(pid, e.rel) : `<iframe class="vframe" src="${u}"></iframe>`; break;
       case "video": body = REMOTE ? `<div class="rvid" data-u="${u}"></div>` : `<video class="vvideo" src="${u}" controls playsinline></video>`; break;
@@ -417,6 +441,7 @@ async function viewItem(pid, iid) {
       <div id="notes">${notesHtml(r.notes)}</div>
       <div class="addnote"><input id="anchor" placeholder="位置（可空，如图名、页码、房间）"><textarea id="ntext" placeholder="随手记一笔；需要 agent 改的，直接在终端里说更快"></textarea>
       <div class="row"><span class="spacer"></span><button class="btn" id="nsend">记下</button></div></div></details>`;
+  picWire($("#main"));
   if ($("#pdfp")) pdfPages($("#pdfp"));
   if ($(".rvid")) remoteVideo($(".rvid"));
   if (it.kind === "gallery") gallery(it, pid);

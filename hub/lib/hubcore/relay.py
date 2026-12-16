@@ -14,6 +14,7 @@
 - 配置 ~/.agents/hub/relay.json（600）：{url, mac_token, enabled, pw_salt, pw_p}
   设备 ~/.agents/hub/devices.json（600）：{设备号: {key(S), state, name, ua, created, paired, seen, exp, fails, ks, ks_issued, ks_used}}
 """
+import collections
 import hashlib
 from pathlib import Path
 import hmac
@@ -64,6 +65,8 @@ SMALL = 10 * 1024 * 1024    # ≤ 这么大的文件直接传原件
 ORIG_MAX = 300 * 1024 * 1024    # 取原件的上限（浏览器里要整份解密、拼起来）
 RANGE_CAP = 4 * 1024 * 1024     # 视频等按片段取时，一次最多给这么多
 PART = 128 * 1024           # 加密通道里一条消息最多带这么多正文（原来 768KB：慢网下一块好几秒，心跳、按键都排在后面）
+BULK_PART = 64 * 1024       # 文件、图片一块多大：小一点，按键最多等这一块
+WIN0, WIN_MIN, WIN_MAX, WIN_STUCK = 256 * 1024, 128 * 1024, 4 * 1024 * 1024, 15      # 文件的在途上限：起步、最小、最大；多少秒没确认就当丢了
 PREVIEW_DIR = config.HUB_HOME / "preview"
 SPEED_MAX = 8 * 1024 * 1024     # 测速：一次最多回这么多随机字节
 VIDEO_PV = ["-vf", "scale=-2:'min(720,ih)'", "-b:v", "1500k", "-maxrate", "2000k", "-bufsize", "3000k",
@@ -98,6 +101,9 @@ def push_box(s_key):
 ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|(project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
 ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload"
                         r"|project/confirm|project/ignore|project/new|project/session|upload|project/remove|project/remove-info|project/restore)$")
+
+
+BULK = re.compile(r"^/(f/|api/(cover|thumb|htmlshot|flow/thumb|speedtest)[/?])")       # 文件、图片：让着按键和列表
 
 
 def allowed(method, path):
@@ -370,6 +376,37 @@ def _img_preview(src):
     return out.read_bytes()
 
 
+def _img_fit(src, width):
+    """图片按屏幕宽度给一份小的：返回 (类型, 内容)，None = 给原图就好（动图、矢量、本来就小、转了反而大）。
+    转 JPEG（质量 82）；有透明的留 PNG，不然透明处会变底色。"""
+    if not re.search(r"\.(png|jpe?g|webp)$", src, re.I) or not shutil.which("sips", path=TOOL_PATH):
+        return None
+    size = os.path.getsize(src)
+    for ext, ct in (("jpg", "image/jpeg"), ("png", "image/png")):
+        out = _cache(src, f"w{width}", ext)
+        if out.exists():
+            return ct, out.read_bytes()
+    info = subprocess.run([_tool("sips"), "-g", "pixelWidth", "-g", "hasAlpha", src], capture_output=True, text=True, timeout=60).stdout
+    m = re.search(r"pixelWidth: (\d+)", info)
+    if not m or (int(m.group(1)) <= width and size <= 300 * 1024):
+        return None
+    alpha = "hasAlpha: yes" in info
+    out = _cache(src, f"w{width}", "png" if alpha else "jpg")
+    tmp = out.with_name(f"{out.stem}.part.{threading.get_ident()}{out.suffix}")
+    cmd = [_tool("sips")] + ([] if alpha else ["-s", "format", "jpeg", "-s", "formatOptions", "82"])
+    if int(m.group(1)) > width:
+        cmd += ["--resampleWidth", str(width)]
+    subprocess.run([*cmd, src, "--out", str(tmp)], capture_output=True, timeout=120)
+    if not tmp.exists():
+        return None
+    data = tmp.read_bytes()
+    if not data or len(data) >= size:
+        tmp.unlink()
+        return None
+    os.replace(tmp, out)
+    return ("image/png" if alpha else "image/jpeg"), data
+
+
 def _pdf_pages(src):
     r = subprocess.run([_tool("pdfinfo"), src], capture_output=True, text=True, timeout=60)
     m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
@@ -394,6 +431,67 @@ def _log(line):
     L(line, "remote.log")
 
 
+class Window:
+    """文件、图片的流量窗口：已经发出、设备还没确认收到的，不超过 size。
+    不限的话，慢网上几 MB 的文件全排在路上，终端按键、列表都得等它传完；限住了，它们最多等 size ÷ 带宽。
+    size 按实测调：2 × 最近几秒最快的送达速度 × 往返时间。往返取两个里大的：设备用小消息量的（可能是换线路之前的旧值）；
+    路上空了以后第一批块的送达时间 ÷ 1.5（没有排队，但带着传输时间，所以打个折）。
+    没到顶时送达速度 ≈ size ÷ 往返，于是每趟翻倍，快的网很快涨上去，不拖慢下载。"""
+
+    def __init__(self, clock=time.time):
+        self.clock, self.cond = clock, threading.Condition()
+        self.size, self.sent, self.acked = WIN0, 0, 0
+        self.marks, self.rates, self.moved = collections.deque(), collections.deque(), clock()
+        self.first = None                        # 路上空了以后，最快的一次送达用时
+
+    def take(self, n, alive):
+        """等到能再发 n 字节。alive() 变假（断线、不要了）就不等了，返回 False。"""
+        with self.cond:
+            while True:
+                if not alive():
+                    return False
+                now, out = self.clock(), self.sent - self.acked
+                if out < self.size:                       # 还没满就再放一块（最多超出一块）：要是非得整块放得下，窗口会卡在两块大小涨不上去
+                    break
+                if now - self.moved > WIN_STUCK:          # 确认丢了、或设备那头卡住：别永远停在这里
+                    self.acked = self.sent
+                    self.marks.clear()
+                    continue
+                self.cond.wait(0.5)
+            if out <= 0:
+                self.moved, self.first = now, None
+            self.sent += n
+            self.marks.append((self.sent, now, self.acked))
+            return True
+
+    def ack(self, got, rtt=None):
+        with self.cond:
+            now = self.clock()
+            if got <= self.acked:
+                return
+            self.acked, self.moved, m = got, now, None
+            self.sent = max(self.sent, got)
+            while self.marks and self.marks[0][0] <= got:
+                m = self.marks.popleft()
+            if m and now > m[1]:
+                took = now - m[1]
+                self.rates.append((now, (got - m[2]) / took))       # 从发出它到现在，一共送到了多少
+                while now - self.rates[0][0] > 5:
+                    self.rates.popleft()
+                best = max(r for _, r in self.rates)
+                self.first = min(self.first or took, took)
+                self.size = int(min(WIN_MAX, max(WIN_MIN, 2 * best * max(min(rtt or 0, took), self.first / 1.5))))
+            self.cond.notify_all()
+
+    def restart(self, got):
+        """断线回来：路上的当都丢了，从设备说的数接着算。"""
+        with self.cond:
+            self.sent = self.acked = got
+            self.marks.clear()
+            self.moved = self.clock()
+            self.cond.notify_all()
+
+
 class Session:
     """一台设备上一个页面这一次连上：会话编号、两个方向的序号、接上的终端。同一台设备可以有几个（多个页面）。"""
 
@@ -406,6 +504,8 @@ class Session:
         self.seq_in = self.seq_out = 0
         self.attaches, self.live, self.live_sig, self.live_at = {}, False, None, 0
         self.offline = None                      # 断线的时间；None = 连着
+        self.win = Window() if "ack" in self.caps else None      # 设备会报收到多少才限；旧页面不限
+        self.cancelled = collections.deque(maxlen=200)           # 设备不要了的请求（划走的图、拖过去的视频段）
         self.lock = threading.Lock()
 
     def stop(self):
@@ -515,6 +615,7 @@ class Relay:
         self.api = api or self._local_api       # 测试时换成假的：api(方法, 路径, 正文) → (状态, 类型, 字节)
         self.resolve = resolve                  # (项目编号, 相对路径) → 本机文件路径或 None（server 给；规则同 8766 文件服务）
         self.pool = ThreadPoolExecutor(max_workers=6)
+        self.bulk = ThreadPoolExecutor(max_workers=6)           # 文件、图片单独一池：等窗口时占着线程，不能把接口请求堵住
         self.ws = None
         self.transport = transport          # 测试时换成假的：transport(bytes) 代替 ws.send
         self.state, self.err, self.since = "off", None, None
@@ -856,8 +957,17 @@ class Relay:
         pid = head.get("pid")
         if t == "ping":                                      # 页面问「Mac 还在吗」：中继自己回的心跳测不到 Mac 这一段
             return self.send(sess, {"t": "pong", "n": head.get("n")})
+        if t == "ack":                                       # 文件收到多少了（这个会话累计）
+            if sess.win and isinstance(head.get("got"), int):
+                rt = head.get("rt")
+                sess.win.ack(head["got"], rt / 1000 if isinstance(rt, (int, float)) and rt > 0 else None)
+            return None
+        if t == "cancel":
+            return sess.cancelled.append(head.get("id"))
         if t == "resume":                                    # 断线回来接着用：告诉它哪些终端还接着、哪些漏了输出要重新接
             got = head.get("got") if isinstance(head.get("got"), int) else -1
+            if sess.win and isinstance(head.get("rb"), int):
+                sess.win.restart(head["rb"])
             att = {p: a for p, a in sess.attaches.items() if a.alive}
             lost = [p for p, a in att.items() if a.last_seq > got]
             sess.live_sig, sess.live_at = None, 0
@@ -911,7 +1021,7 @@ class Relay:
                 _log(f"http deny via=relay:{name} {m} {p.split('?')[0]}")
                 return self.send(sess, {"t": "http", "id": rid, "s": 403, "h": {"ct": "application/json"}, "part": 0, "end": True},
                                  json.dumps({"error": "远程不能做这个操作（只能在 Mac 本机）"}, ensure_ascii=False).encode())
-            self.pool.submit(self._http, sess, name, rid, m, p, head.get("h") or {}, body)
+            (self.bulk if BULK.match(p) else self.pool).submit(self._http, sess, name, rid, m, p, head.get("h") or {}, body)
         elif t == "screen":                                  # 快照：Terminal 窗口此刻的文字（旧包装用）
             s = self.live.screen(pid) if isinstance(pid, int) else None
             self.live.mark_seen(pid)
@@ -1039,12 +1149,17 @@ class Relay:
         if path.startswith("/api/") and not path.startswith("/api/speedtest") and re.match(r"application/json|text/", hdrs.get("ct") or ""):
             z, data = squeeze(sess, data)
         hdrs = {**hdrs, **z, "len": len(data)}            # 正文总长：手机边收边播时要先知道
-        n = max(1, -(-len(data) // PART))
+        big = bool(BULK.match(path))
+        win, size = sess.win if big and not path.startswith("/api/speedtest") else None, BULK_PART if big else PART       # 测速要测满，不限
+        n = max(1, -(-len(data) // size))
+        alive = lambda: not sess.offline and self.sess.get(sess.sn) is sess and rid not in sess.cancelled      # noqa: E731
         for i in range(n):
-            if sess.offline and i:                        # 传到一半断了：手机会重新要，别再算了发
+            chunk = data[i * size:(i + 1) * size]
+            if i and not alive():                         # 传到一半断了（手机会重新要）、或不要了：别再发
                 break
-            self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1},
-                      data[i * PART:(i + 1) * PART])
+            if win and chunk and not win.take(len(chunk), alive):
+                break
+            self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1, **({"q": 1} if win else {})}, chunk)
 
     def _answer(self, name, method, path, hin, body):
         try:
@@ -1102,6 +1217,10 @@ class Relay:
                 if not pv:
                     return 409, {"ct": "application/json"}, b'{"error": "preview not ready"}'
                 f, size, ct = str(pv), os.path.getsize(pv), "video/mp4"
+        if kind == "image" and (q.get("w") or [""])[0].isdigit():              # 先给屏幕够用的大小，点「原尺寸」再取原图
+            r = _img_fit(f, min(2048, max(320, int(q["w"][0]))))
+            if r:
+                return 200, {"ct": r[0], "size": size, "preview": 1}, r[1]
         rng = hin.get("range")
         if rng:
             m = re.match(r"bytes=(\d*)-(\d*)", rng)

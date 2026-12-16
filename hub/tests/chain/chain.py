@@ -112,6 +112,7 @@ class FakeHub:
     """假的中台接口：两个编造的项目、一个在线 agent；测试里改 names / title 就相当于 Mac 上有了新内容。"""
     def __init__(self):
         self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
+        self.item = None
         self.posts, self.post_delay, self.t0 = 0, 0, time.time()
 
     def __call__(self, m, p, b):
@@ -140,6 +141,8 @@ class FakeHub:
                  "status": "## 当前状态\n" + self.status, "summaries_on": False, "exists": True}
         elif path in ("/api/recent", "/api/search"):
             j = []
+        elif path.startswith("/api/item/"):
+            j = {"item": self.item, "project": {"id": "p1", "name": self.names["p1"]}, "notes": [], "history": []}
         elif path == "/api/portal":
             j = {"installed": False}
         return 200, "application/json", json.dumps(j, ensure_ascii=False).encode()
@@ -933,6 +936,125 @@ def push(mac):
     return ok, info
 
 
+def bulk(mac):
+    """S7 大文件不堵交互：手机下行 2 Mbps、往返 0.2 秒，下载 5MB 原件时每半秒问一次 Mac；对照不限窗口（旧页面）。快网上不拖慢下载。"""
+    b, info = Browser(), {}
+    big = TMP / "big.bin"
+    data = os.urandom(5 * 1024 * 1024)
+    big.write_bytes(data)
+    mac.R.resolve = lambda pid, rel: str(big) if rel.startswith("big") else None
+    sha = hashlib.sha256(data).hexdigest()
+    get = """(async u => { const t = Date.now(), r = await fetch(u), a = await r.arrayBuffer(), h = await crypto.subtle.digest('SHA-256', a);
+      return [Date.now() - t, [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join('')]; })"""
+    run = """(async () => { const get = %s; let done = false; const pings = [];
+      const f = get('/f/p1/big.bin?orig=1&x=' + Math.random()).then(x => { done = true; return x; });
+      await new Promise(r => setTimeout(r, 1500));
+      while (!done) { const t = Date.now(); await fetch('/api/ping'); pings.push(Date.now() - t); await new Promise(r => setTimeout(r, 500)); }
+      pings.sort((a, b) => a - b);
+      return { n: pings.length, p50: pings[Math.floor(pings.length / 2)], p90: pings[Math.max(0, Math.ceil(pings.length * .9) - 1)], file: await f }; })()""" % get
+
+    def slow(tag, on):
+        win = [s.win for s in mac.R.sess.values()]
+        for s in mac.R.sess.values():
+            s.win = s.win if on else None
+        ctl("rate?kbps=2000")
+        ctl("delay?ms=100")
+        try:
+            r = b.js(run, timeout=90)
+        finally:
+            ctl("rate?kbps=0")
+            ctl("delay?ms=0")
+        for s, w in zip(mac.R.sess.values(), win):
+            s.win = w
+        info[tag] = {"问到 Mac p50/p90 毫秒": [r["p50"], r["p90"]], "次数": r["n"], "文件秒": round(r["file"][0] / 1000, 1), "完整": r["file"][1] == sha}
+        return r
+    try:
+        login_page(b, mac)
+        time.sleep(2)
+        b.js("location.hash = '#/recent'; 1")
+        time.sleep(1)
+        old = slow("不限（对照）", False)
+        new = slow("限在途", True)
+        # 快网、往返 0.2 秒：窗口会自己涨，不拖慢下载
+        ctl("delay?ms=100")
+        fast = [b.js(f"{get}('/f/p1/big.bin?orig=1&y={i}')", timeout=60) for i in range(2)]
+        info["快网下载毫秒"] = [x[0] for x in fast]
+        info["窗口涨到 KB"] = max(s.win.size for s in mac.R.sess.values()) // 1024
+        # 不要了就停：取消后 Mac 不再往外发
+        sent = lambda: max(s.win.sent for s in mac.R.sess.values())
+        ctl("rate?kbps=2000")
+        b.js("(async () => { const c = new AbortController(); fetch('/f/p1/big.bin?orig=1&z=1', { signal: c.signal }).then(r => r.arrayBuffer()).catch(() => 0); await new Promise(r => setTimeout(r, 2500)); c.abort(); })()")
+        time.sleep(2)
+        n = sent()
+        time.sleep(2)
+        info["取消后还发了 KB"] = (sent() - n) // 1024
+        # 传到一半断线：文件报失败（页面自己分块重试），别的照常，窗口不卡死
+        b.js("window.__f = null; fetch('/f/p1/big.bin?orig=1&w=1').then(r => r.arrayBuffer()).then(() => { window.__f = 'ok'; }, () => { window.__f = 'fail'; }); 1")
+        time.sleep(2)
+        ctl("rate?kbps=0")
+        ctl("reset")
+        assert b.until("!!window.__f", 10), "断线后文件请求没有结果"
+        t = b.js(f"{get}('/f/p1/big.bin?orig=1&v=1')", timeout=40)
+        info["断线后再下"] = [t[1] == sha, t[0]]
+    finally:
+        ctl("rate?kbps=0")
+        ctl("delay?ms=0")
+        mac.R.resolve = None
+        b.close()
+    ok = (info["限在途"]["完整"] and new["p90"] <= 1500 and new["p90"] < old["p90"] / 3 and new["file"][0] < old["file"][0] * 1.25
+          and all(x[1] == sha for x in fast) and fast[1][0] < 5000 and info["取消后还发了 KB"] == 0 and info["断线后再下"][0] and t[0] < 10000)
+    return ok, info
+
+
+def pics(mac):
+    """③ 图片先小后大：格子取 480 宽、大图取屏幕宽度、点原尺寸才取原图；看过的存在设备上不再问 Mac。"""
+    import struct
+    import zlib
+    b, hub, info = Browser(), mac.hub, {}
+    rnd = os.urandom(9000)
+    ck = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))      # noqa: E731
+    rows = b"".join(b"\0" + (rnd[y % 900:] + rnd)[:2400 * 3] for y in range(1200))
+    pic = TMP / "pic.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", 2400, 1200, 8, 2, 0, 0, 0)) + ck(b"IDAT", zlib.compress(rows, 0)) + ck(b"IEND", b""))
+    asked = []
+    file_ = mac.R._file
+    mac.R._file = lambda path, hin: (asked.append(path.split("?")[-1] if "?" in path else "原图"), file_(path, hin))[1]
+    mac.R.resolve = lambda pid, rel: str(pic)
+    hub.item = {"id": "g1", "pid": "p1", "kind": "gallery", "title": "示例图集", "files": ["a.png", "b.png"], "vs": {"a.png": "1-1", "b.png": "2-2"}, "path": "图"}
+    width = "(document.querySelector('.vimg img') || {}).naturalWidth"
+    try:
+        login_page(b, mac)
+        b.js("location.hash = '#/i/p1/g1'; 1")
+        assert b.until("[...document.querySelectorAll('.ggrid img')].filter(i => i.naturalWidth).length === 2", 15), "格子没出图"
+        info["格子"] = [b.js("document.querySelector('.ggrid img').naturalWidth"), sorted(asked)]
+        asked.clear()
+        ctl("delay?ms=300")
+        b.js("document.querySelector('.ggrid img').click(); 1")
+        time.sleep(0.2)
+        info["点开先有小图"] = [b.js(width), b.js("document.querySelector('.vimg img').classList.contains('lowq')")]
+        assert b.until(f"{width} === 1200", 10), "大图没换上"
+        info["大图到了"] = [b.js("document.querySelector('.vimg img').classList.contains('lowq')"), list(asked)]
+        ctl("delay?ms=0")
+        asked.clear()
+        b.js("document.querySelector('.vimg img').click(); 1")
+        assert b.until(f"{width} === 2400", 10), "原图没换上"
+        info["原尺寸"] = list(asked)
+        asked.clear()
+        time.sleep(0.5)
+        b.cdp.call("Page.reload")
+        assert b.until("[...document.querySelectorAll('.ggrid img')].filter(i => i.naturalWidth).length === 2", 15), "重开没出图"
+        b.js("document.querySelector('.ggrid img').click(); 1")
+        assert b.until(f"{width} === 1200", 10), "重开后大图没出"
+        info["再看不问 Mac"] = list(asked)
+    finally:
+        ctl("delay?ms=0")
+        mac.R._file, mac.R.resolve = file_, None
+        hub.__init__()
+        b.close()
+    want = {"格子": [480, ["w=480&v=1-1", "w=480&v=2-2"]], "点开先有小图": [480, True], "大图到了": [False, ["w=1200&v=1-1"]], "原尺寸": ["原图"], "再看不问 Mac": []}
+    return info == want, info
+
+
 def update(mac):
     """外壳缓存优先之后的换版：正在用时不打断、提示并给「立即更新」；刷新后整套换新；新版缺一个文件就整套不换，继续用旧的。"""
     b = Browser()
@@ -1114,7 +1236,7 @@ def text(mac):
     return info == want, info
 
 
-SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "update": update}
+SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
 
 
 def main():

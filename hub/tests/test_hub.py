@@ -127,10 +127,9 @@ class Flow(unittest.TestCase):
 class Server(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from http.server import ThreadingHTTPServer
         hub = server.Hub(Path(ENV["HUB_HOME"]) / "server.db", scan_interval=0)
         hub.scan()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        cls.srv = server.Web(("127.0.0.1", 0), None)
         cls.port = cls.srv.server_address[1]
         cls.srv.RequestHandlerClass = server.make_handler(hub, cls.port)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -148,6 +147,22 @@ class Server(unittest.TestCase):
                 return resp.status, resp.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
+
+    def test_burst(self):
+        """浏览器一次开十几个连接：服务正忙、还没来得及接时也要能排上队，不能拒绝（脚本缺一个页面就卡住）。"""
+        import socket
+        srv, socks = server.Web(("127.0.0.1", 0), None), []          # 故意不开始接
+        try:
+            for _ in range(40):
+                socks.append(socket.create_connection(srv.server_address, timeout=2))
+            for s in socks:                                           # 被拒的连接一读就报错
+                s.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    s.recv(1)
+        finally:
+            for s in socks:
+                s.close()
+            srv.server_close()
 
     def test_api(self):
         code, body = self.req("/api/overview")
@@ -729,6 +744,8 @@ class RelayLink(unittest.TestCase):
             self.dev_send(d, ks, {"t": "http", "sn": sn, "seq": seq, "id": 1, "m": "GET", "p": p})
             R.pool.shutdown(wait=True)
             R.pool = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=6)
+            R.bulk.shutdown(wait=True)
+            R.bulk = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=6)
             ms = [(h, b) for h, b in self.mac_msgs(d, ks) if h["t"] == "http"]
             return ms[0][0]["h"], b"".join(b for _, b in ms)
         new, old = page("N", ["z"]), page("O", None)
@@ -774,6 +791,78 @@ class RelayLink(unittest.TestCase):
         self.dev_send(d, ks, {"t": "resume", "sn": new, "seq": 4, "n": 1, "got": 0})
         R.pool.shutdown(wait=True)
         self.assertEqual(changed(), [["overview"]])
+
+    def test_img_fit(self):
+        """远程看图按屏幕宽度给小的：不透明转 JPEG、透明留 PNG、本来就小给原图；只在带 w 时；原片一改就重转。"""
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import zlib
+        if not shutil.which("sips"):
+            self.skipTest("没有 sips")
+        rnd = os.urandom(1200 * 4)
+
+        def png(name, w, h, ch):
+            rows = b"".join(b"\0" + bytes((rnd[(x * 7 + y * 13) % len(rnd)]) for x in range(w * ch)) for y in range(h))
+            ck = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))      # noqa: E731
+            (self.files / name).write_bytes(b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6 if ch == 4 else 2, 0, 0, 0))
+                                            + ck(b"IDAT", zlib.compress(rows, 0)) + ck(b"IEND", b""))
+        png("a.png", 1200, 300, 3), png("b.png", 1200, 300, 4), png("c.png", 60, 40, 3)
+        get = lambda p: self.R._file("/f/p/" + p, {})      # noqa: E731
+        wide = lambda b, ext: (lambda f: (f.write_bytes(b), subprocess.run(["sips", "-g", "pixelWidth", str(f)], capture_output=True, text=True).stdout.split()[-1])[1])(self.files / ("o." + ext))      # noqa: E731
+        st, h, b = get("a.png?w=480&v=1")
+        self.assertEqual((st, h["ct"], wide(b, "jpg")), (200, "image/jpeg", "480"))
+        self.assertLess(len(b), (self.files / "a.png").stat().st_size / 2)
+        self.assertEqual(get("a.png?w=480")[2], b)
+        st, h, b = get("b.png?w=480")
+        self.assertEqual((h["ct"], wide(b, "png")), ("image/png", "480"))
+        self.assertEqual(get("c.png?w=480")[2], (self.files / "c.png").read_bytes())
+        self.assertEqual(get("a.png")[2], (self.files / "a.png").read_bytes())
+        png("a.png", 900, 300, 3)
+        self.assertEqual(wide(get("a.png?w=1200")[2], "jpg"), "900")
+
+    def test_bulk_window(self):
+        """文件的流量窗口：慢网上路上排得少（别的消息等得短），快网上涨够、不拖慢；确认丢了不会卡死；取消、断线就停。"""
+        M = self.relay_mod
+
+        def link(bps, rtt, total, told=None):
+            """模拟一条线路：返回 (用时, 排队最久多少秒, 最后窗口)。"""
+            now = [0.0]
+            w = M.Window(clock=lambda: now[0])
+            free, acks, sent, got, worst = 0.0, [], 0, 0, 0.0
+            while got < total:
+                while sent < total and w.sent - w.acked < w.size:
+                    self.assertTrue(w.take(M.BULK_PART, lambda: True))
+                    sent += M.BULK_PART
+                    free = max(free, now[0] + rtt / 2) + M.BULK_PART / bps
+                    worst = max(worst, free - now[0] - rtt / 2)
+                    acks.append((free + rtt / 2, sent))
+                now[0], got = acks.pop(0)
+                w.ack(got, rtt if told is None else told)
+            return now[0], worst, w.size
+        mb = 1024 * 1024
+        t, worst, size = link(250_000, 0.3, 5 * mb)                  # 2 Mbps：起步那一下之后排队很短，总时间几乎不变
+        self.assertLess(t, 5 * mb / 250_000 * 1.1)
+        self.assertLess(worst, 1.2)
+        self.assertLess(size, 300 * 1024)
+        t, _, size = link(5_000_000, 0.5, 20 * mb)                   # 40 Mbps、往返半秒：涨得上去
+        self.assertLess(t, 20 * mb / 5_000_000 + 4)
+        self.assertGreater(size, 2 * mb)
+        t, _, size = link(5_000_000, 0.5, 20 * mb, told=0.003)       # 设备报的往返是换线路前的旧值：照样涨得上去
+        self.assertLess(t, 20 * mb / 5_000_000 + 8)
+        self.assertLess(link(250_000, 0.3, 20 * mb, told=0.003)[2], 400 * 1024)      # 慢网上不会越涨越大
+        # 确认丢了：等一阵当它丢了，接着发；断线、取消：不等
+        now = [0.0]
+        w = M.Window(clock=lambda: now[0])
+        w.take(M.WIN0, lambda: True)
+        w.cond.wait = lambda t: now.__setitem__(0, now[0] + t)
+        self.assertTrue(w.take(1000, lambda: True))
+        self.assertGreater(now[0], M.WIN_STUCK)
+        w.take(M.WIN0, lambda: True)
+        self.assertFalse(w.take(1000, lambda: False))
+        w.restart(123)
+        self.assertEqual((w.sent, w.acked), (123, 123))
 
     def test_awake_on_ac(self):
         """接电源合盖不睡：远程开着才挡；关了远程、关了开关就放开；进程没了会补上。"""

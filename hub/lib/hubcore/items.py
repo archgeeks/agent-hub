@@ -525,6 +525,14 @@ def q_item(db, pid, iid):
     if not r or not p:
         return None
     it = _row(r)
+    vs = {}                                  # 图片的版本（修改时间-大小）：远程按屏幕大小取的图带上它，设备上就能缓存
+    for rel in (it.get("files") or [])[:500] if it.get("kind") in ("image", "gallery") else []:
+        try:
+            st = os.stat(os.path.join(p["root"] or "", rel))
+            vs[rel] = f"{int(st.st_mtime)}-{st.st_size}"
+        except OSError:
+            pass
+    it["vs"] = vs
     return {"item": it, "project": dict(p), "notes": thread(read_feedback(p["root"], iid)),
             "history": [e for e in read_feedback(p["root"], iid) if e.get("type") == "status"]}
 

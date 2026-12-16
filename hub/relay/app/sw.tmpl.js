@@ -9,6 +9,7 @@ const COV = "hub-cov", COV_MAX = 400;
 /* PDF 页图（/f/…?page=N&w=…&v=版本，JPEG 一页约 0.15MB）：同理先用本机缓存（2026-12-07 用户定：烂网络下看过的页别再走网络）。
    版本是 PDF 的修改时间 + 大小，改过的 PDF 地址就变了，旧页不会被拿来用；只存最近 PDF_MAX 页（约 45MB），多了先删最早的。
    Mac 那边也缓存着转好的页（省重转），两边各管一件事。 */
+/* 按屏幕大小取的图片（/f/…?w=宽&v=版本）同理，和页图放一起。 */
 const PDFC = "hub-pdf", PDF_MAX = 300;
 const SHELL = __SHELL__;
 /* 每个文件的哈希（打包时算好）：刚部署完的几十秒里，Cloudflare 各节点新旧文件混着给（2026-12-16 实测），光凭「都下载到了」会把新旧混存到下次部署。
@@ -34,7 +35,7 @@ self.addEventListener("fetch", e => {
   const u = new URL(e.request.url);
   if (u.origin !== location.origin || u.pathname.startsWith("/ws/")) return;
   if ((u.pathname.startsWith("/api/cover/") || u.pathname.startsWith("/api/flow/thumb/")) && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, COV, COV_MAX, "image/jpeg"));
-  if (u.pathname.startsWith("/f/") && u.searchParams.get("page") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, PDFC, PDF_MAX, "image/jpeg"));
+  if (u.pathname.startsWith("/f/") && (u.searchParams.get("page") || u.searchParams.get("w")) && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, PDFC, PDF_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/api/") || u.pathname.startsWith("/f/")) return e.respondWith(viaPage(e));
   if (e.request.method !== "GET") return;
   const path = u.pathname === "/index.html" ? "/" : u.pathname;           // /index.html 会被跳转到 /，存的是 /

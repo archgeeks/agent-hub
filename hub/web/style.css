@@ -195,6 +195,7 @@ h3.grp { font-size: 13px; color: var(--muted); margin: 18px 0 8px; font-weight: 
 .note-from { margin-top: 12px; border-left: 3px solid #b7791f; }
 .vframe { width: 100%; height: calc(100vh - 220px); min-height: 480px; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
 .vimg { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: auto; max-height: calc(100vh - 200px); text-align: center; }
+.vimg img.lowq { width: 100%; object-fit: contain; filter: blur(2px); }      /* 远程：大图没到之前先铺小图 */
 .vimg img { cursor: zoom-out; } .vimg img.fit { max-width: 100%; max-height: calc(100vh - 210px); cursor: zoom-in; }
 .vvideo { width: 100%; border-radius: var(--radius); }
 .ggrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
