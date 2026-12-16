@@ -260,16 +260,22 @@ async function liveFetch() {
       const h = await HUB_CACHE.get("/api/live");
       if (h) { LIVE.stale = h.t; LIVE.data = h.data; LIVE.skew = h.data.now - Date.now() / 1000; liveRender(); usageFill(); }
     }
-    const d = window.HUB_CACHE ? (await apiKeep("/api/live")).data : await api("/api/live");
-    LIVE.skew = d.now - Date.now() / 1000;
-    LIVE.data = d; LIVE.stale = 0;
-    if (LIVE.want) {                               // 没连上时点的卡片：现在还在、还是同一个会话才打开
-      const w = LIVE.want, a = d.agents.find(x => x.pid === w.pid && x.agent === w.agent && x.key === w.key); LIVE.want = null;
-      if (Date.now() - w.at < 60000) { if (a && a.remote) rcOpen(a.pid); else toast("那个终端已经关了，或换了会话"); }
-    }
-    liveRender(); liveBadge(); flowBadge(d.flow); usageFill(); rcHead(); rcFromHash();
+    liveTake(window.HUB_CACHE ? (await apiKeep("/api/live")).data : await api("/api/live"));
   } catch (e) { /* 服务重启中，下一轮再试 */ }
   LIVE.busy = false;
+}
+/* 远程：Mac 变了就推一份过来（外壳调，内容和 /api/live 一样），不用几秒问一次 */
+function livePush(d) { try { liveTake(d); } catch {} }
+const livePushed = () => !!(window.HUB_CACHE && HUB_CACHE.pushed());
+function liveTake(d) {
+  if (LIVE.data && !LIVE.stale && d.now < LIVE.data.now) return;          // 问到的比推来的旧
+  LIVE.skew = d.now - Date.now() / 1000;
+  LIVE.data = d; LIVE.stale = 0;
+  if (LIVE.want) {                               // 没连上时点的卡片：现在还在、还是同一个会话才打开
+    const w = LIVE.want, a = d.agents.find(x => x.pid === w.pid && x.agent === w.agent && x.key === w.key); LIVE.want = null;
+    if (Date.now() - w.at < 60000) { if (a && a.remote) rcOpen(a.pid); else toast("那个终端已经关了，或换了会话"); }
+  }
+  liveRender(); liveBadge(); flowBadge(d.flow); usageFill(); rcHead(); rcFromHash();
 }
 
 /* 首页可见时 3 秒拉一次，其他页面 10 秒（只为标签页标题和侧栏角标）；时间文字每秒在本地走 */
@@ -277,7 +283,7 @@ function liveSchedule() {
   clearTimeout(LIVE.timer);
   if (document.hidden) return;
   const home = !!document.getElementById("live");
-  LIVE.timer = setTimeout(async () => { await liveFetch(); liveSchedule(); }, home ? 3000 : 10000);
+  LIVE.timer = setTimeout(async () => { await liveFetch(); liveSchedule(); }, livePushed() ? 120000 : home ? 3000 : 10000);         // 有推送时两分钟问一次兜底
 }
 /* 卡片还是旧的：记下点了哪个，连上、确认它还在再打开 */
 function liveWait(pid) {

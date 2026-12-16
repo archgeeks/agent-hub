@@ -49,6 +49,11 @@ function viewRefresh(path) {
     viewBar();                                     // 没连上：留着旧的，连上后 viewRetry 再取
   });
 }
+/* 外壳：Mac 说总览 / 传送门变了 */
+function hubChanged(what) {
+  if (what.includes("overview")) { ovAt = Date.now(); viewRefresh(OVP); }
+  if (what.includes("portal") && typeof portalLoad === "function" && location.hash !== "#/portal") portalLoad().then(() => { if (OV) renderSide(); });
+}
 function viewBusy() {
   const a = document.activeElement;
   return Date.now() - VIEW.touch < 1200 || !!$(".np-mask, .lb") || !!(a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== "checkbox" && a.value) || !!String(getSelection());
@@ -545,5 +550,9 @@ $("#sideBtn").onclick = () => {
 };
 $("#side").addEventListener("click", e => { if (NARROW.matches && e.target.closest("a")) document.body.classList.remove("side-open"); });
 $(".layout").addEventListener("click", e => { if (document.body.classList.contains("side-open") && !e.target.closest("#side")) document.body.classList.remove("side-open"); }, true);
-setInterval(async () => { if (window.HUB_CACHE) return viewRefresh(OVP); try { await loadOverview(); renderSide(); } catch (e) {} }, 60000);
+let ovAt = Date.now();
+setInterval(async () => {
+  if (window.HUB_CACHE) { if (HUB_CACHE.pushed() && Date.now() - ovAt < 300e3) return; ovAt = Date.now(); return viewRefresh(OVP); }      // 有推送：变了才取，五分钟兜底
+  try { await loadOverview(); renderSide(); } catch (e) {}
+}, 60000);
 if (window.HUB_READY) HUB_READY.then(() => route()); else route();       // 远程：脚本是陆续装上的，内容又可能马上就有 → 等装齐再画

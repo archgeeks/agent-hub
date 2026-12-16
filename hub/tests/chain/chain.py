@@ -112,11 +112,11 @@ class FakeHub:
     """假的中台接口：两个编造的项目、一个在线 agent；测试里改 names / title 就相当于 Mac 上有了新内容。"""
     def __init__(self):
         self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
-        self.posts, self.post_delay = 0, 0
+        self.posts, self.post_delay, self.t0 = 0, 0, time.time()
 
     def __call__(self, m, p, b):
         path = p.split("?")[0]
-        self.hits.append(path)
+        self.hits.append((m, path))
         if m == "POST":
             self.posts += 1
             time.sleep(self.post_delay)
@@ -131,7 +131,7 @@ class FakeHub:
         elif path == "/api/live":
             j = {"now": time.time(), "settings": {}, "phone_ready": True, "usage": {}, "agents": [
                 {"pid": 501, "agent": "codex", "state": "working", "title": self.title, "project": "示例项目甲", "project_id": "p1", "cwd": "/示例/p1", "key": "codex:k1",
-                 "remote": True, "since": time.time() - 60, "last_reply": None, "ttl_min": 60, "jumpable": False}]}
+                 "remote": True, "since": self.t0 - 60, "last_reply": None, "ttl_min": 60, "jumpable": False}]}
         elif path.startswith("/api/project/"):
             pid = path.split("/")[-1]
             if pid not in self.names and pid != "quick":
@@ -209,6 +209,9 @@ class Mac:
         relay.set_password(PW)
         self.hub = FakeHub()
         self.R = relay.Relay(FakeLive(), api=self.hub)
+        self.R.live.snapshot = lambda: json.loads(self.hub("PUSH", "/api/live", None)[2])
+        self.R.watch = {"overview": lambda: json.loads(self.hub("WATCH", "/api/overview", None)[2])}
+        relay.WATCH_GAP = 3
         send = self.R.send
         self.R.send = lambda s, h, b=b"": None if h.get("t") == "sent" and self.R.live.lose else send(s, h, b)
         self.R.start()
@@ -869,6 +872,67 @@ def resume(mac):
     return not bad, info
 
 
+def push(mac):
+    """阶段 4 ①：在线列表、总览由 Mac 变了才推，页面不再几秒问一次；接口内容压缩；旧 Mac 照旧轮询。"""
+    b, hub, info = Browser(), mac.hub, {}
+    online = f"({ONLINE}).includes('在线') && !({ONLINE}).includes('不在线')"
+    main = "document.querySelector('#main').innerText"
+    asked = lambda p: sum(1 for m, x in hub.hits if m == "GET" and x == p)
+    old_send = mac.R.send
+    try:
+        login_page(b, mac)
+        assert b.until(f"({main}).includes('会话标题一')", 10), "首页没出来"
+        time.sleep(3)
+        hub.hits.clear()
+        time.sleep(20)
+        info["20 秒没变化问了几次"] = [asked("/api/live"), asked("/api/overview")]
+        t = time.time()
+        hub.title = "新的会话标题"
+        assert b.until(f"({main}).includes('新的会话标题')", 8), "卡片没更新"
+        info["卡片多久更新"] = round(time.time() - t, 1)
+        hub.names["p3"] = "新来的项目"
+        info["侧栏自己更新"] = b.until("document.querySelector('#side').innerText.includes('新来的项目')", 10)
+        # 断着的时候变的，回来马上补上
+        ctl("freeze")
+        hub.title, hub.names["p4"] = "断线时的标题", "断线时的项目"
+        time.sleep(5)
+        b.js("dispatchEvent(new Event('online')); 1")
+        assert b.until(f"({main}).includes('断线时的标题')", 10), "断线期间的变化没补上"
+        info["断线时的变化补上"] = b.until("document.querySelector('#side').innerText.includes('断线时的项目')", 10)
+        ctl("kill-frozen")
+        # 压缩：大的项目页内容完整，路上的字节少得多
+        hub.status = "状态很长，" * 20000
+        time.sleep(0.5)
+        b.js("location.hash = '#/p/p2'; 1")
+        assert b.until(f"({main}).length > 90000", 10), "大页面没出来"
+        info["内容完整"] = b.js(f"({main}).split('状态很长，').length - 1")
+        time.sleep(2.5)
+        wire = b.js("Math.max(...JSON.parse(localStorage.getItem('hub.diag')).filter(e => e.k === 'req' && e.c === 'list').slice(-5).map(e => e.b))")
+        info["路上字节/原文字节"] = [wire, len(hub("GET", "/api/project/p2", None)[2])]
+        # 大块后面紧跟小块（都要解密）：一条不丢
+        info["大小混收"] = b.js("Promise.all([3e6, 10, 2e6, 10, 10, 1e6, 5].map(n => fetch('/api/speedtest?n=' + n).then(r => r.arrayBuffer()).then(a => a.byteLength === n))).then(a => a.every(Boolean))", timeout=40)
+        # 旧 Mac：没有推送能力，照旧自己问
+        mac.R.send = lambda s_, h, b_=b"": old_send(s_, {**h, "caps": ["tid"]} if h.get("t") == "hello" else h, b_)
+        mac.restart()
+        time.sleep(1)
+        assert b.until(online, 15), "旧 Mac 没连上"
+        b.cdp.call("Page.navigate", {"url": "about:blank"})
+        b.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{P_PROXY}/"})
+        assert b.until(online, 15), "旧 Mac 没连上"
+        time.sleep(2)
+        hub.hits.clear()
+        time.sleep(10)
+        info["旧 Mac 10 秒问了几次"] = asked("/api/live")
+    finally:
+        mac.R.send = old_send
+        hub.__init__()
+        b.close()
+    w, raw = info["路上字节/原文字节"]
+    ok = (info["20 秒没变化问了几次"] == [0, 0] and info["卡片多久更新"] <= 4 and info["侧栏自己更新"] and info["断线时的变化补上"] and info["内容完整"] == 20000
+          and w < raw / 4 and info["大小混收"] and info["旧 Mac 10 秒问了几次"] >= 2)
+    return ok, info
+
+
 def update(mac):
     """外壳缓存优先之后的换版：正在用时不打断、提示并给「立即更新」；刷新后整套换新；新版缺一个文件就整套不换，继续用旧的。"""
     b = Browser()
@@ -1050,7 +1114,7 @@ def text(mac):
     return info == want, info
 
 
-SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "update": update}
+SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "update": update}
 
 
 def main():

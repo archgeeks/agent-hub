@@ -84,6 +84,7 @@ window.HUB_CACHE = {
   drop(path) { K.mem.delete(path); idb.del("c:" + path).catch(() => {}); },
   wrote() { K.wrote = Date.now(); },
   async clear() { K.mem.clear(); await idb.run("readwrite", s => s.delete(keepRange())).catch(() => {}); },
+  pushed() { return !!(C.sn && C.sub && C.caps.includes("push")); },      // 有推送：页面不用几秒问一次
   state(busy = "正在更新") { const x = linkState(); return x ? x.text : busy + "…"; },
   alert() {                                      // 断了 1.5 秒以上才值得说（一闪而过的不打扰）；还没进过中台时由门那一页说
     const x = linkState(); if (!x || !C.loaded) { C.badAt = 0; return null; }
@@ -295,6 +296,7 @@ const C = { ws: null, box: null, login: null, sn: null, dn: null, seq: 0, inSeq:
   keep: null,           // 断线前的会话 {sn, boot, at}：两分钟内连回来接着用（序号也接着走），不用重新握手
   epoch: null };                        // Mac 这次启动的编号；Mac 会按编号去重文字时才有（旧 Mac 没有 → 不自动补发）
 
+let rxQ = Promise.resolve();
 function connect() {
   const c = creds();
   if (!c) return;
@@ -319,7 +321,8 @@ function connect() {
     if (C.ws !== ws) return;
     C.rx = Date.now(); clearTimeout(C.probeT);              // 收到什么都算：大块内容在路上时 pong 会排在后面
     if (typeof ev.data === "string") return;
-    onFrame(new Uint8Array(ev.data)).catch(e => console.warn(e));
+    const u = new Uint8Array(ev.data);            // 排着队解密、处理：解密是异步的，后到的小消息会抢先，先到的大块就被当成重放丢了（2026-12-16）
+    rxQ = rxQ.then(() => C.ws === ws && onFrame(u)).catch(e => console.warn(e));
   };
   ws.onclose = ev => {
     clearInterval(C.hb);
@@ -418,6 +421,7 @@ function failPending() { for (const [id, p] of [...C.pending]) failOne(id, p); }
 function resendPending() {
   for (const [id, p] of [...C.pending]) {
     if (!canAgain(p)) { failOne(id, p); continue; }
+    p.zs = null; if (p.parts) p.parts = [];
     C.pending.delete(id); p.id = ++C.rid; C.pending.set(p.id, p);         // 换个编号：原来那次的回答要是还在路上，不会和这次的混在一起
     send({ t: "http", id: p.id, ...p.req }, p.body);
   }
@@ -445,10 +449,15 @@ function resume() {
   dgReady("resumed"); C.downAt = 0; C.tries = 0; C.macOff = false;
   status(); resendPending(); online(true);
 }
+/* 能解压才声明（iOS 16.4 起有；deflate-raw 比 gzip 晚，试一下才知道） */
+const CAPS = (() => { try { new DecompressionStream("deflate-raw"); return ["z"]; } catch { return []; } })();
+const inflate = async b => new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+/* 在线列表、「总览变了」由 Mac 推：页面在前台才订 */
+function subLive() { if (C.sn && C.caps.includes("push")) { send({ t: "live", sub: !document.hidden, full: 1 }); C.sub = !document.hidden; } }
 async function hello() {
   C.keep = null;
   C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0; C.helloAt = Date.now(); C.ping = null;
-  wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ t: "hello", dn: C.dn, p: PAGE })));
+  wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ t: "hello", dn: C.dn, p: PAGE, caps: CAPS })));
 }
 /* 排着队加密、发出：加密是异步的，大请求后面紧跟的小消息会抢先发出去，Mac 看到序号倒退就把大的丢了（2026-12-16） */
 let sendQ = Promise.resolve();
@@ -524,6 +533,8 @@ async function onFrame(u) {
   }
   if (h.t === "sent" && h.tid && DG.term.has(String(h.tid))) { diag("req", { c: "term", ms: Date.now() - DG.term.get(String(h.tid)), b: 0, s: h.ok ? 200 : 500 }); DG.term.delete(String(h.tid)); }
   if (h.t === "http") return onHttp(h, b);
+  if (h.t === "live") { if (h.full) { const t = td.decode(h.z ? await inflate(b) : b); HUB_CACHE.put("/api/live", t, Date.now()); C.entering?.then(() => livePush(JSON.parse(t))); } return; }
+  if (h.t === "changed") { C.entering?.then(() => hubChanged(h.what || [])); return; }
   if (h.t === "sent" && !h.ok && !h.tid) say("没送进去：" + (h.error || ""));   // 带 tid 的是文字：网页终端自己提示并放回输入框
   if (h.t === "error") say(h.msg || "出错了");
   if (h.t === "sent" && h.tid && TM && !(C.term && C.term.pid === h.pid)) {      // 发完就关了终端、换了终端：回执照样记账
@@ -561,8 +572,17 @@ function httpHeaders(hh, withLen) {
   if (withLen && hh.len != null) headers["Content-Length"] = String(hh.len);
   return headers;
 }
-function onHttp(h, b) {
+async function onHttp(h, b) {
   const p = C.pending.get(h.id); if (!p) return;
+  if ((h.h || {}).z) {                           // 压缩过的接口内容：收齐、解开，一次交出去（没收齐前断了可以重新要）
+    (p.zs ||= []).push(b); clearTimeout(p.t); p.t = setTimeout(() => failOne(p.id, p), IDLE_MS);
+    if (!h.end) return;
+    clearTimeout(p.t); C.pending.delete(h.id);
+    const n = p.zs.reduce((a, x) => a + x.length, 0); dgReq(p, h.s, n, h.h.ct);
+    const raw = await inflate(new Blob(p.zs)), r = { status: h.s, headers: httpHeaders(h.h), body: raw.buffer };
+    if (p.port) p.port.postMessage(r, [r.body]); else p.res(r);
+    return;
+  }
   if (p.port) {                                  // 边收边播：收到一块转一块给 Service Worker
     clearTimeout(p.t); p.t = setTimeout(p.idle, IDLE_MS);
     if (!p.started) { p.started = true; p.first = Date.now(); p.st = h.s; p.ct = (h.h || {}).ct; p.port.postMessage({ head: 1, status: h.s, headers: httpHeaders(h.h || {}, true) }); }
@@ -606,12 +626,16 @@ navigator.serviceWorker?.addEventListener("message", async ev => {
 });
 
 /* ---------- 进中台 ---------- */
-async function online(same) {                // same：接着用原来的会话，终端等 Mac 说漏没漏再决定要不要重新接
+async function online(same) {
+  subLive();
+  return onlineNow(same);
+}
+async function onlineNow(same) {                // same：接着用原来的会话，终端等 Mac 说漏没漏再决定要不要重新接
   C.waiters.splice(0).forEach(f => f());
   if (C.loaded) {                          // 重连回来（或刚才先显示了上次的内容）：终端重新接上，在线面板马上刷新，旧内容换成新的
     if (C.term) { if (!same) C.term.attach(); C.term.resend(); }
     await C.entering;
-    try { liveFetch(); viewRetry(); } catch {}
+    try { if (!HUB_CACHE.pushed()) liveFetch(); viewRetry(); if (!same && C.usable) hubChanged(["overview", "portal"]); } catch {}      // 换了会话：断着的时候变没变不知道，取一次
   } else await enter();
   if (!C.usable) { C.usable = true; diag("usable", { ms: Date.now() - T0 }); }
 }
@@ -820,7 +844,7 @@ async function boot() {
   await keepWipe(); showPassword(msg);
   connect();
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { probe(); checkVer(); } });
+document.addEventListener("visibilitychange", () => { subLive(); if (!document.hidden) { probe(); checkVer(); } });
 addEventListener("pageshow", () => probe());
 addEventListener("online", () => probe());
 boot().catch(e => gate(`<p class="gmsg">启动出错：${escH(e.message)}</p>`));

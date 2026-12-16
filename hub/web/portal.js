@@ -223,4 +223,5 @@ function portalItemWire(pid, iid) {
   if (typeof api !== "function") return setTimeout(portalBoot, 50);
   portalLoad().then(() => { if (typeof OV !== "undefined" && OV) renderSide(); });
 })();
-setInterval(() => { if (location.hash !== "#/portal") portalLoad().then(() => { if (typeof OV !== "undefined" && OV) renderSide(); }); }, 30000);
+let ptAt = Date.now();
+setInterval(() => { if (window.HUB_CACHE && HUB_CACHE.pushed() && Date.now() - ptAt < 300e3) return; ptAt = Date.now(); if (location.hash !== "#/portal") portalLoad().then(() => { if (typeof OV !== "undefined" && OV) renderSide(); }); }, 30000);

@@ -131,7 +131,15 @@ class Hub:
         self.relay = hrelay.Relay(self.live, resolve=self.resolve_file)       # 远程中继：serve() 里才真正连
         self.terms = {}                                                        # 本机中台页面开着的网页终端：编号 → Attach
         self.flow = self.live.flow = flowboard.Board(self.live)                 # Flow 出片进度：只读状态、只提醒
+        self.relay.watch = {"overview": lambda: self.query(indexer.overview), "portal": self.portal}      # 变了就告诉远程开着的页面
         self.live.web = self.relay                                             # 手机提醒走网页推送
+
+    def portal(self):
+        snap = hportal.snapshot()
+        if snap.get("triage"):      # 归入项目的下拉框：只给编号和名字，不给路径
+            snap["projects"] = self.query(lambda db: [dict(id=r["id"], name=r["name"]) for r in db.execute(
+                "select id, name from projects where kind='project' order by last_active desc")])
+        return snap
 
     def resolve_file(self, pid, rel):
         """项目里的文件 → 本机路径；规则同 8766 文件服务：只给正式项目和随手问，不出项目根，不碰受保护位置。"""
@@ -316,11 +324,7 @@ def make_handler(hub, port, file_port=None):
                 if path == "/api/relay":
                     return self._send(200, hub.relay.status())
                 if path == "/api/portal":
-                    snap = hportal.snapshot()
-                    if snap.get("triage"):      # 归入项目的下拉框：只给编号和名字，不给路径
-                        snap["projects"] = hub.query(lambda db: [dict(id=r["id"], name=r["name"]) for r in db.execute(
-                            "select id, name from projects where kind='project' order by last_active desc")])
-                    return self._send(200, snap)
+                    return self._send(200, hub.portal())
                 if path == "/api/portal/text":           # 本机：收到的一条文字（远程白名单里没有）
                     t = hportal.text_of(q.get("b", ""), q.get("f", ""))
                     return self._send(200 if t is not None else 404, {"text": t} if t is not None else {"error": "not found"})

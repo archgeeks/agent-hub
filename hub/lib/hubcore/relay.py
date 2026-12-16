@@ -28,6 +28,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 import select
 import socket
@@ -47,6 +48,9 @@ WOKE = 10
 BACKOFF, STABLE = (0.5, 1, 2, 4, 8, 15), 30       # 重连间隔（各加 ±30% 随机）；连上稳定这么久后从头算
 INPUT_MAX = 64 * 1024
 LIVE_PUSH = 2               # 在线列表多久看一次有没有变化（秒）
+WATCH_GAP = 15              # 总览、传送门多久看一次有没有变化（秒）；没有页面开着时不看
+Z_MIN = 1024                # 接口内容超过这么大才压缩
+VOLATILE = {"now", "at", "last_scan", "last_poll_ok_at"}        # 每次都变、但不算「有变化」的字段
 PW_ITER = 310_000           # 远程密码 PBKDF2-SHA256 轮数（浏览器 WebCrypto 同样算）
 KS_IDLE = 3 * 86400         # 会话钥匙：这台设备连续这么久没用就作废
 KS_MAX = 30 * 86400         # 会话钥匙：最长有效期
@@ -69,6 +73,21 @@ PUSH_TTL = 4 * 3600         # 设备离线时推送服务替它留多久
 
 def retry_wait(fails):
     return BACKOFF[min(fails, len(BACKOFF) - 1)] * random.uniform(0.7, 1.3)
+
+
+def squeeze(sess, data):
+    """接口 JSON 压缩（对方声明了 z 才压）：返回 (头里要加的, 正文)。只压 Mac 发出的接口内容；先压缩再加密的取舍见 docs/design.md。"""
+    if "z" not in sess.caps or len(data) <= Z_MIN:
+        return {}, data
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    return {"z": 1, "rawlen": len(data)}, c.compress(data) + c.flush()
+
+
+def steady(x):
+    """去掉每次都变的字段，用来比「有没有变化」。"""
+    if isinstance(x, dict):
+        return {k: steady(v) for k, v in x.items() if k not in VOLATILE and not (k == "last" and isinstance(v, dict))}
+    return [steady(v) for v in x] if isinstance(x, list) else x
 
 
 def push_box(s_key):
@@ -378,7 +397,10 @@ def _log(line):
 class Session:
     """一台设备上一个页面这一次连上：会话编号、两个方向的序号、接上的终端。同一台设备可以有几个（多个页面）。"""
 
-    def __init__(self, d, dn, box, page=None):
+    def __init__(self, d, dn, box, page=None, caps=()):
+        self.caps = frozenset(x for x in caps if isinstance(x, str)) if isinstance(caps, (list, tuple)) else frozenset()
+        self.full, self.missed = False, set()    # 在线列表推完整的一份；没订阅、断着的时候错过的变化
+        self.told, self.told_seq = set(), 0      # 说过「变了」的、最后一次用的序号：页面回来时说没收到就补说
         self.d, self.dn, self.sn, self.box, self.page = d, dn, secrets.token_hex(8), box, page
         self.created = time.time()
         self.seq_in = self.seq_out = 0
@@ -507,6 +529,7 @@ class Relay:
         self.wake = threading.Event()
         self.wake_push = threading.Event()
         self.awake = awake.Awake(self.want_awake)
+        self.watch, self.watch_sig = {}, {}                     # 名字 → 取数函数（server 给）：内容变了就告诉开着的页面
 
     # ---------- 配置、设备 ----------
     @staticmethod
@@ -837,12 +860,18 @@ class Relay:
             got = head.get("got") if isinstance(head.get("got"), int) else -1
             att = {p: a for p, a in sess.attaches.items() if a.alive}
             lost = [p for p, a in att.items() if a.last_seq > got]
-            sess.live_sig = None
+            sess.live_sig, sess.live_at = None, 0
+            if sess.told_seq > got:                          # 连接假死时说的，它没收到
+                sess.missed |= sess.told
+            sess.told = set()
+            self.pool.submit(self._missed, sess)
             _log(f"resume d={d} name={name!r} attached={len(att)} lost={len(lost)}")
             return self.send(sess, {"t": "resumed", "n": head.get("n"), "attached": [p for p in att if p not in lost]})
         if t == "live":
-            sess.live, sess.live_sig = bool(head.get("sub", True)), None
-            self._push_live(sess, force=True)
+            sess.live, sess.live_sig, sess.full = bool(head.get("sub", True)), None, bool(head.get("full"))
+            if sess.live:
+                self._push_live(sess, force=True)
+                self._missed(sess)
         elif t == "attach":
             run = self.live.runs.get(pid) if isinstance(pid, int) else None
             if not run:
@@ -957,13 +986,13 @@ class Relay:
         for s in old:
             self.sess.pop(s.sn, None)
             s.stop()
-        sess = Session(d, str(head.get("dn") or "")[:64], box, page)
+        sess = Session(d, str(head.get("dn") or "")[:64], box, page, head.get("caps") or ())
         self.sess[sess.sn] = sess
         now = time.time()
         rec.update(seen=now, ks_used=now)
         _save(DEVS, devs)
         self.send(sess, {"t": "hello", "sn": sess.sn, "mac": socket.gethostname().split(".")[0],
-                      "caps": ["tid", "ping", "resume", "idem"], "boot": self.boot,
+                      "caps": ["tid", "ping", "resume", "idem", "push"], "boot": self.boot,
                       "ks_until": min(now + KS_IDLE, (rec.get("ks_issued") or now) + KS_MAX)})
         _log(f"hello d={d} name={rec.get('name')!r} sessions={len(self.sessions(d))}")
 
@@ -1006,7 +1035,10 @@ class Relay:
         key = str(hin.get("idem") or "")[:40]
         run = lambda: self._answer(name, method, path, hin, body)      # noqa: E731
         status, hdrs, data = self._once(sess.d, key, run) if method == "POST" and key else run()
-        hdrs = {**hdrs, "len": len(data)}                 # 正文总长：手机边收边播时要先知道
+        z = {}
+        if path.startswith("/api/") and not path.startswith("/api/speedtest") and re.match(r"application/json|text/", hdrs.get("ct") or ""):
+            z, data = squeeze(sess, data)
+        hdrs = {**hdrs, **z, "len": len(data)}            # 正文总长：手机边收边播时要先知道
         n = max(1, -(-len(data) // PART))
         for i in range(n):
             if sess.offline and i:                        # 传到一半断了：手机会重新要，别再算了发
@@ -1099,16 +1131,54 @@ class Relay:
         return out
 
     def _push_live(self, sess, force=False):
+        if sess.full:                                        # 和 /api/live 同一份内容，变了才推（原来页面每 3 秒问一次，90 秒里真变的只有两三次）
+            snap = self.live.snapshot()
+            sig = json.dumps(steady(snap), ensure_ascii=False, sort_keys=True)
+            if force or sig != sess.live_sig:
+                sess.live_sig, sess.live_at = sig, time.time()
+                z, data = squeeze(sess, json.dumps(snap, ensure_ascii=False).encode())
+                self.send(sess, {"t": "live", "full": 1, **z}, data)
+            return
         agents = self.snapshot()
         sig = json.dumps([[a["pid"], a["state"], a["title"], a["remote"], a["tool"]] for a in agents], ensure_ascii=False)
         if force or sig != sess.live_sig or time.time() - sess.live_at > 30:
             sess.live_sig, sess.live_at = sig, time.time()
             self.send(sess, {"t": "live", "agents": agents, "now": time.time()})
 
+    def _missed(self, sess):
+        """没订阅、断着的时候变过的，回来补说一声。"""
+        what, sess.missed = sorted(sess.missed), set()
+        if what:
+            sess.told.update(what)
+            sess.told_seq = self.send(sess, {"t": "changed", "what": what}) or sess.told_seq
+
+    def check_changed(self):
+        """总览、传送门变了没有；变了告诉开着的页面（只说哪一样变了，内容由页面自己来取）。没有页面开着就不看。"""
+        if not any(s.live and not s.offline for s in list(self.sess.values())):
+            return []
+        what = []
+        for name, fn in self.watch.items():
+            sig = hashlib.sha256(json.dumps(steady(fn()), ensure_ascii=False, sort_keys=True, default=str).encode()).digest()
+            if self.watch_sig.get(name) not in (None, sig):
+                what.append(name)
+            self.watch_sig[name] = sig
+        for s in list(self.sess.values()) if what else []:
+            s.missed.update(what)
+            if s.live and not s.offline:
+                self._missed(s)
+        return what
+
     def _live_loop(self):
+        checked = 0
         while True:
             time.sleep(LIVE_PUSH)
             self._sweep()
+            if time.time() - checked >= WATCH_GAP:
+                checked = time.time()
+                try:
+                    self.check_changed()
+                except Exception as e:
+                    _log(f"watch error {type(e).__name__}")
             for s in list(self.sess.values()):
                 if s.live and not s.offline:
                     try:

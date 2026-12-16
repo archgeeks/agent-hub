@@ -711,6 +711,70 @@ class RelayLink(unittest.TestCase):
         self.login(d, s, salt)                                       # 重新登录换了钥匙：旧会话、它接着的终端都收掉
         self.assertEqual((R.sessions(d), sess.attaches[1].stopped), ([], True))
 
+    def test_squeeze_and_push(self):
+        """压缩只对声明了 z 的设备、只压接口内容，解开一字不差；在线列表变了才推；总览变了告诉订阅的页面，断着错过的回来补。"""
+        import zlib
+        M, R = self.relay_mod, self.R
+        d, tok, s, salt = self.pair()
+        ks = self.login(d, s, salt)
+        big = json.dumps({"x": "重复的内容" * 3000}, ensure_ascii=False).encode()
+        R.api = lambda m, p, b: (200, "application/json; charset=utf-8", big)
+
+        def page(dn, caps):
+            self.dev_send(d, ks, {"t": "hello", "dn": dn, "p": "page" + dn, **({"caps": caps} if caps is not None else {})})
+            return [h for h, _ in self.mac_msgs(d, ks) if h["t"] == "hello"][-1]["sn"]
+
+        def ask(sn, seq, p):
+            self.sent.clear()
+            self.dev_send(d, ks, {"t": "http", "sn": sn, "seq": seq, "id": 1, "m": "GET", "p": p})
+            R.pool.shutdown(wait=True)
+            R.pool = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=6)
+            ms = [(h, b) for h, b in self.mac_msgs(d, ks) if h["t"] == "http"]
+            return ms[0][0]["h"], b"".join(b for _, b in ms)
+        new, old = page("N", ["z"]), page("O", None)
+        h, b = ask(new, 1, "/api/overview")
+        self.assertEqual((h["z"], h["rawlen"], h["len"]), (1, len(big), len(b)))
+        self.assertLess(len(b), len(big) / 10)
+        self.assertEqual(zlib.decompress(b, -15), big)
+        h, b = ask(old, 1, "/api/overview")                         # 旧页面：不压
+        self.assertEqual(("z" in h, b), (False, big))
+        (self.files / "a.json").write_bytes(big)
+        h, b = ask(new, 2, "/f/p/a.json")                            # 文件不压
+        self.assertEqual(("z" in h, b), (False, big))
+        page("O", "坏的")                                             # 能力写得不对：当没有
+        # 在线列表：订阅时推一份，没变不再推，变了才推
+        snap = {"now": 1, "agents": [{"pid": 1, "title": "甲"}], "usage": {"claude": {"used": 3, "at": 5}}}
+        self.L.snapshot = lambda: json.loads(json.dumps(snap))
+        lives = lambda: [json.loads(b) for h, b in self.mac_msgs(d, ks) if h["t"] == "live"]      # noqa: E731
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "live", "sn": new, "seq": 3, "sub": True, "full": 1})
+        self.assertEqual(lives(), [snap])
+        snap["now"], snap["usage"]["claude"]["at"] = 2, 6
+        R._push_live(R.sess[new])
+        self.assertEqual(len(lives()), 1)
+        snap["agents"][0]["title"] = "乙"
+        R._push_live(R.sess[new])
+        self.assertEqual(lives()[-1], snap)
+        # 总览变了：只告诉订阅的；断着的回来补
+        ov = {"projects": [1], "last_scan": {"at": 1}}
+        R.watch = {"overview": lambda: ov}
+        changed = lambda: [h["what"] for h, _ in self.mac_msgs(d, ks) if h["t"] == "changed"]      # noqa: E731
+        self.assertEqual((R.check_changed(), changed()), ([], []))
+        ov["last_scan"]["at"] = 2
+        self.assertEqual(R.check_changed(), [])
+        ov["projects"].append(2)
+        self.sent.clear()
+        self.assertEqual((R.check_changed(), changed()), (["overview"], [["overview"]]))
+        other = page("Q", ["z"])
+        self.dev_send(d, ks, {"t": "live", "sn": other, "seq": 1, "sub": True, "full": 1})
+        R.sess[new].offline = self.time.time()
+        ov["projects"].append(3)
+        R.check_changed()
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "resume", "sn": new, "seq": 4, "n": 1, "got": 0})
+        R.pool.shutdown(wait=True)
+        self.assertEqual(changed(), [["overview"]])
+
     def test_awake_on_ac(self):
         """接电源合盖不睡：远程开着才挡；关了远程、关了开关就放开；进程没了会补上。"""
         from hubcore import awake
