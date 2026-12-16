@@ -35,7 +35,7 @@ import struct
 import threading
 import time
 
-from . import config, e2e, remote, wsclient
+from . import awake, config, e2e, remote, wsclient
 
 CFG = config.HUB_HOME / "relay.json"
 DEVS = config.HUB_HOME / "devices.json"
@@ -52,6 +52,8 @@ KS_IDLE = 3 * 86400         # 会话钥匙：这台设备连续这么久没用�
 KS_MAX = 30 * 86400         # 会话钥匙：最长有效期
 MAX_FAILS = 5               # 同一设备连续输错密码这么多次就锁死（撤销）
 SESS_MAX = 3                # 每台设备最多同时保留几个会话（多个页面 / 标签页各一个；超出淘汰最旧的）
+RESUME_KEEP = 120           # 断线后会话、终端接续保留多久（秒）：这期间连回来接着用，不用重新握手、重新接终端
+IDEM_MAX, IDEM_KEEP, IDEM_BODY = 200, 600, 64 * 1024      # 写操作去重：每台设备记多少条、记多久（秒）、正文多大以内原样留着
 TID_MAX = 200               # 每台设备记住最近多少段送到过的文字编号（去重用，只在内存里）
 REHELLO_GAP = 10            # 「请重新握手」提示：同一台设备多少秒最多发一次
 SMALL = 10 * 1024 * 1024    # ≤ 这么大的文件直接传原件
@@ -381,6 +383,7 @@ class Session:
         self.created = time.time()
         self.seq_in = self.seq_out = 0
         self.attaches, self.live, self.live_sig, self.live_at = {}, False, None, 0
+        self.offline = None                      # 断线的时间；None = 连着
         self.lock = threading.Lock()
 
     def stop(self):
@@ -396,6 +399,7 @@ class Attach(threading.Thread):
         super().__init__(daemon=True)
         self.emit, self.done, self.pid, self.path, self.size = emit, done, pid, sock_path, size
         self.sock, self.lock, self.alive = None, threading.Lock(), True
+        self.last_seq = 0                        # 远程：最后一条输出用的序号，断线重连时据此看手机漏没漏
 
     def run(self):
         try:
@@ -494,6 +498,7 @@ class Relay:
         self.state, self.err, self.since = "off", None, None
         self.sess, self.online, self.boxes = {}, set(), {}     # sess：会话编号 → Session
         self.tids = {}                                          # 设备 → {(pid, 文字编号)}：送到过的，重发时不再执行
+        self.idem = {}                                          # 设备 → {操作编号: {"ev", "res", "at"}}：写操作断线重发时不再执行，回上次的结果
         self.boot = secrets.token_hex(6)                        # 这次启动的编号：重启后上面那份记录就没了，页面据此决定敢不敢自动补发
         self.rehello_at = {}                                    # 设备 → 上次发「请重新握手」的时间
         self.colo = None                                        # 中继告诉的 Cloudflare 节点（诊断用）
@@ -501,6 +506,7 @@ class Relay:
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.wake_push = threading.Event()
+        self.awake = awake.Awake(self.want_awake)
 
     # ---------- 配置、设备 ----------
     @staticmethod
@@ -529,6 +535,7 @@ class Relay:
         devs.sort(key=lambda x: x.get("paired") or x.get("created") or 0, reverse=True)
         return {"preview": preview_stats(), "configured": bool(cfg.get("url") and cfg.get("mac_token")), "enabled": bool(cfg.get("enabled")),
                 "password": bool(cfg.get("pw_p")),
+                "awake": {"can": bool(self.awake.exe), "set": bool(cfg.get("awake_ac", True)), "on": self.awake.on},
                 "url": cfg.get("url"), "state": self.state, "error": self.err, "since": self.since, "devices": devs}
 
     def set_enabled(self, on):
@@ -541,6 +548,19 @@ class Relay:
         if not on and ws:
             ws.cut()
         self.wake.set()
+        self.awake.wake.set()
+        return self.status()
+
+    def want_awake(self):
+        """接电源合盖不睡：远程开着、开关没关才挡（awake.py；只在接电源时生效）。"""
+        cfg = self.cfg()
+        return bool(cfg.get("enabled") and cfg.get("url") and cfg.get("awake_ac", True))
+
+    def set_awake(self, on):
+        cfg = self.cfg()
+        cfg["awake_ac"] = bool(on)
+        _save(CFG, cfg)
+        self.awake.check()
         return self.status()
 
     def pair(self):
@@ -565,6 +585,7 @@ class Relay:
         _save(DEVS, devs)
         self._drop_sessions(d)
         self.tids.pop(d, None)
+        self.idem.pop(d, None)
         try:
             self._raw(frame({"ctl": "revoke", "d": d}))
         except Exception:
@@ -616,6 +637,7 @@ class Relay:
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
         threading.Thread(target=self._live_loop, daemon=True).start()
+        self.awake.start()
 
     def _raw(self, data):
         if self.transport:
@@ -660,9 +682,7 @@ class Relay:
                 self.ws = None
                 if ws:
                     ws.close()
-                for s in list(self.sess.values()):
-                    s.stop()
-                self.sess.clear()
+                self._offline(self.sess.values())
                 self.online.clear()
                 self.state = "error" if self.err else "off"
             self.wake.wait(retry_wait(fails))
@@ -711,7 +731,7 @@ class Relay:
         elif ctl == "dev-offline":                  # 中继只在这台设备已经没有任何连接时才发
             d = head.get("d")
             self.online.discard(d)
-            n = self._drop_sessions(d)
+            n = self._offline(self.sessions(d))
             _log(f"dev offline d={d} sessions={n}")
         elif head.get("from"):
             self._on_device(head["from"], payload)
@@ -719,6 +739,23 @@ class Relay:
     # ---------- 设备消息 ----------
     def sessions(self, d):
         return sorted((s for s in self.sess.values() if s.d == d), key=lambda s: s.created)
+
+    @staticmethod
+    def _offline(sessions):
+        """断线了：会话和终端接续先留着（RESUME_KEEP 秒），等那个页面连回来接着用。"""
+        sessions = list(sessions)
+        for s in sessions:
+            s.offline = s.offline or time.time()
+        return len(sessions)
+
+    def _sweep(self, now=None):
+        """断线太久没回来的：收掉会话，终端大小还给 Mac。"""
+        now = now or time.time()
+        for s in list(self.sess.values()):
+            if s.offline and now - s.offline > RESUME_KEEP:
+                self.sess.pop(s.sn, None)
+                s.stop()
+                _log(f"session gone d={s.d} 断线超过 {RESUME_KEEP} 秒")
 
     def _drop_sessions(self, d):
         gone = self.sessions(d)
@@ -728,14 +765,20 @@ class Relay:
         return len(gone)
 
     def send(self, sess, head, body=b""):
-        """发给某个会话（某台设备上的某个页面）。会话已经不在（被替换、设备下线）就不发。"""
+        """发给某个会话（某台设备上的某个页面），返回用掉的序号。会话已经不在（被替换、断线太久）就不发；
+        断线保留期间不发也不存，但序号照走：页面回来时对一下序号就知道漏没漏。"""
         if self.sess.get(sess.sn) is not sess:
-            return
+            return None
         d = sess.d
         with sess.lock:
             sess.seq_out += 1
-            pt = e2e.pack({**head, "dn": sess.dn, "seq": sess.seq_out}, body)
-            self._raw(frame({"to": d}, b"S" + sess.box.seal(b"m2d:" + d.encode(), pt)))
+            if not sess.offline:
+                pt = e2e.pack({**head, "dn": sess.dn, "seq": sess.seq_out}, body)
+                try:
+                    self._raw(frame({"to": d}, b"S" + sess.box.seal(b"m2d:" + d.encode(), pt)))
+                except (RuntimeError, OSError):      # 中继刚断：同断线处理
+                    pass
+            return sess.seq_out
 
     def _notice(self, d, obj):
         """明文提示（不含内容）：密码错还剩几次、会话过期、没设密码。设备只当提示看。"""
@@ -774,7 +817,7 @@ class Relay:
             # 这个会话 Mac 这边已经没有了（Mac 重连过、被别的页面挤掉……）：明文提示它重新握手（X 模式，同 expired；
             # 页面发来的消息不带 dn，加密回复过不了页面的 dn 校验）。被伪造也只多一次重连。同一台设备限频。
             now = time.time()
-            if now - self.rehello_at.get(d, 0) >= REHELLO_GAP:
+            if t == "resume" or now - self.rehello_at.get(d, 0) >= REHELLO_GAP:      # 想接着用但会话没了：每次都得告诉它
                 self.rehello_at[d] = now
                 self._notice(d, {"t": "rehello", "sn": str(head.get("sn") or "")[:32]})
                 return _log(f"drop d={d} t={t} 没有这个会话 → rehello")
@@ -782,6 +825,7 @@ class Relay:
         if not isinstance(seq, int) or seq <= sess.seq_in:
             return _log(f"drop d={d} t={t} 序号不对")
         sess.seq_in = seq
+        sess.offline = None                                  # 收到它的消息 = 连着
         if time.time() - (rec.get("seen") or 0) > 60:
             rec["seen"] = rec["ks_used"] = time.time()
             _save(DEVS, devs)
@@ -789,6 +833,13 @@ class Relay:
         pid = head.get("pid")
         if t == "ping":                                      # 页面问「Mac 还在吗」：中继自己回的心跳测不到 Mac 这一段
             return self.send(sess, {"t": "pong", "n": head.get("n")})
+        if t == "resume":                                    # 断线回来接着用：告诉它哪些终端还接着、哪些漏了输出要重新接
+            got = head.get("got") if isinstance(head.get("got"), int) else -1
+            att = {p: a for p, a in sess.attaches.items() if a.alive}
+            lost = [p for p, a in att.items() if a.last_seq > got]
+            sess.live_sig = None
+            _log(f"resume d={d} name={name!r} attached={len(att)} lost={len(lost)}")
+            return self.send(sess, {"t": "resumed", "n": head.get("n"), "attached": [p for p in att if p not in lost]})
         if t == "live":
             sess.live, sess.live_sig = bool(head.get("sub", True)), None
             self._push_live(sess, force=True)
@@ -800,9 +851,15 @@ class Relay:
                 return self.send(sess, {"t": "old", "pid": pid})
             old = sess.attaches.pop(pid, None)
             if old:
-                old.stop()
-            a = sess.attaches[pid] = Attach(lambda h, b=b"", s=sess: self.send(s, h, b), pid, run["sock"], head.get("size"),
+                old.emit = lambda h, b=b"": None             # 旧的不再出声；等新的接上再断开，终端大小就不会来回变（agy 一变大小就整段重印）
+            a = sess.attaches[pid] = Attach(None, pid, run["sock"], head.get("size"),
                                             done=lambda x, s=sess, p=pid: s.attaches.pop(p, None) if s.attaches.get(p) is x else None)
+
+            def emit(h, b=b"", s=sess, a=a):
+                a.last_seq = self.send(s, h, b) or a.last_seq
+                if old and h.get("t") in ("attached", "closed"):
+                    old.stop()
+            a.emit = emit
             a.start()
             self.live.mark_seen(pid)
             _log(f"attach via=relay:{name} pid={pid}")
@@ -877,6 +934,7 @@ class Relay:
         first = rec.get("state") != "paired" or not rec.get("paired")
         rec.update(fails=0, ks=e2e.b64u(ks), ks_issued=now, ks_used=now, state="paired", seen=now,
                    name=str(head.get("name") or rec.get("name") or "")[:40] or None, ua=str(head.get("ua") or "")[:160] or None)
+        self._drop_sessions(d)                               # 换了会话钥匙：旧钥匙的会话不能再接着用
         rec.setdefault("paired", now)
         rec.pop("exp", None)
         _save(DEVS, devs)
@@ -905,7 +963,7 @@ class Relay:
         rec.update(seen=now, ks_used=now)
         _save(DEVS, devs)
         self.send(sess, {"t": "hello", "sn": sess.sn, "mac": socket.gethostname().split(".")[0],
-                      "caps": ["tid", "ping"], "boot": self.boot,
+                      "caps": ["tid", "ping", "resume", "idem"], "boot": self.boot,
                       "ks_until": min(now + KS_IDLE, (rec.get("ks_issued") or now) + KS_MAX)})
         _log(f"hello d={d} name={rec.get('name')!r} sessions={len(self.sessions(d))}")
 
@@ -921,7 +979,42 @@ class Relay:
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type") or "application/json", e.read()
 
+    def _once(self, d, key, run):
+        """写操作带操作编号：同一台设备、同一个编号只执行一次。断线后页面重发时回上次的结果；上次的还在跑就等它跑完。"""
+        with self.lock:
+            box, now = self.idem.setdefault(d, {}), time.time()
+            for k in [k for k, v in box.items() if v["ev"].is_set() and now - v["at"] > IDEM_KEEP]:
+                box.pop(k)
+            ent = box.get(key)
+            first = ent is None
+            if first:
+                ent = box[key] = {"ev": threading.Event(), "res": None, "at": now}
+                while len(box) > IDEM_MAX:
+                    box.pop(next(iter(box)))
+        if first:
+            try:
+                st, hdrs, data = run()
+                ent["res"] = (st, hdrs, data) if len(data) <= IDEM_BODY else (st, {"ct": "application/json"}, b'{"ok": true, "dup": true}')
+                return st, hdrs, data
+            finally:
+                ent["ev"].set()
+        _log(f"http dup d={d}")
+        ent["ev"].wait(60)
+        return ent["res"] or (504, {"ct": "application/json"}, '{"error": "上一次还没做完，稍后看看结果"}'.encode())
+
     def _http(self, sess, name, rid, method, path, hin, body):
+        key = str(hin.get("idem") or "")[:40]
+        run = lambda: self._answer(name, method, path, hin, body)      # noqa: E731
+        status, hdrs, data = self._once(sess.d, key, run) if method == "POST" and key else run()
+        hdrs = {**hdrs, "len": len(data)}                 # 正文总长：手机边收边播时要先知道
+        n = max(1, -(-len(data) // PART))
+        for i in range(n):
+            if sess.offline and i:                        # 传到一半断了：手机会重新要，别再算了发
+                break
+            self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1},
+                      data[i * PART:(i + 1) * PART])
+
+    def _answer(self, name, method, path, hin, body):
         try:
             if path.startswith("/api/speedtest"):        # 测速：下行回随机字节（不可压缩），上行报收到多少
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
@@ -947,11 +1040,7 @@ class Relay:
             msg = str(e) if isinstance(e, RuntimeError) else type(e).__name__
             data = json.dumps({"error": f"Mac 上出错：{msg}"}, ensure_ascii=False).encode()
             _log(f"http error via=relay:{name} {path.split('?')[0]} {msg}")
-        hdrs = {**hdrs, "len": len(data)}                 # 正文总长：手机边收边播时要先知道
-        n = max(1, -(-len(data) // PART))
-        for i in range(n):
-            self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1},
-                      data[i * PART:(i + 1) * PART])
+        return status, hdrs, data
 
     def _file(self, path, hin):
         """/f/<项目>/<相对路径>?page=N | pages=1 | orig=1 —— 按 10MB 规则给原件、预览、PDF 页图或视频片段。"""
@@ -1019,8 +1108,9 @@ class Relay:
     def _live_loop(self):
         while True:
             time.sleep(LIVE_PUSH)
+            self._sweep()
             for s in list(self.sess.values()):
-                if s.live:
+                if s.live and not s.offline:
                     try:
                         self._push_live(s)
                     except Exception:

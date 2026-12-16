@@ -652,11 +652,91 @@ class RelayLink(unittest.TestCase):
         old = R.sessions(d)[0]
         self.sent.clear()
         R.send(old, {"t": "x"})                                    # 发给已经不在的会话：不发
-        R._on_frame(M.frame({"ctl": "dev-offline", "d": d}))
-        self.assertEqual(R.sessions(d), [])
+        R._on_frame(M.frame({"ctl": "dev-offline", "d": d}))         # 断线：会话先留着，不往外发，序号照走
         self.sent.clear()
-        R.send(old, {"t": "x"})
+        n = old.seq_out
+        self.assertEqual((len(R.sessions(d)), R.send(old, {"t": "x"}), self.sent), (M.SESS_MAX, n + 1, []))
+        R._sweep(self.time.time() + M.RESUME_KEEP - 5)
+        self.assertEqual(len(R.sessions(d)), M.SESS_MAX)
+        R._sweep(self.time.time() + M.RESUME_KEEP + 5)               # 太久没回来：收掉
+        self.assertEqual((R.sessions(d), R.send(old, {"t": "x"}), self.sent), ([], None, []))
+
+    def test_resume_and_idem(self):
+        """阶段 2：断线后接着用原会话（序号接着走、漏了输出的终端点名）；会话没了马上回 rehello；写操作同一编号只做一次；换钥匙后旧会话作废。"""
+        M, R = self.relay_mod, self.R
+        d, tok, s, salt = self.pair()
+        ks = self.login(d, s, salt)
+        self.dev_send(d, ks, {"t": "hello", "dn": "n1", "p": "pageA"})
+        sn = self.mac_msgs(d, ks)[-1][0]["sn"]
+        sess = R.sess[sn]
+
+        class A:
+            alive, stopped = True, False
+
+            def __init__(self, seq):
+                self.last_seq = seq
+
+            def stop(self):
+                self.stopped = True
+        R.send(sess, {"t": "out", "pid": 1})                         # seq 2：手机收到了
+        got = sess.seq_out
+        sess.attaches = {1: A(got), 2: A(got)}
+        R._on_frame(M.frame({"ctl": "dev-offline", "d": d}))
+        sess.attaches[2].last_seq = R.send(sess, {"t": "out", "pid": 2})          # 断着的时候有输出
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "resume", "sn": sn, "seq": 1, "n": 9, "got": got})
+        h = self.mac_msgs(d, ks)[-1][0]
+        self.assertEqual((h["t"], h["n"], h["attached"], h["dn"], sess.offline), ("resumed", 9, [1], "n1", None))
+        self.assertGreater(h["seq"], got)
+        self.sent.clear()
+        self.dev_send(d, ks, {"t": "resume", "sn": sn, "seq": 1, "n": 9, "got": got})          # 重放：丢掉
         self.assertEqual(self.sent, [])
+        # 会话没了：不受 10 秒限频，每次都说
+        for _ in range(2):
+            self.sent.clear()
+            self.dev_send(d, ks, {"t": "resume", "sn": "没有", "seq": 1})
+            self.assertEqual([json.loads(b) for m, b in self.to_dev(d) if m == b"X"], [{"t": "rehello", "sn": "没有"}])
+
+        def post(seq, idem):
+            self.sent.clear()
+            self.dev_send(d, ks, {"t": "http", "sn": sn, "seq": seq, "id": seq, "m": "POST", "p": "/api/quick", "h": {"idem": idem} if idem else {}}, b"{}")
+            R.pool.shutdown(wait=True)
+            R.pool = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=6)
+            return [(x["s"], b) for x, b in self.mac_msgs(d, ks) if x.get("t") == "http"]
+        self.api_calls.clear()
+        r1, r2 = post(2, "k1"), post(3, "k1")
+        self.assertEqual((r1, len(self.api_calls)), (r2, 1))
+        post(4, "k2"), post(5, None), post(6, None)
+        self.assertEqual(len(self.api_calls), 4)
+        self.login(d, s, salt)                                       # 重新登录换了钥匙：旧会话、它接着的终端都收掉
+        self.assertEqual((R.sessions(d), sess.attaches[1].stopped), ([], True))
+
+    def test_awake_on_ac(self):
+        """接电源合盖不睡：远程开着才挡；关了远程、关了开关就放开；进程没了会补上。"""
+        from hubcore import awake
+        R, n = self.R, []
+
+        class P:
+            dead = False
+
+            def poll(self):
+                return 0 if self.dead else None
+
+            def terminate(self):
+                self.dead = True
+
+            def wait(self, t):
+                return 0
+        R.awake = awake.Awake(R.want_awake, spawn=lambda: n.append(P()) or n[-1])
+        R.awake.exe = "/usr/bin/caffeinate"
+        self.assertTrue(R.awake.check() and R.awake.check() and len(n) == 1)
+        n[0].dead = True
+        self.assertTrue(R.awake.check() and len(n) == 2)
+        self.assertFalse(R.set_awake(False)["awake"]["on"] or not n[1].dead)
+        self.assertTrue(R.set_awake(True)["awake"]["on"])
+        R.set_enabled(False)
+        self.assertFalse(R.awake.check())
+        R.set_enabled(True)
 
     def test_ping_wake_backoff(self):
         """1b：页面问 Mac 还在吗，马上答；心跳线程醒晚了（电脑睡过）就断开旧连接重连；重连间隔有上限、带随机。"""

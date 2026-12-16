@@ -32,6 +32,9 @@ async function dvRender(full = true) {
   const pv = s.preview || { bytes: 0, n: 0, cap: 0 }, gb = x => x >= 1024 ** 3 ? (x / 1024 ** 3).toFixed(1) + " GB" : Math.round(x / 1024 ** 2) + " MB";
   const pvHtml = `远程预览缓存：${gb(pv.bytes)} / 上限 ${gb(pv.cap)}（${pv.n} 个）<button class="btn ghost dv-pvc" ${pv.n ? "" : "disabled"}>清空</button>
     <br>手机等远程设备看大图、PDF、视频时在这台 Mac 上生成的预览。最近看过的会留着；原片删了或改了马上清，30 天没看的清，超过上限先清最久没看的。`;
+  // 接电源合盖不睡（2026-12-16）：远程要这台 Mac 醒着；只在接电源时生效
+  const aw = s.awake || {}, awHtml = aw.can ? `<label class="switch"><input type="checkbox" class="dv-aw" ${aw.set ? "checked" : ""}> 接电源时合盖不睡</label>
+    <br>开着远程、接着电源时，合上盖子屏幕关掉、Mac 照常干活，手机能一直连着。用电池时照系统设定睡。` : "";
   if (!full && box.querySelector(".dv-list")) {
     const pe = box.querySelector(".dv-pv"); if (pe) pe.innerHTML = pvHtml;
     box.querySelector(".dv-list").innerHTML = listHtml;
@@ -50,6 +53,7 @@ async function dvRender(full = true) {
       <h3>已配对的设备 <span class="sub dv-n-count">${devs.length}</span></h3>
       <div class="dv-list">${listHtml}</div>
       <p class="sub">设备和这台 Mac 之间端到端加密，中继（Cloudflare）只转发密文。设备能看在线 agent、打开经 <code>hub run</code> 启动的终端打字和按键——等于远程用这台 Mac，丢了手机就在这里撤销。</p>
+      ${awHtml ? `<p class="sub">${awHtml}</p>` : ""}
       <p class="sub dv-pv">${pvHtml}</p>
       <p class="sub">通知：在设备上点顶栏的「通知」开启（iPhone 要先添加到主屏幕、从主屏幕打开）。什么时候推看在线面板的「推到手机」开关（关着 = 离开电脑才补推）。</p>`;
   dvCountdown(box);
@@ -94,6 +98,11 @@ function dvOpen() {
       const tg = ev.target.closest(".dv-tg");
       if (tg) { await api("/api/relay/enable", { on: tg.textContent.includes("打开") }); setTimeout(dvRender, 800); }
     } catch (e) { toast(e.message); }
+  });
+  m.addEventListener("change", async ev => {
+    const c = ev.target.closest(".dv-aw"); if (!c) return;
+    try { await api("/api/relay/awake", { on: c.checked }); toast(c.checked ? "接电源时合盖不睡：开" : "接电源时合盖不睡：关，照系统设定"); }
+    catch (e) { toast("没改成：" + e.message); c.checked = !c.checked; }
   });
   m.addEventListener("keydown", ev => { if (ev.key === "Escape") dvClose(); });
   dvRender();

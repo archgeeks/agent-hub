@@ -112,10 +112,14 @@ class FakeHub:
     """假的中台接口：两个编造的项目、一个在线 agent；测试里改 names / title 就相当于 Mac 上有了新内容。"""
     def __init__(self):
         self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
+        self.posts, self.post_delay = 0, 0
 
     def __call__(self, m, p, b):
         path = p.split("?")[0]
         self.hits.append(path)
+        if m == "POST":
+            self.posts += 1
+            time.sleep(self.post_delay)
         if path.startswith("/api/project/") and self.slow:
             time.sleep(self.slow)
         j = {"ok": True, "p": p}
@@ -141,6 +145,61 @@ class FakeHub:
         return 200, "application/json", json.dumps(j, ensure_ascii=False).encode()
 
 
+class FakeTerm:
+    """假的 hub run 包装（照 remote.py 的接续协议）：记下接了几次、要过什么大小；say() 出一段输出，接上时回放全部。"""
+    def __init__(self, pid):
+        from hubcore import remote
+        self.M, self.pid, self.buf, self.conns, self.attaches, self.sizes, self.inputs = remote, pid, b"", [], 0, [], b""
+        self.path = f"/tmp/hubct-{os.getpid()}-{pid}.sock"
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(self.path)
+        self.srv.listen(8)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        line = b""
+        while not line.endswith(b"\n"):
+            line += c.recv(1)
+        size = json.loads(line).get("size") or {"rows": 24, "cols": 80}
+        self.attaches += 1
+        c.sendall(json.dumps({"ok": True, "agent": "codex", **size}).encode() + b"\n")
+        if self.buf:
+            self.M.send_frame(c, b"O", self.buf)
+        self.conns.append(c)
+        try:
+            while True:
+                typ, p = self.M.recv_frame(c)
+                if typ == b"R":
+                    self.sizes.append(json.loads(p))
+                elif typ == b"I":
+                    self.inputs += p
+                elif typ == b"D":
+                    break
+        except Exception:
+            pass
+        if c in self.conns:
+            self.conns.remove(c)
+        c.close()
+
+    def say(self, text):
+        p = text.encode() + b"\r\n"
+        self.buf += p
+        for c in list(self.conns):
+            self.M.send_frame(c, b"O", p)
+
+    def close(self):
+        self.srv.close()
+        os.unlink(self.path)
+
+
 class Mac:
     """真实的 Relay（Mac 端），接口换成假的（FakeHub）。"""
 
@@ -164,6 +223,14 @@ class Mac:
             self.R.ws.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def restart(self):
+        """相当于中台重启：会话、去重记录都没了，启动编号换了，连接断开重连。"""
+        R = self.R
+        for d in {s.d for s in R.sess.values()}:
+            R._drop_sessions(d)
+        R.boot, R.tids, R.idem, R.rehello_at = uuid.uuid4().hex[:12], {}, {}, {}
+        self.cut()
 
     def log_lines(self):
         p = Path(os.environ["HUB_HOME"]) / "logs" / "remote.log"
@@ -691,7 +758,7 @@ def link(mac):
         # 旧 Mac（hello 里没有 ping 能力）：新页面不问，不会误报没回应
         send, asked = mac.R.send, []
         mac.R.send = lambda s_, h, b_=b"": (asked.append(1) if h.get("t") == "pong" else None, send(s_, {**h, "caps": ["tid"]} if h.get("t") == "hello" else h, b_))[1]
-        mac.cut()
+        mac.restart()
         time.sleep(1)
         assert b.until(online, 15), "旧 Mac 没连上"
         b.js("clearTimeout(LIVE.timer); location.hash = '#/recent'; 1")
@@ -707,6 +774,99 @@ def link(mac):
           and info["S2 横幅收起"] and info["S2 手机没跟着重连"] and info["Mac 睡着 多久显示离线"] <= 65 and info["离线时点页面多久有说法"] <= 1.5
           and info["睡醒后多久恢复"] <= 5 and info["刚才的页面自己打开"] and info["旧连接判定关闭后还在线"] and info["全断后多久恢复"] <= 5 and info["没有残留横幅"] and info["旧 Mac 不问也不误报"])
     return bool(ok), info
+
+
+def resume(mac):
+    """阶段 2：断线两分钟内接着用原会话——没漏输出的终端不重新接，漏了的才接；写操作断线重发只做一次；Mac 重启过、断太久就重新握手。"""
+    from hubcore import remote
+    b, hub, info = Browser(), mac.hub, {}
+    term = FakeTerm(501)
+    mac.R.live.runs = {501: {"sock": term.path, "proto": remote.PROTO}}
+    online = f"({ONLINE}).includes('在线') && !({ONLINE}).includes('不在线')"
+    screen = "(document.querySelector('.xterm-rows') || {}).innerText || ''"
+    log_n = lambda w: sum(1 for x in mac.log_lines() if w in x)
+    off = f"!({online})"
+
+    def drop(side=None):
+        """断一下、等它回来。"""
+        n = log_n("resume d=") + log_n("hello d=")
+        ctl("reset", side) if side else ctl("reset")
+        assert wait(lambda: log_n("resume d=") + log_n("hello d=") > n, 20), "没回来"
+        assert b.until(online, 10), "没回到在线"
+        time.sleep(1)
+    try:
+        login_page(b, mac)
+        b.js("LIVE.data = { agents: [{ pid: 501, remote: true, agent: 'codex', project: '测试' }] }; rcOpen(501); 1")
+        assert b.until("!!document.querySelector('#ttxt')", 10), "终端没打开"
+        term.say("screen-one")
+        assert b.until(f"({screen}).includes('screen-one')", 5), "终端没出字"
+        hellos = log_n("hello d=")
+        # ① 手机断一下，期间终端没动静：接着用，不重新接
+        drop()
+        info["没漏输出不重新接"] = [term.attaches, log_n("hello d=") - hellos]
+        term.say("after-resume")
+        info["接着出字"] = b.until(f"({screen}).includes('after-resume') && ({screen}).includes('screen-one')", 5)
+        # ② 断着的时候有输出：重新接、补全；终端大小不来回变（没有还给 Mac 再要一遍）
+        n = len(term.sizes)
+        ctl("freeze")
+        term.say("while-offline")
+        b.js("dispatchEvent(new Event('online')); 1")
+        info["漏了输出会补上"] = b.until(f"({screen}).includes('while-offline')", 12)
+        info["漏了才重新接"] = [term.attaches, log_n("hello d=") - hellos]
+        info["大小没还回去"] = None not in term.sizes[n:]
+        ctl("kill-frozen")
+        time.sleep(1)
+        info["旧的接续断开了"] = len(term.conns)
+        # ③ Mac 那段断一下
+        a = term.attaches
+        drop(P_MCTL)
+        term.say("mac-back")
+        info["Mac 断线也接着用"] = [b.until(f"({screen}).includes('mac-back')", 5), term.attaches - a, log_n("hello d=") - hellos]
+        # ④ 写操作做到一半断线：自动重发、只做一次，页面拿到结果
+        hub.post_delay = 3
+        b.js("window.__r = null; fetch('/api/quick', { method: 'POST', headers: { 'X-Hub': '1' }, body: '{}' }).then(async r => { window.__r = [r.status, await r.text()]; }); 1")
+        time.sleep(1)
+        drop()
+        assert b.until("!!window.__r", 10), "写操作没有结果"
+        info["写操作断线"] = [b.js("window.__r[0]"), hub.posts]
+        hub.post_delay = 0
+        # ⑤ 大请求后面紧跟小消息：都送到，不因为序号倒退被丢
+        drops = log_n("序号不对")
+        info["大小混发"] = b.js("Promise.all([3e6, 10, 2e6, 10, 10].map(n => fetch('/api/speedtest?n=0', { method: 'POST', body: new Uint8Array(n) }).then(r => r.json()).then(j => j.got === n))).then(a => a.every(Boolean))", timeout=40)
+        info["序号没乱"] = log_n("序号不对") - drops
+        # ⑥ Mac 中台重启过（会话没了）：自动重新握手、重新接终端
+        hellos, a = log_n("hello d="), term.attaches
+        n = hellos
+        mac.restart()
+        assert wait(lambda: log_n("hello d=") > n, 20) and b.until(online, 10), "没回来"
+        assert wait(lambda: term.attaches > a, 10), "终端没重新接"
+        info["Mac 重启过"] = [log_n("hello d=") - hellos, b.until(f"({screen}).includes('mac-back')", 5), b.js(online)]
+        # ⑦ 断得太久：收掉会话，回来重新握手
+        hellos = log_n("hello d=")
+        relay.RESUME_KEEP, keep = 1, relay.RESUME_KEEP
+        ctl("delay?ms=2500")
+        ctl("reset")
+        assert wait(lambda: not mac.R.sess, 10), "断太久没收掉"
+        relay.RESUME_KEEP = keep
+        assert wait(lambda: log_n("hello d=") > hellos, 40), "没重新握手"
+        ctl("delay?ms=0")
+        info["断太久"] = b.until(online, 30)
+        time.sleep(2.5)
+        e = b.js("JSON.parse(localStorage.getItem('hub.diag')).filter(x => x.k === 'ready').map(x => x.src)")
+        info["恢复来源"] = {k: e.count(k) for k in dict.fromkeys(e)}
+    finally:
+        ctl("delay?ms=0")
+        relay.RESUME_KEEP = 120
+        mac.R.live.runs = {}
+        term.close()
+        hub.__init__()
+        b.close()
+    want = {"没漏输出不重新接": [1, 0], "接着出字": True, "漏了输出会补上": True, "漏了才重新接": [2, 0], "大小没还回去": True, "旧的接续断开了": 1,
+            "Mac 断线也接着用": [True, 0, 0], "写操作断线": [200, 1], "大小混发": True, "序号没乱": 0, "Mac 重启过": [1, True, True], "断太久": True}
+    bad = {k: info.get(k) for k, v in want.items() if info.get(k) != v}
+    if bad:
+        info["不对的"] = bad
+    return not bad, info
 
 
 def update(mac):
@@ -874,8 +1034,7 @@ def text(mac):
         go()
         time.sleep(0.5)
         live.lose = False
-        mac.R.boot, mac.R.tids = "another", {}
-        mac.cut()
+        mac.restart()
         time.sleep(0.5)
         assert back_online(), "没重连上"
         time.sleep(1)
@@ -891,7 +1050,7 @@ def text(mac):
     return info == want, info
 
 
-SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "update": update}
+SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "update": update}
 
 
 def main():

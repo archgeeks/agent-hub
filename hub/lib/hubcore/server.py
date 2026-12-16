@@ -401,12 +401,14 @@ def make_handler(hub, port, file_port=None):
                         return self._send(200, {"ok": hub.flow.show(d)})
                     ok = hub.live.jump(int(body.get("pid") or 0))
                     return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "找不到这个终端标签（只支持 Terminal.app）"})
-                if path in ("/api/relay/pair", "/api/relay/revoke", "/api/relay/enable", "/api/relay/push-test", "/api/relay/preview-clear"):
+                if path in ("/api/relay/pair", "/api/relay/revoke", "/api/relay/enable", "/api/relay/awake", "/api/relay/push-test", "/api/relay/preview-clear"):
                     try:
                         if path == "/api/relay/preview-clear":
                             return self._send(200, {"removed": hrelay.clear_previews(), **hrelay.preview_stats()})
                         if path == "/api/relay/push-test":
                             return self._send(200, hub.relay.push_test(str(body.get("d") or "") or None))
+                        if path == "/api/relay/awake":
+                            return self._send(200, hub.relay.set_awake(bool(body.get("on"))))
                         if path == "/api/relay/pair":
                             return self._send(200, hub.relay.pair())
                         if path == "/api/relay/revoke":

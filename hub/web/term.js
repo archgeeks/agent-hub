@@ -120,6 +120,8 @@ export async function openTerm(a, io, { touch = false, extra = [] } = {}) {
   t.center = center;
   const fitLabel = () => { v.querySelector("#tfit").innerHTML = t.fit ? '<span class="tlong">适配屏宽</span><span class="tshort">适配</span>' : '<span class="tlong">Mac 原宽</span><span class="tshort">原宽</span>'; };   // 手机上用短的，把位置留给项目名
   fitLabel(); requestAnimationFrame(center);
+  /* 断线回来、Mac 那边一直接着、也没漏输出：不用重新接（重新接会清屏重画），只把大小对一下——断着的时候切过前后台、转过屏 */
+  t.resync = () => { if (!t.snap && !t.min) send({ t: "resize", size: t.fit && !document.hidden ? measure() : null }); };
   t.attach = () => { if (t.snap) return; t.width = v.querySelector("#tbox").clientWidth; send({ t: "attach", ...(t.fit ? { size: measure() } : {}) }); };
   t.onMessage = (h, b) => {
     if (h.pid !== t.pid) return;
