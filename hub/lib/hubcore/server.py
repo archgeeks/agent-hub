@@ -20,6 +20,7 @@ from . import live as hlive
 from . import relay as hrelay
 from . import create as hcreate
 from . import flowboard
+from . import bigup as hbigup
 from . import drop as hdrop
 from . import portal as hportal
 from . import htmlshot
@@ -234,6 +235,10 @@ class Hub:
             if time.time() - getattr(self, "pruned", 0) > 3600:      # 每小时清一次：没了的成果的封面
                 self.pruned = time.time()
                 try:
+                    hbigup.prune()                                   # 没传完的大文件：3 天没动就删
+                except Exception:
+                    pass
+                try:
                     with self.lock:
                         hthumbs.prune(self.db)
                 except Exception:
@@ -376,6 +381,8 @@ def make_handler(hub, port, file_port=None):
             n = int(self.headers.get("Content-Length") or 0)
             if urlparse(self.path).path == "/api/upload":       # 上传：正文是文件的一块原始字节，参数在地址里
                 return self._upload(n)
+            if urlparse(self.path).path in ("/api/upload/begin", "/api/upload/part", "/api/upload/end", "/api/upload/cancel"):
+                return self._bigup(urlparse(self.path).path.rsplit("/", 1)[1], n)      # 大文件直传（bigup.py）
             if urlparse(self.path).path == "/api/portal/upload":  # 拖进传送门的文件：先暂存，传完投发送单
                 return self._portal_upload(n)
             if urlparse(self.path).path.startswith("/api/drop/") and self.headers.get("X-Hub-Remote") == "1":
@@ -657,6 +664,32 @@ def make_handler(hub, port, file_port=None):
                 hcreate.clean_parts(root)
                 r["root"] = root
             return self._send(200, r)
+
+        def _bigup(self, op, n):
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if n > {"part": hbigup.BLOCK, "end": 32 * (hbigup.MAX // hbigup.BLOCK)}.get(op, 65536):
+                return self._send(400, {"error": "太大"})
+            data = self.rfile.read(n)
+            if len(data) != n:                       # 传到一半断了：不写
+                return self._send(400, {"error": "没收全"})
+            try:
+                if op == "part":
+                    return self._send(200, hbigup.part(q.get("id"), int(q.get("i", "-1")), data))
+                if op == "end":
+                    return self._send(200, hbigup.end(q.get("id"), data))
+                b = json.loads(data or b"{}")
+                if op == "cancel":
+                    return self._send(200, hbigup.cancel(b.get("id")))
+                root = hub.query(_upload_root, str(b.get("pid") or ""))
+                if not root:
+                    return self._send(400, {"error": "只能传到正式项目或随手问里"})
+                return self._send(200, hbigup.begin(root, str(b["pid"]), b.get("name"), b.get("size"), str(b.get("key") or "")[:200], b.get("day")))
+            except hbigup.Gone as e:
+                return self._send(410, {"error": str(e)})
+            except (hcreate.Refuse, ValueError, TypeError, AttributeError) as e:
+                return self._send(400, {"error": str(e)})
+            except OSError as e:
+                return self._send(500, {"error": f"Mac 写文件出错：{e.strerror}"})
 
         def _stream(self, pid, q):
             """本机中台页面的网页终端（彩色、实时）：接上 hub run 包装，输出按 Server-Sent Events 推给页面。

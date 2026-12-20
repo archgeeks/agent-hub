@@ -1608,6 +1608,100 @@ class NewProject(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
+    def test_bigup(self):
+        """大文件直传：乱序、重复、断了接着传、中台重启、坏块退回、同名不覆盖、取消、过期清理、硬盘余量、白名单。"""
+        import hashlib
+        from unittest import mock
+        from hubcore import bigup, config, relay
+        pr = str(config.PROJECTS_ROOT)
+        code, r = self.req("/api/project/new", {"parent": pr, "name": "大文件项目"})
+        self.assertEqual(code, 200, r)
+        root, pid = r["root"], r["id"]
+        B = bigup.BLOCK
+        data = os.urandom(B * 5 + 777)
+        blk = lambda i: data[i * B:(i + 1) * B]      # noqa: E731
+        hs = b"".join(hashlib.sha256(blk(i)).digest() for i in range(6))
+        beg = lambda **k: self.req("/api/upload/begin", {"pid": pid, "name": "大.zip", "size": len(data), "key": "k1", "day": "20261220", **k}, remote=True)      # noqa: E731
+        part = lambda u, i, d=None: self.req(f"/api/upload/part?id={u}&i={i}", raw=blk(i) if d is None else d, remote=True)      # noqa: E731
+        end = lambda u, h=hs: self.req(f"/api/upload/end?id={u}", raw=h, remote=True)      # noqa: E731
+        hidden = lambda: [f for f in os.listdir(os.path.join(root, "input")) if f.endswith(".upload")]      # noqa: E731
+        try:
+            c, a = beg()
+            self.assertEqual((c, a["missing"], a["got"], a["resumed"]), (200, [[0, 6]], 0, False))
+            u = a["id"]
+            for i in (5, 0, 3, 3):                                     # 乱序、重复
+                self.assertEqual(part(u, i)[0], 200)
+            self.assertEqual(part(u, 1, b"short")[0], 400)
+            self.assertEqual(part(u, 6, b"")[0], 400)
+            self.assertEqual(part(u, -1, b"")[0], 400)
+            c, e = end(u)
+            self.assertEqual((c, e["done"], e["missing"]), (200, False, [[1, 3], [4, 5]]))
+            self.assertFalse(os.path.exists(os.path.join(root, "input", "20261220")))          # 没传完不出现正式文件
+            bigup._ups.clear()                                         # 相当于中台重启：从盘上接回来
+            self.assertEqual(part(u, 1)[0], 200)
+            bigup._ups.clear()
+            c, a = beg(day="20261221")                                  # 重新选同一个文件：接着传，放最后这天
+            self.assertEqual((a["id"], a["missing"], a["got"], a["resumed"]), (u, [[2, 3], [4, 5]], 3 * B + 777, True))
+            self.assertNotEqual(beg(key="k2")[1]["id"], u)              # 改过的文件（修改时间不同）：另算一次
+            part(u, 2, b"\0" * B)                                       # 内容坏了：退回这一块
+            part(u, 4)
+            c, e = end(u)
+            self.assertEqual((e["done"], e["missing"], e["bad"]), (False, [[2, 3]], 1))
+            bigup._ups.clear()
+            part(u, 2)
+            c, e = end(u)
+            self.assertEqual((c, e["done"], e["rel"], e["root"]), (200, True, "input/20261221/大.zip", root))
+            self.assertEqual(open(os.path.join(root, e["rel"]), "rb").read(), data)
+            bigup._ups.clear()
+            self.assertEqual(end(u)[1]["rel"], e["rel"])                # 回执丢了再问：同样的结果，不多出一份
+            self.assertTrue(part(u, 0)[1]["done"])
+            self.assertEqual(os.listdir(os.path.join(root, "input", "20261221")), ["大.zip"])
+            # 再传同一个文件：是新的一次，同名不覆盖；空文件也行；文件名里的路径去掉
+            v = beg(day="20261221")[1]["id"]
+            self.assertNotEqual(v, u)
+            [part(v, i) for i in range(6)]
+            self.assertEqual(end(v)[1]["rel"], "input/20261221/大 (2).zip")
+            z = beg(name="../../空.txt", size=0)[1]
+            self.assertEqual(end(z["id"], b"")[1]["rel"], "input/20261220/空.txt")
+            # 取消：收到的部分删掉，之后的块回 410；传完的取消不动
+            x = beg(key="k3")[1]["id"]
+            part(x, 0)
+            n = len(hidden())
+            self.req("/api/upload/cancel", {"id": x}, remote=True)
+            self.assertEqual((len(hidden()), part(x, 1)[0], end(x)[0]), (n - 1, 410, 410))
+            self.req("/api/upload/cancel", {"id": u})
+            self.assertTrue(os.path.exists(os.path.join(root, e["rel"])))
+            self.assertEqual(part("../../etc", 0)[0], 410)
+            # 拒绝：太大、大小不对、桶、硬盘不够（连别的没传完的一起算）
+            self.assertEqual(beg(size=bigup.MAX + 1)[0], 400)
+            self.assertEqual(beg(size="9")[0], 400)
+            self.assertEqual(beg(size=-1)[0], 400)
+            self.assertEqual(beg(pid="bucket:misc")[0], 400)
+            self.assertEqual(self.req("/api/upload/begin", [1])[0], 400)
+            du = lambda p: mock.Mock(free=bigup.RESERVE + len(data) + 10)      # noqa: E731
+            with mock.patch.object(bigup.shutil, "disk_usage", du):
+                c, e = beg(key="k4")                                    # k2 那份没传完，也要占地方
+                self.assertEqual(c, 400)
+                self.assertIn("硬盘不够", e["error"])
+            # 清理：没传完的 3 天、传完的结果 1 天；正式文件不碰
+            self.assertEqual(len(hidden()), 1)
+            bigup.prune(time.time() + 2 * 86400)
+            self.assertEqual(len(hidden()), 1)
+            bigup.prune(time.time() + 4 * 86400)
+            self.assertEqual((hidden(), os.listdir(bigup._dir())), ([], []))
+            self.assertEqual(len(os.listdir(os.path.join(root, "input", "20261221"))), 2)
+            # 几块同时到
+            w = beg(key="k5")[1]["id"]
+            ts = [threading.Thread(target=part, args=(w, i)) for i in range(6)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            self.assertTrue(end(w)[1]["done"])
+            for op in ("begin", "part", "end", "cancel"):
+                self.assertTrue(relay.allowed("POST", f"/api/upload/{op}?id=1"))
+            self.assertFalse(relay.allowed("POST", "/api/upload/other") or relay.allowed("GET", "/api/upload/begin"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_new_upload(self):
         from hubcore import config, relay, projects as hpj
         pr = str(config.PROJECTS_ROOT)

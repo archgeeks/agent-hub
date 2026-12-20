@@ -28,7 +28,7 @@ TMP = Path(tempfile.mkdtemp(prefix="hub-chain-"))
 os.environ["HUB_HOME"] = str(TMP / "home")
 os.environ["HUB_USER_HOME"] = str(TMP / "user")
 sys.path.insert(0, str(HUB / "lib"))
-from hubcore import e2e, relay, relay_build, thumbs, wsclient  # noqa: E402
+from hubcore import bigup as hbig, e2e, relay, relay_build, thumbs, wsclient  # noqa: E402
 from hubcore.htmlshot import _CDP, _free_port  # noqa: E402
 
 BASE = int(os.environ.get("CHAIN_PORT", "18787"))
@@ -114,10 +114,13 @@ class FakeHub:
         self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
         self.item = None
         self.posts, self.post_delay, self.t0 = 0, 0, time.time()
+        self.up_root, self.old_up, self.up_log = None, False, []        # 大文件直传：收到哪个文件夹；old_up = 装成没有直传接口的旧 Mac
 
     def __call__(self, m, p, b):
         path = p.split("?")[0]
         self.hits.append((m, path))
+        if path.startswith("/api/upload") and self.up_root:
+            return self.upload(path, p, b)
         if m == "POST":
             self.posts += 1
             time.sleep(self.post_delay)
@@ -146,6 +149,32 @@ class FakeHub:
         elif path == "/api/portal":
             j = {"installed": False}
         return 200, "application/json", json.dumps(j, ensure_ascii=False).encode()
+
+
+    def upload(self, path, p, b):
+        """真的 bigup / create.upload，只是项目根换成临时文件夹（同 server.py 的 _bigup、_upload）。"""
+        from urllib.parse import parse_qs, urlparse
+        from hubcore import create
+        q = {k: v[0] for k, v in parse_qs(urlparse(p).query).items()}
+        ok = lambda j, s=200: (s, "application/json", json.dumps(j, ensure_ascii=False).encode())      # noqa: E731
+        try:
+            if path == "/api/upload":
+                r = create.upload(self.up_root, q["name"], q["up"], int(q["off"]), int(q["total"]), b or b"", sub=create.dated_input(q.get("day")))
+                return ok({**r, "root": self.up_root} if r["done"] else r)
+            if self.old_up:
+                return ok({"error": "not found"}, 404)
+            op = path.rsplit("/", 1)[1]
+            if op == "part":
+                self.up_log.append((time.time(), q["id"], int(q["i"])))
+                return ok(hbig.part(q["id"], int(q["i"]), b or b""))
+            if op == "end":
+                return ok(hbig.end(q["id"], b or b""))
+            j = json.loads(b)
+            return ok(hbig.cancel(j["id"]) if op == "cancel" else hbig.begin(self.up_root, j["pid"], j["name"], j["size"], j["key"], j.get("day")))
+        except hbig.Gone as e:
+            return ok({"error": str(e)}, 410)
+        except create.Refuse as e:
+            return ok({"error": str(e)}, 400)
 
 
 class FakeTerm:
@@ -1318,7 +1347,221 @@ def drop(mac):
     return info == want, {**info, "不符": {k: info.get(k) for k in want if info.get(k) != want[k]}}
 
 
-SCENARIOS = {"drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
+MKFILE = """window.mkFile = (name, mb, seed) => {            // 由种子定内容：刷新页面后能造出一模一样的文件
+  const n = Math.round(mb * 1048576 / 4), a = new Uint32Array(n); let x = seed >>> 0 || 1;
+  for (let i = 0; i < n; i++) { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; a[i] = x; }
+  return new File([a], name, { lastModified: 1700000000000 + seed });
+}; window.sha = async f => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await f.arrayBuffer()))].map(b => b.toString(16).padStart(2, '0')).join(''); 1"""
+# 传一个文件，同时每半秒问一次 Mac（相当于按键）：返回用时、问一次多久
+PUSHUP = """(async (f, how) => { let done = false; const pings = [], t0 = Date.now();
+  const p = (how === 'old' ? (async () => { const up = 'old' + Date.now() + 'x'; let off = 0, r; do { const b = await f.slice(off, off + 524288).arrayBuffer();
+      r = await (await fetch(`/api/upload?pid=p1&name=${f.name}&up=${up}&off=${off}&total=${f.size}&day=20261220`, { method: 'POST', headers: { 'X-Hub': '1' }, body: b })).json(); off += b.byteLength; } while (!r.done); return r; })()
+    : hubSend(f, { pid: 'p1', day: '20261220' }).done).then(r => { done = true; return r; });
+  await new Promise(r => setTimeout(r, 1500));
+  while (!done) { const t = Date.now(); await fetch('/api/ping'); pings.push(Date.now() - t); await new Promise(r => setTimeout(r, 500)); }
+  const r = await p, ms = Date.now() - t0; pings.sort((a, b) => a - b);
+  return { rel: r.rel, ms, mbps: +(f.size * 8 / ms / 1000).toFixed(1), n: pings.length, p50: pings[pings.length >> 1], p90: pings[Math.max(0, Math.ceil(pings.length * .9) - 1)], win: Math.round(hubSend.win.size / 1024), sha: await sha(f) }; })"""
+
+
+def _line(up=0, mac_down=0, ms=0):
+    """设备上行、Mac 下行限速（kbps），两段各加单向延迟 ms。都写 0 = 还原。"""
+    ctl(f"rate?kbps=0&up={up}")
+    ctl(f"delay?ms={ms}")
+    ctl(f"rate?kbps={mac_down}", P_MCTL)
+    ctl(f"delay?ms={ms}", P_MCTL)
+
+
+def _up_begin(mac):
+    root = TMP / "up"
+    (root / "input").mkdir(parents=True, exist_ok=True)
+    mac.hub.up_root, mac.hub.old_up = str(root), False
+    mac.hub.up_log.clear()
+    good = lambda r: hashlib.sha256((root / r["rel"]).read_bytes()).hexdigest() == r["sha"]      # noqa: E731
+    return root, good
+
+
+def upspeed(mac):
+    """大文件直传的速度：按 2026-12-20 实测的线路（往返约 0.36 秒，Windows 上行 32 Mbps，Mac 下行 20 Mbps），和原来一块等一块比；慢网下按键不被堵。"""
+    b, info = Browser(size=(1280, 800)), {}
+    root, good = _up_begin(mac)
+    try:
+        login_page(b, mac)
+        b.js(MKFILE)
+        _line(32000, 20000, 90)
+        for i in range(2):
+            old = b.js(f"{PUSHUP}(mkFile('old{i}.bin', 8, {10 + i}), 'old')", timeout=180)
+            new = b.js(f"{PUSHUP}(mkFile('new{i}.bin', 40, {20 + i}))", timeout=180)
+            assert good(old) and good(new), "内容不一致"
+            info[f"第{i + 1}轮"] = {"原来 Mbps": old["mbps"], "直传 Mbps": new["mbps"], "直传时问一次 Mac p50/p90 毫秒": [new["p50"], new["p90"]], "原来 p50/p90": [old["p50"], old["p90"]], "窗口 KB": new["win"]}
+        _line(2000, 0, 90)
+        slow = b.js(f"{PUSHUP}(mkFile('slow.bin', 5, 30))", timeout=120)
+        info["慢网 2 Mbps"] = {"Mbps": slow["mbps"], "问一次 Mac p50/p90 毫秒": [slow["p50"], slow["p90"]], "窗口 KB": slow["win"], "完整": good(slow)}
+    finally:
+        _line()
+        mac.hub.up_root = None
+        b.close()
+    rs = [info["第1轮"], info["第2轮"]]
+    ok = all(r["直传 Mbps"] >= 12 and r["直传 Mbps"] > r["原来 Mbps"] * 2 for r in rs) and info["慢网 2 Mbps"]["完整"] and slow["mbps"] > 1.4 and slow["p90"] < 3500
+    return ok, info
+
+
+def bigup(mac):
+    """大文件直传的可靠性：断线、半开、Mac 重启、刷新页面后重选都只补缺的；坏块退回；小文件先走；取消；旧 Mac 退回老办法；进度条。"""
+    b, info = Browser(size=(1280, 800)), {}
+    root, good = _up_begin(mac)
+    log_, shots = mac.hub.up_log, Path(os.environ.get("CHAIN_SHOTS", TMP))
+    row = "(document.querySelector('.upj') || {}).innerText || ''"
+    parts = lambda: len(log_)      # noqa: E731
+    start = lambda name, mb, seed: b.js(f"window.F = mkFile('{name}', {mb}, {seed}); window.R = null; window.E = null; window.J = hubSend(F, {{ pid: 'p1', day: '20261220' }}); J.done.then(async r => {{ window.R = {{ ...r, sha: await sha(F) }}; }}, e => {{ window.E = e.message; }}); 1")      # noqa: E731
+
+    def began():
+        return "没开始传：" + str(b.js("JSON.stringify({ hubSend: typeof hubSend, mk: typeof mkFile, J: typeof J, E: window.E, row: " + row + " })")) + f" 已收 {parts()} 块"
+
+    def finish(tag, t=60):
+        assert b.until("!!window.R || !!window.E", t), f"{tag}：没传完 " + str(b.js(row))
+        r = b.js("window.R")
+        assert r and good(r), f"{tag}：没成或内容不对 {b.js('window.E')}"
+        return r
+    try:
+        login_page(b, mac)
+        b.js(MKFILE)
+        _line(16000, 0, 50)
+        # 断开再连
+        start("a.zip", 20, 1)
+        assert wait(lambda: parts() > 40, 20), began()
+        ctl("reset")
+        time.sleep(1.5)
+        ctl("reset")
+        finish("断线")
+        info["断线：160 块共收到"] = parts()
+        info["传完的样子"] = b.js(row)
+        b.shot(shots / "up-done.png")
+        # 半开（睡眠、换基站）
+        log_.clear()
+        start("b.zip", 20, 2)
+        assert wait(lambda: parts() > 40, 20), began()
+        ctl("freeze")
+        time.sleep(4)
+        info["半开时的样子"] = b.js("[...document.querySelectorAll('.upj')].pop().innerText")
+        finish("半开", 90)
+        info["半开：160 块共收到"] = parts()
+        # Mac 中台重启：会话没了、内存里的账也没了
+        log_.clear()
+        start("c.zip", 20, 3)
+        assert wait(lambda: parts() > 40, 20), began()
+        hbig._ups.clear()
+        mac.restart()
+        finish("Mac 重启", 90)
+        info["Mac 重启：160 块共收到"] = parts()
+        # 刷新页面，重新选同一个文件
+        log_.clear()
+        start("d.zip", 20, 4)
+        assert wait(lambda: parts() > 60, 20), began()
+        b.shot(shots / "up-going.png")
+        b.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{P_PROXY}/?r=1"})
+        time.sleep(1)
+        assert b.until("typeof hubSend === 'function' && " + f"({ONLINE}).includes('在线')", 40), "刷新后没回到在线"
+        before = parts()
+        b.js(MKFILE)
+        start("d.zip", 20, 4)
+        finish("刷新后重选")
+        info["刷新：前后各收到"] = [before, parts() - before]
+        # 硬盘上有一块坏了：退回重传
+        log_.clear()
+        real, hit = hbig.part, []
+
+        def corrupt(uid, i, data):
+            if i == 7 and not hit:
+                hit.append(1)
+                data = b"\0" * len(data)
+            return real(uid, i, data)
+        hbig.part = corrupt
+        start("e.zip", 10, 5)
+        finish("坏块")
+        hbig.part = real
+        info["坏块：80 块共收到"] = parts()
+        # 传大文件时贴一张截图：小的先到
+        log_.clear()
+        _line(4000, 0, 50)
+        start("f.zip", 10, 6)
+        assert wait(lambda: parts() > 5, 20), began()
+        small = b.js(f"(async () => {{ const t = Date.now(), r = await hubSend(mkFile('截图.png', .3, 7), {{ pid: 'p1' }}).done; return [Date.now() - t, r.rel, !!window.R]; }})()")
+        info["大文件途中传 0.3MB 毫秒"] = small[0]
+        assert not small[2], "小文件没有先到"
+        # 取消
+        b.js("J.cancel(); 1")
+        time.sleep(1.5)
+        n = parts()
+        time.sleep(1.5)
+        info["取消后"] = [b.js("window.E"), parts() - n, len([x for x in os.listdir(root / "input") if x.endswith(".upload")])]
+        # 传着大文件换到 Mac 的中台是旧版：退回一块等一块
+        _line()
+        mac.hub.old_up = True
+        start("g.zip", 3, 8)
+        finish("旧 Mac")
+        start("h.zip", 101, 9)
+        assert b.until("!!window.E", 20)
+        info["旧 Mac 超过 100MB"] = b.js("window.E")
+        mac.hub.old_up = False
+        info["离开页面会问"] = b.js("(() => { const j = hubSend(mkFile('i.zip', 9, 10), { pid: 'p1' }); j.done.catch(() => 0); const e = new Event('beforeunload', { cancelable: true }); dispatchEvent(e); j.cancel(); return e.defaultPrevented; })()")
+        names = sorted(str(x.relative_to(root)) for x in (root / "input").rglob("*.zip"))
+        info["日志里逐块记了"] = sum("/api/upload/part" in x for x in mac.log_lines())
+    finally:
+        _line()
+        mac.hub.up_root = None
+        b.close()
+    ok = (max(info["断线：160 块共收到"], info["Mac 重启：160 块共收到"], info["半开：160 块共收到"]) <= 160 + 130 and sum(info["刷新：前后各收到"]) <= 160 + 30
+          and info["坏块：80 块共收到"] == 81 and info["取消后"] == ["已取消", 0, 0] and "旧版" in info["旧 Mac 超过 100MB"] and info["离开页面会问"]
+          and info["大文件途中传 0.3MB 毫秒"] < 6000 and names == [f"input/20261220/{c}.zip" for c in "abcdeg"])
+    return ok, info
+
+
+def upui(mac):
+    """上传的入口：网页终端里拖进一大一小、项目页「上传文件」；电脑和手机尺寸；传完写进输入框；进度条在最上层、✕ 点得到、收得掉。"""
+    info, ok = {}, True
+    root, _ = _up_begin(mac)
+    shots = Path(os.environ.get("CHAIN_SHOTS", TMP))
+    drop_ = "(() => { const d = new DataTransfer(); d.items.add(mkFile('%s.zip', 12, %d)); d.items.add(mkFile('%s.png', .2, %d)); document.querySelector('.tv').dispatchEvent(new DragEvent('drop', { dataTransfer: d, bubbles: true, cancelable: true })); return 1; })()"
+    try:
+        for tag, size in (("电脑", (1280, 800)), ("手机", (390, 844))):
+            b = Browser(profile="chrome-" + tag, size=size)
+            try:
+                login_page(b, mac)
+                b.js(MKFILE)
+                _line(16000, 0, 50)
+                b.js("LIVE.data = { agents: [{ pid: 501, remote: true, agent: 'codex', project: '测试', project_id: 'p1', cwd: '/别处' }] }; rcOpen(501); 1")
+                assert b.until("!!document.querySelector('#ttxt')", 10), "终端没打开"
+                b.js(drop_ % (tag + "大", 40 + size[0], tag + "小", 41 + size[0]))
+                assert b.until("/%.*MB\\/s/.test((document.querySelector('.upj .dlj-s') || {}).innerText || '')", 20), "没看到速度"
+                top = b.js("(() => { const x = document.querySelector('.upj .dlj-x').getBoundingClientRect(), e = document.elementFromPoint(x.x + x.width / 2, x.y + x.height / 2); return !!e && !!e.closest('.upj') && x.right <= innerWidth; })()")
+                chips = b.js("[...document.querySelectorAll('.upl-chip .upl-s')].map(x => x.innerText)")
+                b.shot(shots / f"up-term-{size[0]}.png")
+                assert b.until("document.querySelector('#ttxt').value.includes('我上传了文件到')", 40), "输入框没写上"
+                said = b.js("document.querySelector('#ttxt').value")
+                b.js("document.querySelector('.upj .dlj-x').click(); 1")
+                gone = b.js("!document.querySelector('.dlq')")
+                info[tag] = {"在最上层": top, "小条": chips, "输入框": said, "收得掉": gone}
+                ok = ok and top and gone and f"{tag}大.zip、{tag}小.png" in said and str(root) in said
+                # 项目页的「上传文件」：拦下选文件的框，直接给它文件
+                b.js("document.querySelector('#tback').click(); 1")          # 返回是 history.back()：等终端真关了再跳，不然会被它冲掉
+                assert b.until("!document.querySelector('#ttxt')", 10), "终端没关掉"
+                b.js("location.hash = '#/p/p1'; 1")
+                assert b.until("!!document.querySelector('#npUpBtn')", 15), "项目页没有上传按钮"
+                b.js("""(() => { const c = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { if (this.type !== 'file') return c.call(this);
+                  const d = new DataTransfer(); for (const x of window.PICK) d.items.add(x); this.files = d.files; this.onchange(); }; window.PICK = [mkFile('页面大.zip', 9, 91), mkFile('页面小一.txt', .1, 92), mkFile('页面小二.txt', .1, 93)];
+                  document.querySelector('#npUpBtn').click(); return 1; })()""")
+                assert b.until("(document.querySelector('.upj') || {innerText: ''}).innerText.includes('校验通过')", 40), "项目页没传完"
+                info[tag]["项目页"] = [b.until("!document.querySelector('.np-bar')", 5), sorted(x.name for x in (root / "input").rglob("页面*"))]
+                ok = ok and info[tag]["项目页"][0]
+            finally:
+                _line()
+                b.close()
+    finally:
+        mac.hub.up_root = None
+    return ok and len(info["手机"]["项目页"][1]) == 6, info
+
+
+SCENARIOS = {"upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
 
 
 def main():

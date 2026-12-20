@@ -2,8 +2,7 @@
 /* 新建项目、项目里开新会话、上传文件（2026-12-04 用户定，按助手方案）。
    新建：文件夹 + 简短 AGENTS.md + input/；远程只能选列出的位置，本机还能在访达里选。
    新会话：Mac 上新开 Terminal 跑官方 CLI（经别名就是 hub run）；在手机上开的，自动接上网页终端。
-   上传：分块（512KB）经接口写进项目的 input/，同名不覆盖。 */
-const NP_CHUNK = 512 * 1024, NP_MAX = 100 * 1024 * 1024;
+   上传：经 hubSend（xfer.js）写进项目的 input/<日期>/，同名不覆盖；大文件在顶部有自己的进度条，这里的小条只管小文件。 */
 const NP_UPLOADED = {};          // 项目编号 → 这次打开页面后上传的文件（开新会话时带上）
 
 function npModal(title, inner) {
@@ -81,30 +80,16 @@ function npUpload(pid, after) {
   inp.type = "file"; inp.multiple = true;
   inp.onchange = async () => {
     const files = [...inp.files]; if (!files.length) return;
-    const big = files.filter(f => f.size > NP_MAX);
-    if (big.length) toast(`超过 100MB 的先不传：${big.map(f => f.name).join("、")}`);
-    const todo = files.filter(f => f.size <= NP_MAX);
-    if (!todo.length) return;
-    const bar = npBar();
-    const done = [];
-    let sent = 0; const total = todo.reduce((a, f) => a + f.size, 0) || 1;
-    for (const f of todo) {
-      const up = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    const small = files.filter(f => f.size < 8 * 1024 * 1024), total = small.reduce((a, f) => a + f.size, 0) || 1, at = new Map();
+    const bar = small.length ? npBar() : null; let ok = 0;
+    const done = (await Promise.all(files.map(async f => {
+      const mine = small.includes(f);
       try {
-        let off = 0, r = null;
-        do {
-          const blob = f.slice(off, off + NP_CHUNK), buf = await blob.arrayBuffer();
-          const q = `pid=${enc(pid)}&name=${enc(f.name)}&up=${up}&off=${off}&total=${f.size}`;
-          const res = await fetch(`/api/upload?${q}`, { method: "POST", headers: { "X-Hub": "1", "Content-Type": "application/octet-stream" }, body: buf });
-          r = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(r.error || res.status);
-          off += buf.byteLength; sent += buf.byteLength;
-          bar.set(sent / total, `${f.name}（${done.length + 1}/${todo.length}）`);
-        } while (!r.done);
-        done.push(r.rel);
-      } catch (e) { toast(`${f.name} 没传上：${e.message}`); }
-    }
-    bar.end();
+        const r = await hubSend(f, { pid, on: x => { if (!mine) return; at.set(f, x.got); bar.set([...at.values()].reduce((a, b) => a + b, 0) / total, `${x.wait || f.name}（${ok}/${small.length}）`); } }).done;
+        if (mine && ++ok === small.length) bar.end();
+        return r.rel;
+      } catch (e) { if (mine && ++ok === small.length) bar.end(); if (e.status !== -1) toast(`${f.name} 没传上：${e.message}`); }
+    }))).filter(Boolean);
     if (!done.length) return;
     (NP_UPLOADED[pid] ||= []).push(...done);
     toast(`已放进 ${done.length === 1 ? done[0] : `input/（${done.length} 个文件）`}`);

@@ -1,11 +1,10 @@
 "use strict";
 /* 输入框上传（2026-12-07 用户定）：网页终端（含回看）、项目里开新会话、随手问，三处共用。
    - 点「+」选文件（手机上是相册 / 文件）、把文件拖到输入区、或直接粘贴截图；
-   - 分块经 /api/upload 传到这个项目的 input/<日期>/（如 input/20261207），同名不覆盖；
+   - 经 hubSend（xfer.js：几块同时传、断线续传、传完校验）传到这个项目的 input/<日期>/（如 input/20261207），同名不覆盖；
    - 传完在输入框里写一句「我上传了文件到 input/20261207/：a.png、b.pdf」，不替你发送——agent 收到后自己去那个文件夹看。
    远程（手机、别的电脑）一样：请求经 Service Worker 走加密通道。 */
 (() => {
-  const CHUNK = 512 * 1024, MAX = 100 * 1024 * 1024;
   const day = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`; };
   const size = n => n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
   const say = m => (window.toast ? window.toast(m) : alert(m));
@@ -69,39 +68,28 @@
       }
       clearTimeout(fadeT); tray.classList.remove("upl-fade"); tray.hidden = false; tray.appendChild(c);
       return {
-        set: p => { c.querySelector(".upl-p i").style.width = Math.round(p * 100) + "%"; },
+        set: (p, x) => {
+          c.querySelector(".upl-p i").style.width = Math.round(p * 100) + "%";
+          c.querySelector(".upl-s").textContent = x && x.wait ? "等网络…" : x && x.phase === "check" ? "校验中" : p > 0 && p < 1 ? Math.floor(p * 100) + "%" : size(f.size);
+        },
+        gone: () => { c.remove(); if (!tray.children.length) tray.hidden = true; },
         ok: () => { c.classList.add("ok"); c.querySelector(".upl-s").textContent = "已传"; },
         bad: m => { c.classList.add("bad"); c.querySelector(".upl-s").textContent = m; c.title = m; c.onclick = () => { c.remove(); if (!tray.children.length) tray.hidden = true; }; },
       };
-    }
-    async function one(f, d, ui) {
-      const up = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-      let off = 0, r = null;
-      do {
-        const buf = await f.slice(off, off + CHUNK).arrayBuffer();
-        const q = `pid=${encodeURIComponent(pid())}&name=${encodeURIComponent(f.name)}&up=${up}&off=${off}&total=${f.size}&day=${d}`;
-        const res = await fetch(`/api/upload?${q}`, { method: "POST", headers: { "X-Hub": "1", "Content-Type": "application/octet-stream" }, body: buf });
-        r = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(r.error || "HTTP " + res.status);
-        off += buf.byteLength; ui.set(f.size ? off / f.size : 1);
-      } while (!r.done);
-      return r;
     }
     async function send(files) {
       if (!files.length) return;
       refresh();
       if (plus.disabled) return say("这个会话不在项目里，传不了文件（只能传到正式项目或随手问）");
-      const big = files.filter(f => f.size > MAX);
-      if (big.length) say(`超过 100MB 的先不传：${big.map(f => f.name).join("、")}`);
-      files = files.filter(f => f.size <= MAX);
-      if (!files.length) return;
-      const d = day(), done = []; let root = "";
+      const d = day(), id = pid(); let root = "";
       busy++; host.classList.add("upl-busy");
       const uis = files.map(chip);
-      for (let i = 0; i < files.length; i++) {
-        try { const r = await one(files[i], d, uis[i]); uis[i].ok(); done.push(r.rel.split("/").pop()); root = r.root || root; }
-        catch (e) { uis[i].bad(e.message || "没传上"); }
-      }
+      const done = (await Promise.all(files.map(async (f, i) => {
+        try {
+          const r = await window.hubSend(f, { pid: id, day: d, on: x => uis[i].set(f.size ? x.got / f.size : 1, x) }).done;
+          uis[i].ok(); root = r.root || root; return r.rel.split("/").pop();
+        } catch (e) { if (e.status === -1) uis[i].gone(); else uis[i].bad(e.message || "没传上"); }
+      }))).filter(Boolean);
       busy--; if (!busy) host.classList.remove("upl-busy");
       if (done.length) {
         const rel = `input/${d}/`, c = cwd && cwd();

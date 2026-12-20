@@ -609,8 +609,8 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 
 /* ---------- 取原件下载条（items.js，分块续传，2026-12-07） ---------- */
 .dlq { position: fixed; top: calc(env(safe-area-inset-top) + 60px); left: 50%; transform: translateX(-50%); z-index: 46;
-  width: min(460px, calc(100vw - 20px)); display: flex; flex-direction: column; gap: 8px; }
-.dlj { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px 9px; box-shadow: 0 8px 28px rgba(0,0,0,.2); }
+  width: min(460px, calc(100vw - 20px)); display: flex; flex-direction: column; gap: 8px; max-height: 46dvh; overflow-y: auto; overscroll-behavior: contain; border-radius: 12px; }   /* 好几个文件时在里面滚，不盖住整页 */
+.dlj { flex: none; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px 9px; box-shadow: 0 8px 28px rgba(0,0,0,.2); }
 .dlj-h { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 .dlj-h b { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .dlj-s { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; max-width: 62%; text-align: right; display: inline-flex; align-items: center; gap: 8px; }
@@ -621,6 +621,9 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .dlj.retry .dlj-s { color: #b5651d; } .dlj.retry .dlj-p i { background: #b5651d; animation: dl-pulse 1.2s ease-in-out infinite; }
 .dlj.ok .dlj-p i { background: var(--st-work); } .dlj.bad .dlj-s { color: #d6452b; }
 .dlj-save { padding: 3px 14px; font-size: 13px; }
+/* 大文件直传（xfer.js）：和取原件共用一条，状态字多，名字在上、状态在下 */
+.upj .dlj-h { flex-wrap: wrap; row-gap: 2px; } .upj .dlj-h b { flex: 1 1 70%; } .upj .dlj-s { order: 3; flex: 1 0 100%; max-width: none; text-align: left; }
+.upj-to { margin-top: 6px; font-size: 12px; color: var(--muted); word-break: break-all; user-select: text; }
 @keyframes dl-pulse { 50% { opacity: .45; } }
 
 /* ---------- 关闭会话（live.js：电脑悬停 ✕、手机左滑垃圾桶，2026-12-07） ---------- */

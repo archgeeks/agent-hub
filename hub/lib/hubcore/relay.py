@@ -101,7 +101,7 @@ def push_box(s_key):
 # 远程能调的中台接口（用户定 2026-12-04）：配对 / 撤销、在 Mac 屏幕上弹窗的（访达、本机程序、跳 Terminal、测试通知）不在里面
 ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|drop|(drop/file|project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
 ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload|drop/seen|drop/del"
-                        r"|project/confirm|project/ignore|project/new|project/session|upload|project/remove|project/remove-info|project/restore)$")
+                        r"|project/confirm|project/ignore|project/new|project/session|upload|upload/begin|upload/part|upload/end|upload/cancel|project/remove|project/remove-info|project/restore)$")
 
 
 BULK = re.compile(r"^/(f/|api/(cover|thumb|htmlshot|flow/thumb|speedtest|drop/file)[/?])")       # 文件、图片：让着按键和列表
@@ -1217,7 +1217,7 @@ class Relay:
     def _http(self, sess, name, rid, method, path, hin, body):
         key = str(hin.get("idem") or "")[:40]
         run = lambda: self._answer(sess.d, name, method, path, hin, body)      # noqa: E731
-        status, hdrs, data = self._once(sess.d, key, run) if method == "POST" and key else run()
+        status, hdrs, data = self._once(sess.d, key, run) if method == "POST" and key and not path.startswith("/api/upload/part?") else run()      # 文件块按位置写，重来一次也一样；不占操作编号的名额
         z = {}
         if path.startswith("/api/") and not path.startswith("/api/speedtest") and re.match(r"application/json|text/", hdrs.get("ct") or ""):
             z, data = squeeze(sess, data)
@@ -1257,7 +1257,7 @@ class Relay:
                 hdrs = {"ct": ct}
                 if path == "/api/files" and status == 200:
                     data = b'{"base": "/f/"}'           # 远程：项目文件也走加密通道
-                if method != "GET":
+                if method != "GET" and not (status == 200 and path.startswith("/api/upload/part?")):      # 一个大文件上千块，成功的不逐块记
                     _log(f"http via=relay:{name} {method} {path.split('?')[0]} {status}")
         except Exception as e:
             status, hdrs = 502, {"ct": "application/json"}
