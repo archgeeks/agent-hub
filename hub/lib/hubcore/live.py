@@ -5,7 +5,7 @@
 - Claude：`~/.claude/sessions/<pid>.json` 的 status（busy/shell/idle/waiting；shell = 回合已结束、只是还有后台 shell 在跑）；会话记录只读尾部的
   时间戳、用量数字和工具名，不读正文。
 - Codex / agy：它们的钩子（`hub hook <事件> --agent codex|agy`）报来的事件；没接钩子时按记录更新时间推断。
-  agy 没有「等你批准」事件：看它自己的终端（设备文件修改时间 = 最后一次输出）是否静止来推断。
+  agy 没有「等你批准」事件，按 Esc 打断也不报：转圈停了（终端不再连续刷新）时，看对话库有没有在等待的步骤，没有再看屏幕底栏。
 - Terminal.app（AppleScript）：哪些标签开着、当前看的是哪个标签；跳转 = 选中标签并前置窗口。
 - 经 `hub run` 包装启动的 agent（remote.py 的登记）：agent 在包装开的内层 pty 里，按登记对回外层 Terminal 标签；
   这些卡片可遥控——读屏（Terminal 标签内容）、送键（经包装的本机 socket）。只转发用户亲手输入、点选的内容。
@@ -29,9 +29,12 @@ DEFAULTS = {"live_notify": True, "live_sound": True, "live_cache_warn": True, "l
 TTL_MIN = {"claude": 60, "codex": 60, "antigravity": 60}      # 提示缓存时长（分钟）；Codex、agy 未核实
 CACHE_WARN_MIN = 12        # 缓存剩这么多分钟时提醒一次
 WORK_RECENT = 20           # 没接钩子时：记录这么多秒内有更新算「干活中」
-QUIET_GUESS = 15           # agy 干活中、终端这么多秒没有任何输出 → 「可能在等你」
-#   2026-12-05 实测 agy 1.5.x：思考、跑命令时转圈约 0.1 秒刷一次终端；停在批准框、空闲时画面一动不动。
-#   原来按「钩子 / 对话库静默 30 秒且没有子进程」推断：长时间思考、跑长命令都会误报；agy 还可能挂着常驻子进程。
+QUIET_GUESS = 15           # agy 报「干活中」、转圈停了这么多秒，又读不到对话库和屏幕 → 「可能在等你」
+AGY_STILL = 4              # 转圈停了这么多秒才下结论（等于至少连着两轮都没在转）
+AGY_BG = 60                # agy 说「答完了、但后台任务没完」后，这么久没自己接着干，就算这一轮完成
+#   2026-12-20 实测 agy 1.6.1：干活时 0.1 秒刷一次终端；空闲时隔一两秒也会刷一下（原来只看「静止 15 秒」会来回跳、反复误报）。
+#   停在批准框：对话库最后的步骤 status = 9（等待）。按 Esc 打断：不发 Stop，也没有等待的步骤，底栏从 esc to cancel 变回 ? for shortcuts。
+#   Stop 带 fullyIdle=false：这一轮已经答完，只是后台任务还在跑；任务完了它会自己醒来接着说，再发一次 Stop。
 WATCH_IDLE = 60           # 标签在最前且这么多秒内动过键盘鼠标，才算「正看着」
 TERM_REFRESH = 60          # 没有需要盯的状态时，多久核对一次 Terminal 标签
 SCREEN_LINES = 120         # 遥控面板最多显示屏幕末尾多少行
@@ -176,10 +179,17 @@ end tell
 return "none"''', timeout=15)
         return out or "none"
 
-    def tty_out(self, tty):
-        """终端最后一次有输出的时间（/dev/ttysNNN 的修改时间随写入更新）；读不到返回 None。"""
+    def tty_busy(self, tty):
+        """终端是不是在连续刷新（转圈）：隔 0.3 秒看一次，连着两次都有新输出才算。读不到返回 None。"""
         try:
-            return os.stat("/dev/" + tty).st_mtime
+            m = os.stat("/dev/" + tty).st_mtime
+            for _ in range(2):
+                time.sleep(0.3)
+                n = os.stat("/dev/" + tty).st_mtime
+                if n == m:
+                    return False
+                m = n
+            return True
         except (OSError, TypeError):
             return None
 
@@ -325,6 +335,7 @@ class Live:
         self.work_from = {}     # pid → 这一轮开始干活的时间（算「干了多久」）
         self.c_last = {}        # pid → Claude 上一次的 (raw, 完成时间)
         self.agy_base = {}      # pid → 第一次看到时 (同目录最近那段 agy 对话, 里面你说过几句, 时间)：推断模式用
+        self.agy_still = {}     # pid → {从什么时候起没在转圈, 看屏幕的结论}：只在 agy 报「干活中」时有
         self.usage = None       # 额度（usage.Usage）：跟着在线会话查 agy 额度；None = 没接
         self.flow = None        # Flow 控制台（flowboard.Board）：跟在每轮后面看出片进度；None = 没接
         self.web = None         # 网页推送（relay.Relay：push_ready() / push(...)）；None = 不推手机
@@ -371,13 +382,14 @@ class Live:
                 self._save()
                 self.wake.set()
                 return True
-            if kind == "end" and agent == "antigravity" and d.get("fully_idle") is False:
+            bg = kind == "end" and agent == "antigravity" and d.get("fully_idle") is False
+            if bg:                              # 答完了，后台任务还在跑：先当还在干活，过 AGY_BG 秒没自己接着干再算完成（见 _agy）
                 kind = "working"
             raw = "idle" if kind == "end" else kind
             rec = {"agent": agent, "sid": sid, "cwd": d.get("cwd"), "raw": raw, "t": now,
                    "tool": d.get("tool") if raw == "working" else None,
                    "since": old.get("since") if old.get("raw") == raw else now,
-                   "turn_end": now if kind == "end" else old.get("turn_end")}
+                   "turn_end": now if kind == "end" else old.get("turn_end"), **({"bg": True} if bg else {})}
             if raw == "working" and not rec["tool"] and old.get("raw") == "working":
                 rec["tool"] = old.get("tool")
             self.recs[slot] = rec
@@ -504,7 +516,51 @@ class Live:
                     pass
         return best
 
-    def _agy(self, p, now, out):
+    def _agy_waiting(self, cid):
+        """对话库最后几步里有没有在等你批准的（status = 9；只读状态数字，不读内容）。读不到返回 None。"""
+        for d in config.ANTIGRAVITY_DIRS:
+            f = d / "conversations" / f"{cid}.db"
+            if not f.exists():
+                continue
+            try:
+                con = sqlite3.connect(f"file:{f}?mode=ro", uri=True, timeout=1)
+                try:
+                    return any(r[0] == 9 for r in con.execute("select status from steps order by idx desc limit 12"))
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                return None
+        return None
+
+    def _agy_probe(self, p, own_tty, now):
+        """agy 报「干活中」时核实一下是不是真在干：返回 None（真在干，或看不出）、waiting（在等批准）、guess（多半在等你）、idle（已经停了，如按了 Esc）。
+        要停 0.3–0.6 秒看终端、可能还要问 Terminal 屏幕上是什么，所以在锁外面做，不耽误钩子报事件。"""
+        pid = p["pid"]
+        with self.lock:
+            rec = dict(self._rec_for(p, "antigravity") or {})
+        if rec.get("raw") != "working" or rec.get("bg"):
+            self.agy_still.pop(pid, None)
+            return None
+        busy = self.sys.tty_busy(own_tty)
+        if busy is not False:
+            self.agy_still.pop(pid, None)
+            return None
+        st = self.agy_still.setdefault(pid, {"at": now, "look": None})
+        if now - max(st["at"], rec["t"]) < AGY_STILL:
+            return None
+        if self._agy_waiting(rec.get("sid")):
+            st["look"] = None                        # 之后批准框没了（按了 Esc）要重新看屏幕
+            return "waiting"
+        if not st["look"]:
+            try:
+                text = self.sys.screen(p["tty"])
+            except Exception:
+                text = None
+            tail = [x.strip() for x in (text or "").split("\n") if x.strip()][-3:]
+            st["look"] = None if not tail else "guess" if any(x.startswith("esc to cancel") for x in tail) else "idle"
+        return st["look"] or ("guess" if now - st["at"] > QUIET_GUESS else None)      # 屏幕读不到：照旧按静止猜
+
+    def _agy(self, p, now, probe=None):
         rec = self._rec_for(p, "antigravity")
         cid = rec.get("sid") if rec else None
         info = {"key": f"antigravity:{cid}" if cid else None}
@@ -515,10 +571,15 @@ class Live:
         last = max(x for x in (act, rec.get("t")) if x is not None)
         info.update(precise=True, raw=rec["raw"], since=rec["since"], turn_end=rec.get("turn_end"),
                     tool=rec.get("tool"), last_reply=rec.get("turn_end") or last)
-        if rec["raw"] == "working" and out is not None:
-            quiet = max(last, out)          # 钩子、对话库、终端输出里最近的一次动静
-            if now - quiet > QUIET_GUESS:
-                info.update(raw="waiting", guess=True, since=quiet)
+        if rec.get("bg"):
+            if now - rec["t"] >= AGY_BG:
+                info.update(raw="idle", bg=True, turn_end=rec["t"], since=rec["t"], last_reply=rec["t"], tool=None)
+            return info
+        still = (self.agy_still.get(p["pid"]) or {}).get("at")
+        if rec["raw"] == "working" and probe in ("waiting", "guess"):
+            info.update(raw="waiting", guess=probe == "guess", since=still or now)
+        elif rec["raw"] == "working" and probe == "idle":      # 打断了：不算完成，也不提醒
+            info.update(raw="idle", since=still or now, turn_end=None, tool=None)
         return info
 
     @staticmethod
@@ -591,7 +652,7 @@ class Live:
                 self.cwd.setdefault(pid, None)
         for pid in [k for k in self.posted if k not in live]:      # 进程没了：它的通知都撤掉
             self._clear(pid, None)
-        for d in (self.cwd, self.prev, self.seen, self.warned, self.work_from, self.pending, self.c_last, self.agy_base):
+        for d in (self.cwd, self.prev, self.seen, self.warned, self.work_from, self.pending, self.c_last, self.agy_base, self.agy_still):
             for pid in [k for k in d if k not in live]:
                 d.pop(pid, None)
         with self.lock:
@@ -616,16 +677,16 @@ class Live:
             if run:
                 self.runs[pid] = run
                 p = dict(p, tty=run.get("outer") or p["tty"])
-            out = None
+            probe = None
             if agent == "antigravity":
                 try:
-                    out = getattr(self.sys, "tty_out", lambda t: None)(own_tty)
+                    probe = self._agy_probe(p, own_tty, now)
                 except Exception:
-                    out = None
+                    probe = None
             try:
                 with self.lock:
                     info = (self._claude(p) if agent == "claude" else
-                            self._codex(p, now) if agent == "codex" else self._agy(p, now, out))
+                            self._codex(p, now) if agent == "codex" else self._agy(p, now, probe))
             except Exception:
                 info = {"precise": False, "raw": "idle", "key": None}
             cwd = info.get("cwd") or self.cwd.get(pid)
@@ -719,7 +780,7 @@ class Live:
                 self._send(title, where or e["cwd"] or "", kind, cfg, e["pid"])
             extra = ""
             if kind == "done" and self.work_from.get(e["pid"]) and e["since"]:
-                extra = f"这一轮干了 {_dur(e['since'] - self.work_from[e['pid']])}"
+                extra = f"这一轮干了 {_dur(e['since'] - self.work_from[e['pid']])}" + ("，后台还有任务在跑" if e["bg"] else "")
             elif kind == "waiting":
                 extra = "回到电脑批准或回复" if not e["guess"] else "可能在等你批准（推断）"
             self._phone(e, kind, title, "\n".join(x for x in (where, extra) if x), group,

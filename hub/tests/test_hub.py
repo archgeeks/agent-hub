@@ -2243,12 +2243,13 @@ class FakeSys:
     def runs(self):
         return list(self.wraps)
 
-    outs = {}          # tty → 最后一次输出时间（终端设备文件的修改时间）
+    busy, looked = {}, 0     # tty → 在不在转圈（True / False / None 读不到）；问过几次屏幕
 
-    def tty_out(self, tty):
-        return self.outs.get(tty)
+    def tty_busy(self, tty):
+        return self.busy.get(tty)
 
     def screen(self, tty):
+        self.looked += 1
         return self.screens.get(tty)
 
     def send(self, sock, req):
@@ -2445,42 +2446,118 @@ class LiveAgents(unittest.TestCase):
         self.t[0] += 3600
         self.assertEqual(self.st()[300]["state"], "done")
 
-    def test_6_agy_quiet_guess_and_not_fully_idle(self):
-        """agy 没有「等你批准」事件：干活中、终端画面静止（转圈停了）才推断在等你。
-        2026-12-05 用户报：列了待办开始跑命令、长时间思考没吐字，都被报成「可能在等你」。"""
-        self.sys.outs = {"ttys003": self.t[0]}
-        self.L.event({"agent": "agy", "event": "Stop", "sid": "g3", "pid": 300, "fully_idle": False})
-        self.assertEqual(self.st()[300]["state"], "working")              # 后台任务还在跑：不算完成
-        self.L.event({"agent": "agy", "event": "PostInvocation", "sid": "g3", "pid": 300}); self.st()
-        for _ in range(12):                                               # 长时间思考 / 跑命令：没有钩子，但转圈一直在刷终端
-            self.t[0] += 60
-            self.sys.outs["ttys003"] = self.t[0] - 0.1
-            self.assertEqual(self.st()[300]["state"], "working")
-        self.sys.ps.append({"pid": 301, "ppid": 300, "tty": "ttys003", "comm": "python"})   # 常驻子进程不影响判断
-        self.t[0] += 10
-        self.assertEqual(self.st()[300]["state"], "working")              # 画面静止 10 秒：还不够
-        self.t[0] += 10
-        e = self.st()[300]
-        self.assertEqual((e["state"], e["guess"]), ("waiting", True))      # 停在批准框：画面不动 → 可能在等你
-        self.assertAlmostEqual(e["since"], self.t[0] - 20.1)
-        self.assertTrue(any("推断" in x[0] for x in self.sys.sent))
-        self.t[0] += 5
-        self.sys.outs["ttys003"] = self.t[0]                              # 你批准了，又开始转圈
-        self.assertEqual(self.st()[300]["state"], "working")
-        self.sys.outs = {}                                                # 读不到终端：不推断，宁可不报
-        self.t[0] += 120
-        self.assertEqual(self.st()[300]["state"], "working")
+    def agy_db(self, cid, *status):
+        import sqlite3
+        d = self.config.ANTIGRAVITY_DIRS[0] / "conversations"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{cid}.db"
+        f.unlink(missing_ok=True)
+        with sqlite3.connect(f) as db:
+            db.execute("create table steps(idx integer, step_type integer, status integer)")
+            db.executemany("insert into steps values(?, 132, ?)", list(enumerate(status)))
+        db.close()
 
-    def test_6c_agy_guess_uses_inner_tty_when_wrapped(self):
-        """经 hub run 启动：看 agy 自己的内层 pty，不看外层 Terminal 标签。"""
+    def agy(self, ev, sid, **k):
+        self.L.event({"agent": "agy", "event": ev, "sid": sid, "pid": 300, **k})
+
+    def go(self, sec=5):
+        self.t[0] += sec
+        return self.st()[300]
+
+    IDLE = "⎿  Interrupted · What should Antigravity CLI do inste\n──\n>\n──\n? for shortcuts      auto · high\n\n"
+    WAIT = "Run this command?\n> 1. Yes\n  2. No, cancel\n\nesc to cancel      auto · high\n"
+
+    def test_6_agy_esc_is_not_waiting(self):
+        """按 Esc 打断 agy：它不报 Stop。转圈停了、没有等批准的步骤、底栏回到空闲 → 空闲，不提醒，终端再刷几下也不跳。
+        2026-12-20 用户报：打断之后中台一直说「可能在等你」，8 分钟报了 7 次。"""
+        self.agy_db("g3", 3, 3)
+        self.sys.busy, self.sys.screens = {"ttys003": True}, {"ttys003": self.IDLE}
+        self.agy("PreInvocation", "g3"); self.st()
+        for _ in range(12):                                               # 长时间思考 / 跑命令：没有钩子，但一直在转圈
+            self.assertEqual(self.go(60)["state"], "working")
+        self.assertEqual(self.sys.looked, 0)                              # 在转就不去读屏幕
+        n = len(self.sys.sent)
+        self.sys.busy = {"ttys003": False}                                # Esc
+        self.assertEqual(self.go()["state"], "working")                   # 只看到一轮：先不下结论
+        for i in range(30):
+            e = self.go()
+            self.assertEqual((e["state"], e["guess"]), ("idle", False), i)
+        self.assertEqual((self.sys.looked, len(self.sys.sent)), (1, n))   # 屏幕只读一次；一条提醒都没有
+        self.sys.busy = {"ttys003": True}                                 # 又说了一句，接着干
+        self.agy("PreInvocation", "g3")
+        self.assertEqual(self.go()["state"], "working")
+        self.agy("Stop", "g3", fully_idle=True)
+        self.assertEqual(self.go()["state"], "done")
+
+    def test_6d_agy_approval_is_exact(self):
+        """停在批准框：对话库里有等待的步骤（status=9）→「等你确认」，不带「推断」，只报一次；批准后回到干活；按 Esc 拒绝 → 空闲。"""
+        self.agy_db("g5", 3, 9)
+        self.sys.busy, self.sys.screens = {"ttys003": False}, {"ttys003": self.WAIT}
+        self.agy("PostToolUse", "g5"); self.st()
+        n = len(self.sys.sent)
+        for _ in range(10):
+            e = self.go()
+            self.assertEqual((e["state"], e["guess"]), ("waiting", False))
+        self.assertEqual(len(self.sys.sent), n + 1)
+        self.assertNotIn("推断", self.sys.sent[-1][0])
+        self.agy_db("g5", 3, 2); self.sys.busy = {"ttys003": True}
+        self.assertEqual(self.go()["state"], "working")
+        self.agy_db("g5", 3, 9); self.sys.busy = {"ttys003": False}; self.go()
+        self.assertEqual(self.go()["state"], "waiting")
+        self.agy_db("g5", 3, 6); self.sys.screens = {"ttys003": self.IDLE}
+        self.assertEqual(self.go()["state"], "idle")
+        # 别的等你的画面（对话库里看不出）：看底栏，标推断；什么都读不到：静止久了才猜；连终端都读不到：不猜
+        for scr, after, want in ((self.WAIT, 5, ("waiting", True)), (None, 5, ("working", False)), (None, 20, ("waiting", True))):
+            self.L.agy_still.clear(); self.sys.screens = {"ttys003": scr}
+            self.agy("PreInvocation", "g5"); self.go()
+            e = self.go(after)
+            self.assertEqual((e["state"], e["guess"]), want, (scr, after))
+        self.sys.busy = {}
+        self.agy("PreInvocation", "g5"); self.go()
+        self.assertEqual(self.go(600)["state"], "working")
+
+    def test_6e_agy_background_task(self):
+        """答完了但后台任务还在跑（Stop 带 fullyIdle=false）：先当在干活；过一会儿没自己接着干 → 完成、标「后台任务」，不再报「可能在等你」。
+        一条条做清单时它很快会自己醒来接着干，中间不报。"""
+        self.sys.busy, self.sys.screens = {"ttys003": False}, {"ttys003": self.IDLE}
+        self.agy("PreInvocation", "g6"); self.st()
+        n = len(self.sys.sent)
+        for _ in range(3):                                                # 清单：每条之间歇 40 秒
+            self.agy("Stop", "g6", fully_idle=False)
+            for _ in range(8):
+                self.assertEqual(self.go()["state"], "working")
+            self.sys.busy = {"ttys003": True}
+            self.agy("PreInvocation", "g6")
+            self.assertEqual(self.go()["state"], "working")
+            self.sys.busy = {"ttys003": False}
+        self.assertEqual(len(self.sys.sent), n)
+        self.agy("Stop", "g6", fully_idle=False)
+        t = self.t[0]
+        self.go(self.live_mod.AGY_BG - 5)
+        e = self.go()
+        self.assertEqual((e["state"], e["bg"], e["since"]), ("done", True, t))
+        self.assertEqual(len(self.sys.sent), n + 1)
+        self.assertIn("完成", self.sys.sent[-1][0])
+        for _ in range(20):
+            self.assertEqual(self.go()["state"], "done")
+        self.assertEqual(len(self.sys.sent), n + 1)
+        self.agy("PreInvocation", "g6"); self.sys.busy = {"ttys003": True}   # 后台任务完了，自己醒来
+        self.assertEqual((self.go()["state"], self.st()[300]["bg"]), ("working", False))
+        self.agy("Stop", "g6", fully_idle=True)
+        e = self.go()
+        self.assertEqual((e["state"], e["bg"]), ("done", False))
+
+    def test_6c_agy_uses_inner_tty_when_wrapped(self):
+        """经 hub run 启动：看 agy 自己的内层 pty 转不转，不看外层 Terminal 标签；读屏幕才问外层。"""
         self.sys.wraps = [{"inner": "ttys003", "outer": "ttys013", "pid": 9, "sock": "/x"}]
-        self.sys.outs = {"ttys003": self.t[0], "ttys013": self.t[0] - 999}
+        self.sys.busy, self.sys.screens = {"ttys003": True, "ttys013": False}, {"ttys013": self.IDLE}
         try:
-            self.L.event({"agent": "agy", "event": "PreInvocation", "sid": "g4", "pid": 300}); self.st()
-            self.t[0] += 60
-            self.sys.outs["ttys003"] = self.t[0]
-            e = self.st()[300]
+            self.agy("PreInvocation", "g4"); self.st()
+            e = self.go(60)
             self.assertEqual((e["state"], e["tty"]), ("working", "ttys013"))
+            self.sys.busy["ttys003"] = False
+            self.go()
+            self.assertEqual(self.go()["state"], "idle")
         finally:
             self.sys.wraps = ()
 
@@ -2580,7 +2657,7 @@ class LiveAgents(unittest.TestCase):
         import subprocess
         cli = str(HERE.parent / "lib" / "hub_cli.py")
         run = lambda args, data: subprocess.run([sys.executable, cli, "hook", *args], input=json.dumps(data),
-                                                capture_output=True, text=True, timeout=20)
+                                                capture_output=True, text=True, timeout=20, env=dict(os.environ, HUB_PORT="9"))      # 别把假事件报给正在用的中台
         for args, want in ((["UserPromptSubmit"], ""), (["Stop"], ""),
                            (["UserPromptSubmit", "--agent", "codex"], ""), (["PermissionRequest", "--agent", "codex"], ""),
                            (["Stop", "--agent", "codex"], "{}"), (["PreInvocation", "--agent", "agy"], "{}"),
