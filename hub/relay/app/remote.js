@@ -644,7 +644,7 @@ async function onlineNow(same) {                // same：接着用原来的会�
   if (C.loaded) {                          // 重连回来（或刚才先显示了上次的内容）：终端重新接上，在线面板马上刷新，旧内容换成新的
     if (C.term) { if (!same) C.term.attach(); C.term.resend(); }
     await C.entering;
-    try { if (!HUB_CACHE.pushed()) liveFetch(); viewRetry(); if (!same && C.usable) hubChanged(["overview", "portal"]); } catch {}      // 换了会话：断着的时候变没变不知道，取一次
+    try { if (!HUB_CACHE.pushed()) liveFetch(); viewRetry(); if (!same && C.usable) hubChanged(["overview", "portal", "drop"]); } catch {}      // 换了会话：断着的时候变没变不知道，取一次
   } else await enter();
   if (!C.usable) { C.usable = true; diag("usable", { ms: Date.now() - T0 }); }
 }

@@ -1,13 +1,16 @@
 "use strict";
 /* 传送门（可选，装了才出现）：手机聊天应用 ↔ 这台电脑的收发台，例如 wechat-intake 技能的「AI传送门」。
    中台只做三件事：看状态和收发记录；你亲手点发送时投发送单（文件、文字、成果）；本机上复制收到的文字、在访达中显示。
-   凭据和真正的收发都在传送门程序里，中台不碰。 */
-let PT = null, ptTimer = null;
+   凭据和真正的收发都在传送门程序里，中台不碰。
+   同一页还有「发到我的设备」（2026-12-18 用户定）：Mac → 自己配对过的某一台设备，走自建中继的加密通道，不经聊天应用，
+   只留 1 小时。两条路各一张卡片，不做切换开关（忘了拨回来还是会发错）；发到聊天应用的先放进框里看一眼，再点一次才发。 */
+let PT = null, DR = null, ptTimer = null;
 const PT_KIND = { text: "文字", image: "图片", file: "文件", voice: "语音", video: "视频", unsupported: "不支持", label: "标签" };
 const ptSize = n => n == null ? "" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 
 async function portalLoad() {
-  try { PT = await api("/api/portal"); } catch (e) { PT = { installed: false }; }
+  const [p, d] = await Promise.all([api("/api/portal").catch(() => ({ installed: false })), api("/api/drop").catch(() => DR || { on: false, items: [] })]);
+  PT = p; DR = d;
   return PT;
 }
 function portalProblem(s) {
@@ -19,11 +22,12 @@ function portalProblem(s) {
 }
 /* 侧栏入口：装了才有；有问题标红 !，出件箱有排队标数字 */
 function portalSide(cur) {
-  if (!PT || !PT.installed) return "";
-  const s = PT.status || {}, bad = portalProblem(s), t = (PT.triage || []).length, n = s.outbox_pending || 0;
-  const b = bad ? `<span class="lv-b w" title="${esc(bad)}">!</span>` : t ? `<span class="lv-b" title="${t} 个批次待分拣">${t}</span>`
+  if (!PT || !(PT.installed || DR && DR.on)) return "";
+  const fresh = REMOTE ? DR.items.filter(x => !x.seen).length : 0;         // 手机、其他电脑上：Mac 发来还没看的
+  const s = PT.status || {}, bad = PT.installed ? portalProblem(s) : "", t = (PT.triage || []).length, n = s.outbox_pending || 0;
+  const b = fresh ? `<span class="lv-b w" title="Mac 发来 ${fresh} 条">${fresh}</span>` : bad ? `<span class="lv-b w" title="${esc(bad)}">!</span>` : t ? `<span class="lv-b" title="${t} 个批次待分拣">${t}</span>`
     : n ? `<span class="lv-b" title="出件箱排队 ${n} 件">${n}</span>` : "";
-  return `<a href="#/portal" class="${cur === "portal" ? "on" : ""}">${typeof sideIco === "function" ? sideIco("portal") : ""}<span class="nm">${esc(PT.name)}</span>${b}</a>`;
+  return `<a href="#/portal" class="${cur === "portal" ? "on" : ""}">${typeof sideIco === "function" ? sideIco("portal") : ""}<span class="nm">${esc(PT.name || "传送门")}</span>${b}</a>`;
 }
 function ptWindow(s) {
   if (s.window_open && s.reply_quota_left === 0) return `这一轮回复条数用完了（每次最多回 10 条）：在手机上给${esc(PT.name)}随便发个字就接着发`;
@@ -44,11 +48,143 @@ function ptSendBox() {
     <textarea id="ptMacText" rows="3" placeholder="一段文字；也可以直接粘贴截图"></textarea>
     <div class="row"><span class="sub" id="ptProg"></span><span class="spacer"></span><button class="btn ghost" id="ptMacImg">选图片</button><input type="file" id="ptMacFile" accept="image/*" hidden><button class="btn primary" id="ptMacSend">放进 Mac 剪贴板</button></div>
   </div>`;
-  return `<div class="card pt-send" id="ptDrop">
-    <div class="row"><b>发到手机</b><span class="sub">把文件或照片拖到这里，或</span><button class="btn" id="ptPick">选文件</button><input type="file" id="ptFile" multiple hidden></div>
-    <textarea id="ptText" rows="3" placeholder="一段文字，发到${esc(PT.name)}"></textarea>
-    <div class="row"><span class="sub" id="ptProg"></span><span class="spacer"></span><button class="btn ghost" id="ptClip">发送剪贴板</button><button class="btn primary" id="ptSendT">发送文字</button></div>
-  </div>`;
+  const devs = DR.devices || [], box = (id, head, body, go) => `<div class="card pt-send ${id}" id="${id}">${head}
+    <textarea rows="3" placeholder="一段文字、链接；文件可以拖进来，截图可以直接粘贴"></textarea><div class="pt-chips"></div>
+    <div class="row"><button class="btn ghost" data-c="pick">选文件</button><input type="file" multiple hidden><button class="btn ghost" data-c="clip" title="先放进这个框，不会直接发出去">放入剪贴板内容</button>
+      <span class="sub pt-prog"></span><span class="spacer"></span>${go}</div>${body}</div>`;
+  const own = !DR.on ? "" : !devs.length ? `<div class="card pt-send ptOwn"><b>发到我的设备</b><span class="sub">还没有配对过的设备：在左下「远程设备」里配对手机或另一台电脑。</span></div>`
+    : box("ptOwn", `<div class="row"><b>发到我的设备</b><span class="sub">走自己的加密中继，不经过${esc(PT.channel || "聊天应用")} · 1 小时后自动删除</span></div>
+    <label class="row"><span class="sub">发给</span><select class="pt-sel" id="drTo">${devs.map(d => `<option value="${esc(d.d)}">${esc(d.name || "（未命名）")} · ${d.online ? "在线" : "上次 " + dvAgo(d.seen)}</option>`).join("")}</select></label>`,
+    `<div id="drList"></div>`, `<button class="btn primary" data-c="go"></button>`);
+  return own + (!PT.installed ? "" : box("ptWx", `<div class="row"><b>发到${esc(PT.channel)}</b><span class="sub">经${esc(PT.channel)}服务器到「${esc(PT.name)}」，适合要转发给别人的；私密内容别走这里</span></div>`,
+    "", `<button class="btn pt-wxgo" data-c="go">发到${esc(PT.channel)}</button>`));
+}
+/* 输入卡片：文字 + 文件先留在框里（看得见、能去掉），点发送才走。opt.send({text, files, prog}) 返回没发成的 {text, files}，留在框里 */
+function ptCompose(box, opt) {
+  const ta = box.querySelector("textarea"), chips = box.querySelector(".pt-chips"), pick = box.querySelector("input[type=file]"), go = box.querySelector("[data-c=go]"), prog = box.querySelector(".pt-prog");
+  let files = [], busy = false, depth = 0;
+  const draw = () => {
+    chips.querySelectorAll("img").forEach(x => URL.revokeObjectURL(x.src));
+    chips.innerHTML = files.map((f, i) => `<span class="pt-chip">${/^image\/(png|jpe?g|gif|webp)$/.test(f.type) ? `<img alt="" src="${URL.createObjectURL(f)}">` : ""}<span class="pt-n" title="${esc(f.name)}">${esc(f.name || "截图.png")}</span><span class="sub">${ptSize(f.size)}</span><button data-rm="${i}" aria-label="去掉">✕</button></span>`).join("");
+  };
+  const add = fs => {
+    for (const f of fs) {
+      if (f.size > (DR.max || 100 << 20)) toast(`${f.name} 超过 ${Math.round((DR.max || 100 << 20) / (1 << 20))} MB，发不了`);
+      else if (files.length >= 30) { toast("一次最多 30 个文件"); break; } else files.push(f);
+    }
+    draw();
+  };
+  box.addEventListener("click", async ev => {
+    const rm = ev.target.closest("[data-rm]"); if (rm && !busy) { files.splice(+rm.dataset.rm, 1); return draw(); }
+    const c = (ev.target.closest("[data-c]") || {}).dataset; if (!c || busy) return;
+    if (c.c === "pick") return pick.click();
+    if (c.c === "clip") {
+      try {
+        let txt = "", img = [];
+        for (const it of await navigator.clipboard.read()) {
+          const t = it.types.find(x => x.startsWith("image/"));
+          if (it.types.includes("text/plain")) txt += await (await it.getType("text/plain")).text();
+          else if (t) img.push(new File([await it.getType(t)], "剪贴板图片." + t.split("/")[1].replace("jpeg", "jpg"), { type: t }));
+        }
+        if (!txt && !img.length) return toast("剪贴板里没有文字或图片");
+        if (txt) ta.value = ta.value.trim() ? ta.value.replace(/\s*$/, "\n") + txt : txt;
+        add(img); ta.focus();
+      } catch { toast("读不到剪贴板（浏览器没给权限）：点进框里按 ⌘V"); }
+      return;
+    }
+    const text = ta.value;
+    if (!text.trim() && !files.length) return toast("是空的");
+    busy = go.disabled = ta.readOnly = true;
+    try { const left = await opt.send({ text, files, prog: t => { prog.textContent = t; } }); ta.value = left.text; files = left.files; }
+    catch (e) { toast("没发出去：" + e.message); }
+    busy = go.disabled = ta.readOnly = false; prog.textContent = ""; draw(); ptRefresh();
+  });
+  pick.onchange = () => { const fs = [...pick.files]; pick.value = ""; if (!busy) add(fs); };
+  ta.addEventListener("paste", e => { const fs = [...((e.clipboardData && e.clipboardData.files) || [])]; if (fs.length) { e.preventDefault(); if (!busy) add(fs); } });
+  const isFiles = e => e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");
+  box.addEventListener("dragenter", e => { if (isFiles(e)) { e.preventDefault(); if (depth++ === 0) box.classList.add("upl-drag"); } });
+  box.addEventListener("dragover", e => { if (isFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
+  box.addEventListener("dragleave", e => { if (isFiles(e) && --depth <= 0) { depth = 0; box.classList.remove("upl-drag"); } });
+  box.addEventListener("drop", e => { if (!isFiles(e)) return; e.preventDefault(); depth = 0; box.classList.remove("upl-drag"); if (!busy) add([...e.dataTransfer.files]); });
+}
+/* 分块传一个文件到本机中台；qs = 各接口自己的参数 */
+async function ptPut(url, f, qs, prog) {
+  const CHUNK = 512 * 1024, up = ptRid(); let off = 0, last;
+  do {
+    const blob = f.slice(off, off + CHUNK);
+    const r = await fetch(`${url}?name=${enc(f.name || "截图.png")}&up=${up}&off=${off}&total=${f.size}${qs || ""}`, { method: "POST", headers: { "X-Hub": "1" }, body: blob });
+    last = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(last.error || r.status);
+    off += blob.size;
+    prog(`${f.name}：${Math.round(off / Math.max(1, f.size) * 100)}%`);
+  } while (off < f.size);
+  return last;
+}
+const ptRid = () => [...crypto.getRandomValues(new Uint8Array(12))].map(x => (x % 36).toString(36)).join("");
+async function drSend({ text, files, prog }) {
+  const to = $("#drTo").value, name = drName(to), draft = files.length ? ptRid() : null;
+  for (const f of files) await ptPut("/api/drop/upload", f, `&draft=${draft}`, prog);
+  const r = await api("/api/drop/send", { to, text, draft });
+  toast(r.pushed ? `已发给 ${name}，它会收到通知` : r.online ? `已发给 ${name}：在它的「${PT.name || "传送门"}」里看（那台没开通知）` : `已备好：${name} 现在不在线、也没开通知，1 小时内在它上面打开中台就能看到`);
+  return { text: "", files: [] };
+}
+async function wxSend({ text, files, prog }) {
+  let queued = false; const left = [];
+  if (text.trim()) queued = (await api("/api/portal/send", { text })).window_open === false;
+  for (const f of files) {
+    try { queued = (await ptPut("/api/portal/upload", f, "", prog)).window_open === false || queued; }
+    catch (e) { left.push(f); toast(`${f.name} 没发出去：${e.message}`); }
+  }
+  if (!left.length) toast(queued ? "已排队：回复窗口关着，在手机上随便发个字就补发" : `已投递到${PT.channel}，几秒后到手机`);
+  return { text: "", files: left };
+}
+const drName = d => ((DR.devices || []).find(x => x.d === d) || {}).name || "已撤销的设备";
+const drLeft = exp => { const m = Math.ceil((exp - Date.now() / 1000) / 60); return m > 0 ? `还剩 ${m} 分钟` : "已过期"; };
+/* Mac 上：发过的，取没取 */
+function drSent() {
+  const st = { new: "未取", seen: "已看到，文件没取完", taken: "已取走" };
+  return (DR.items || []).slice(0, 12).map(m => `<div class="dr-s${m.dead ? " dead" : ""}"><span class="pt-k${m.state === "taken" ? " ok" : ""}">${m.dead ? (m.state === "taken" ? "已取走 · 已删除" : "已过期") : st[m.state]}</span>
+    <span class="pt-n">${esc(m.dead ? m.kind : [m.text.replace(/\s+/g, " "), ...m.files.map(f => f.name)].filter(Boolean).join(" · "))}</span><span class="spacer"></span>
+    <span class="sub">→ ${esc(drName(m.to))} · ${m.dead ? fmt(new Date(m.at * 1000).toISOString()) : drLeft(m.exp)}</span><button class="btn ghost" data-drdel="${m.id}">${m.dead ? "清除" : "删除"}</button></div>`).join("");
+}
+/* 手机、其他电脑上：Mac 发来的。链接可点；图片先给小图；文件走「取原件」的分段下载 */
+function drText(t) {
+  return t.split(/(https?:\/\/[^\s<>"'“”‘’（）()，。；！？、《》【】]+)/).map((x, i) => i % 2 ? `<a href="${esc(x)}" target="_blank" rel="noopener noreferrer">${esc(x)}</a>` : esc(x)).join("");
+}
+const drUrl = (m, i) => `/api/drop/file/${m.id}/${i}/${enc(m.files[i].name)}`;
+function drInbox() {
+  const its = DR.items || []; if (!its.length) return "";
+  return `<h2>Mac 发来的 <span class="sub">只有这台设备看得到，1 小时后自动删除</span></h2>` + its.map(m => `<div class="card dr-in" data-id="${m.id}">
+    ${m.text ? `<div class="dr-t">${drText(m.text)}</div>` : ""}
+    ${m.files.some(f => f.img) ? `<div class="dr-imgs">${m.files.map((f, i) => f.img ? `<img alt="${esc(f.name)}" data-drimg="${i}" src="${drUrl(m, i)}?w=480">` : "").join("")}</div>` : ""}
+    ${m.files.length ? `<ul>${m.files.map((f, i) => `<li class="pt-i"><span class="pt-n">${esc(f.name)}</span><span class="sub">${ptSize(f.size)}</span><span class="spacer"></span><button class="btn" data-orig="${esc(drUrl(m, i))}">${f.img ? "保存图片" : "下载"}</button></li>`).join("")}</ul>` : ""}
+    <div class="row dr-ft"><span class="sub">${fmt(new Date(m.at * 1000).toISOString(), false)} · <span class="dr-left"></span></span><span class="spacer"></span><button class="btn ghost" data-drdel="${m.id}">删除</button>${m.text ? `<button class="btn primary" data-drcopy="${m.id}">复制文字</button>` : ""}</div></div>`).join("");
+}
+let drShown = null;
+function drDraw() {
+  const el = $(REMOTE ? "#drIn" : "#drList"); if (!el) return;
+  if (!REMOTE) { const h = drSent(); if (el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } return; }
+  const key = JSON.stringify((DR.items || []).map(m => m.id));
+  if (key !== drShown) { drShown = key; el.innerHTML = drInbox(); }              // 内容不会变，只有增减：不重画，免得打断选字
+  for (const m of DR.items || []) {
+    const x = el.querySelector(`[data-id="${m.id}"] .dr-left`); if (x) x.textContent = `还剩 ${Math.max(1, Math.ceil(m.left / 60))} 分钟`;
+    if (!m.seen && !document.hidden) { m.seen = true; api("/api/drop/seen", { id: m.id }).catch(() => {}); }
+  }
+}
+async function drClick(ev) {
+  const t = ev.target, del = t.closest("[data-drdel]"), cp = t.closest("[data-drcopy]"), im = t.closest("[data-drimg]");
+  const find = id => (DR.items || []).find(m => m.id === id);
+  if (del) {
+    const m = find(del.dataset.drdel);
+    if (m && !m.dead && !confirm(REMOTE ? "删掉这一条？Mac 上的也一起删。" : "删掉这一条？对方没取的就取不到了。")) return;
+    try { await api("/api/drop/del", { id: del.dataset.drdel }); } catch (e) { toast(e.message); }
+    ptRefresh();
+  } else if (cp) {
+    try { await navigator.clipboard.writeText(find(cp.dataset.drcopy).text); toast("已复制"); } catch (e) { toast("复制失败：长按文字手动复制"); }
+  } else if (im) {
+    const m = find(im.closest("[data-id]").dataset.id), list = m.files.map((f, i) => f.img ? { i, name: f.name, url: drUrl(m, i) + "?w=2048", thumb: drUrl(m, i) + "?w=480" } : null).filter(Boolean);
+    lightbox(list, list.findIndex(x => x.i === +im.dataset.drimg));
+  }
 }
 /* 待分拣：没对上项目的批次，归入某个项目（之后那个项目的 agent 拉取时复制）或忽略。手机上也能点。 */
 function ptTriage() {
@@ -90,30 +226,11 @@ function ptTimeline(evs) {
   return html;
 }
 
-async function ptUpload(files, toMac) {
-  const CHUNK = 512 * 1024, prog = $("#ptProg");
-  for (const f of files) {
-    const up = [...crypto.getRandomValues(new Uint8Array(10))].map(x => (x % 36).toString(36)).join("");
-    let off = 0, last = null;
-    try {
-      do {
-        const blob = f.slice(off, off + CHUNK);
-        const r = await fetch(`/api/portal/upload?name=${enc(f.name || "截图.png")}&up=${up}&off=${off}&total=${f.size}${toMac ? "&to=mac" : ""}`, { method: "POST", headers: { "X-Hub": "1" }, body: blob });
-        last = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(last.error || r.status);
-        off += blob.size;
-        if (prog) prog.textContent = `${f.name}：${Math.round(off / Math.max(1, f.size) * 100)}%`;
-      } while (off < f.size);
-      toast(toMac ? "图片已放进 Mac 剪贴板" : last && last.window_open === false ? `${f.name} 已排队：回复窗口关着，在手机上随便发个字就补发` : `${f.name} 已投递，几秒后到手机`);
-    } catch (e) { toast(`${f.name} 没发出去：${e.message}`); }
-  }
+async function ptToMac(f) {                     // 手机 → Mac 剪贴板（一张图片）
+  const prog = $("#ptProg");
+  try { await ptPut("/api/portal/upload", f, "&to=mac", t => { if (prog) prog.textContent = t; }); toast("图片已放进 Mac 剪贴板"); }
+  catch (e) { toast(`${f.name} 没发出去：${e.message}`); }
   if (prog) prog.textContent = "";
-  ptRefresh();
-}
-async function ptSendText(text) {
-  if (!text.trim()) return toast("是空的");
-  try { const r = await api("/api/portal/send", { text }); toast(r.window_open === false ? "已排队：回复窗口关着，在手机上随便发个字就补发" : "已投递，几秒后到手机"); return true; }
-  catch (e) { toast("没发出去：" + e.message); return false; }
 }
 
 let ptLast = "", ptRefresh = () => {};
@@ -121,15 +238,19 @@ async function viewPortal() {
   clearTimeout(ptTimer);
   await portalLoad();
   renderSide("portal");
-  if (!PT.installed) { $("#main").innerHTML = `<h1>传送门</h1><div class="empty">这台电脑没有装传送门。</div>`; return; }
-  $("#main").innerHTML = `<h1>${esc(PT.name)}</h1><div class="sub">手机聊天应用和这台电脑之间的收发台：手机上发给它的资料落到收件箱，这里和各个 agent 投的文件发到手机。</div>
-    <div id="ptSt"></div><div id="ptTri"></div>${ptSendBox()}<h2>收发记录</h2><div id="ptTl"></div>`;
-  ptLast = "";
+  if (!PT.installed && !DR.on) { $("#main").innerHTML = `<h1>传送门</h1><div class="empty">这台电脑没有装传送门，也没开远程。</div>`; return; }
+  const ch = esc(PT.channel || "");
+  $("#main").innerHTML = `<h1>${esc(PT.name || "传送门")}</h1>${REMOTE ? `<div id="drIn"></div>${ptSendBox()}` : ptSendBox()}
+    ${PT.installed ? `<h2>${ch}收发台 <span class="sub">在${ch}里发给它的资料落到收件箱；这里和各个 agent 投的文件发到${ch}</span></h2>` : ""}
+    <div id="ptSt"></div><div id="ptTri"></div>${PT.installed ? `<h2>${ch}收发记录</h2>` : ""}<div id="ptTl"></div>`;
+  ptLast = ""; drShown = null;
+  $("#main").querySelectorAll("#drIn, #ptOwn").forEach(x => x.addEventListener("click", drClick));
   const draw = async () => {
     if (!$("#ptTl")) return;
     if (!document.hidden) {
       await portalLoad();
-      if (!PT.installed) return;
+      drDraw(); renderSide();
+      if (!PT.installed) { ptTimer = setTimeout(draw, 5000); return; }
       const html = ptTimeline(PT.events || []), st = ptStatus(PT.status || {});
       if ($("#ptSt")) $("#ptSt").innerHTML = st;
       const tri = ptTriage(), tb = $("#ptTri");
@@ -171,10 +292,10 @@ async function viewPortal() {
   if (REMOTE) {
     const ta = $("#ptMacText"), pick = $("#ptMacFile");
     $("#ptMacImg").onclick = () => pick.click();
-    pick.onchange = () => { const fs = [...pick.files]; pick.value = ""; if (fs.length) ptUpload(fs.slice(0, 1), true); };
+    pick.onchange = () => { const fs = [...pick.files]; pick.value = ""; if (fs.length) ptToMac(fs[0]); };
     ta.addEventListener("paste", e => {
       const fs = [...((e.clipboardData && e.clipboardData.files) || [])].filter(f => f.type.startsWith("image/"));
-      if (fs.length) { e.preventDefault(); ptUpload(fs.slice(0, 1), true); }
+      if (fs.length) { e.preventDefault(); ptToMac(fs[0]); }
     });
     $("#ptMacSend").onclick = async () => {
       if (!ta.value.trim()) return toast("是空的");
@@ -183,31 +304,19 @@ async function viewPortal() {
     };
   }
   if (!REMOTE) {
-    const drop = $("#ptDrop"), pick = $("#ptFile");
-    $("#ptPick").onclick = () => pick.click();
-    pick.onchange = () => { const fs = [...pick.files]; pick.value = ""; if (fs.length) ptUpload(fs); };
-    let depth = 0;
-    const isFiles = e => e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");
-    drop.addEventListener("dragenter", e => { if (isFiles(e)) { e.preventDefault(); if (depth++ === 0) drop.classList.add("upl-drag"); } });
-    drop.addEventListener("dragover", e => { if (isFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
-    drop.addEventListener("dragleave", e => { if (isFiles(e) && --depth <= 0) { depth = 0; drop.classList.remove("upl-drag"); } });
-    drop.addEventListener("drop", e => { if (!isFiles(e)) return; e.preventDefault(); depth = 0; drop.classList.remove("upl-drag"); ptUpload([...e.dataTransfer.files]); });
-    $("#ptText").addEventListener("paste", e => {
-      const fs = [...((e.clipboardData && e.clipboardData.files) || [])];
-      if (fs.length) { e.preventDefault(); ptUpload(fs); }
-    });
-    $("#ptSendT").onclick = async () => { if (await ptSendText($("#ptText").value)) { $("#ptText").value = ""; ptRefresh(); } };
-    $("#ptClip").onclick = async () => {
-      try { const t = await navigator.clipboard.readText(); if (await ptSendText(t)) ptRefresh(); }
-      catch (e) { toast("读不到剪贴板（浏览器没给权限）：可以粘贴到上面的框里再发"); }
-    };
+    if ($("#ptOwn")) {
+      ptCompose($("#ptOwn"), { send: drSend });
+      const lab = () => { $("#ptOwn [data-c=go]").textContent = "发到 " + drName($("#drTo").value); };      // 按钮上写明发给谁
+      $("#drTo").onchange = lab; lab();
+    }
+    if ($("#ptWx")) ptCompose($("#ptWx"), { send: wxSend });
   }
   await draw();
 }
 
 /* 成果页的「发到传送门」按钮（本机和手机都有） */
 function portalItemBtn() {
-  return PT && PT.installed ? `<button class="btn" id="toPortal" title="把这个成果的文件发到手机">发到${esc(PT.name)}</button>` : "";
+  return PT && PT.installed ? `<button class="btn" id="toPortal" title="经${esc(PT.channel)}服务器发到「${esc(PT.name)}」">发到${esc(PT.channel)}</button>` : "";
 }
 function portalItemWire(pid, iid) {
   const b = $("#toPortal"); if (!b) return;

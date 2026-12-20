@@ -18,3 +18,5 @@
 - 进程：`agy`（别名 `caffeinate -i agy`，caffeinate 是它的子进程）；`presence/<对话编号>.lock` 只是空文件、不持有。
 - 未核实：agy 提示缓存的时长（面板按 60 分钟画环）。
 - 2026-12-04 用户报：新开 agy，只设了信任文件夹、选了模型，还没发话就弹「完成了」。日志与状态记录：那个进程（agy 1.5.24）一条钩子事件都没收到，应是发第一句话前不触发钩子（推断，未逐条核实）；面板退回推断，把设置写对话库当成干活。改：推断时数对话里用户那几步（step_type=14）的条数，进程开着期间变多才算开工；同目录另一个已接钩子的会话的对话不算到这里。
+- **中文左引号（2026-12-18，agy 1.6.1 实测）**：agy 在 Mac 上默认把 Option 打出的字符当 Alt 快捷键，`“` = Option+[ → 1.6.0 起打开 Agent View，后面的字全丢；`‘`、µ ß ≈ ∆ 被吞。打字、括号粘贴、CSI-u 写法都中招。包装给 agy 设 `AGY_CLI_MAC_OPTION_AS_ALT=0`（官方开关）解决；代价是 Terminal.app 里用 Option 按 agy 的 Alt 快捷键不再起作用。
+- agy 会在启动时后台自动更新程序文件，正在跑的会话仍是旧版：查问题先看 `~/.gemini/antigravity-cli/log/cli-*.log` 里的 `Language server version`。

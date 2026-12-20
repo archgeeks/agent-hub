@@ -428,11 +428,11 @@ def s12m(mac):
 class Browser:
     """无头 Chrome 扮演手机（手机尺寸），经手机代理打开远程网页。"""
 
-    def __init__(self):
+    def __init__(self, profile="chrome", size=(390, 844)):
         ch = thumbs.chrome()
         assert ch, "没有无头浏览器"
         port = _free_port()
-        self.proc = subprocess.Popen([ch, "--headless", f"--remote-debugging-port={port}", f"--user-data-dir={TMP / 'chrome'}",
+        self.proc = subprocess.Popen([ch, "--headless", f"--remote-debugging-port={port}", f"--user-data-dir={TMP / profile}",
                                       "--no-first-run", "--disable-extensions", "about:blank"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         page = None
@@ -447,7 +447,7 @@ class Browser:
             time.sleep(0.1)
         self.cdp = _CDP(wsclient.WS(page["webSocketDebuggerUrl"], timeout=10))
         self.cdp.call("Page.enable")
-        self.cdp.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
+        self.cdp.call("Emulation.setDeviceMetricsOverride", {"width": size[0], "height": size[1], "deviceScaleFactor": 2, "mobile": size[0] < 500})
 
     def js(self, expr, timeout=30):
         r = self.cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, timeout=timeout)
@@ -1236,7 +1236,89 @@ def text(mac):
     return info == want, info
 
 
-SCENARIOS = {"s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
+def drop(mac):
+    """发到我的设备：真实中台服务 + 本机页面 → 加密通道 → 设备页面。只有选中的设备看得到；微信那张卡片要点了才发（假的发送命令）。"""
+    from hubcore import drop as hdrop, portal, server
+    shots = Path(os.environ.get("CHAIN_SHOTS", TMP))
+    wx, fake = TMP / "wx.jsonl", TMP / "fake_wechat_send.py"
+    fake.write_text(f"import json,sys\nopen({str(wx)!r},'a').write(json.dumps(sys.argv[1:], ensure_ascii=False)+'\\n')\n")
+    st = TMP / "portal-status.json"
+    st.write_text(json.dumps({"name": "AI传送门", "pid": os.getpid(), "login_state": "ok", "window_open": True, "outbox_pending": 0,
+                              "send_cmd": [sys.executable, str(fake)]}))
+    portal.STATUS = str(st)                        # 绝不碰真的传送门
+    port = _free_port()
+    hub = server.Hub(TMP / "hub.db", 0)
+    hub.relay = mac.R
+    srv = server.Web(("127.0.0.1", port), server.make_handler(hub, port))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    dev, pc, other = Browser(), Browser("chrome-mac", (1280, 900)), None
+    info = {}
+    try:
+        d = login_page(dev, mac)
+        other = Browser("chrome-other")
+        d2 = login_page(other, mac)
+        mac.R.rename(d, "我的 iPhone")
+        mac.R.rename(d2, "公司 Windows")
+        for b in (dev, other):
+            b.js("location.hash = '#/portal'; 1")
+        pc.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{port}/#/portal"})
+        assert pc.until("!!document.querySelector('#ptOwn [data-c=go]')", 20), "Mac 页面没出卡片：" + str(pc.js("document.body.innerText.slice(0, 300)"))
+        info["可选设备"] = pc.js("[...document.querySelectorAll('#drTo option')].map(o => o.textContent.split(' · ')[0]).sort()")
+        pick = "(() => { const s = document.querySelector('#drTo'); s.value = %s; s.onchange(); return document.querySelector('#ptOwn [data-c=go]').textContent; })()"
+        info["按钮"] = pc.js(pick % json.dumps(d))
+        put = """(async () => { const b = document.querySelector('%s'); b.querySelector('textarea').value = %s;
+          const dt = new DataTransfer(), c = document.createElement('canvas'); c.width = 1200; c.height = 800; const g = c.getContext('2d'); g.fillStyle = '#c96'; g.fillRect(0, 0, 1200, 800);
+          const img = await new Promise(r => c.toBlob(r, 'image/png'));
+          dt.items.add(new File([img], '立面 图.png', { type: 'image/png' })); dt.items.add(new File([new Uint8Array(3 << 20).fill(7)], '说明<b>.txt', { type: 'text/plain' }));
+          const i = b.querySelector('input[type=file]'); i.files = dt.files; i.onchange(); return b.querySelectorAll('.pt-chip').length; })()"""
+        text = "看这个 https://example.com/a?b=1，“好房子”\n<img src=x onerror=window.XSS=1>"
+        info["框里文件数"] = pc.js(put % ("#ptOwn", json.dumps(text)))
+        pc.shot(shots / "drop-mac-before.png")
+        pc.js("document.querySelector('#ptOwn [data-c=go]').click(); 1")
+        assert dev.until("!!document.querySelector('.dr-in')", 25), "设备没收到：" + str(pc.js("(document.querySelector('.toast')||{}).textContent"))
+        info["原文一致"] = dev.js("document.querySelector('.dr-t').textContent") == text
+        info["链接"] = dev.js("[...document.querySelectorAll('.dr-t a')].map(a => a.href)")
+        info["注入"] = dev.js("!!window.XSS || !!document.querySelector('.dr-t img')")
+        info["小图"] = bool(dev.until("(() => { const i = document.querySelector('.dr-imgs img'); return i && i.naturalWidth; })()", 15))
+        dev.shot(shots / "drop-phone.png")
+        assert pc.until("(document.querySelector('.dr-s .pt-k')||{}).textContent === '已看到，文件没取完'", 12), "Mac 上没变成已看到"
+        # 下载：走页面自己的分段下载，截下要保存的文件核对
+        dev.js("window.SAVED = []; URL.createObjectURL = (o => f => { SAVED.push([f.name, f.size]); return o.call(URL, f); })(URL.createObjectURL); document.querySelectorAll('.dr-in [data-orig]').forEach(x => x.click()); 1")
+        assert dev.until("document.querySelectorAll('.dlj.ok').length === 2 || SAVED.length === 2", 40), "没下载完：" + str(dev.js("(document.querySelector('.dlq')||{}).innerText"))
+        assert pc.until("(document.querySelector('.dr-s .pt-k')||{}).textContent === '已取走'", 12), "Mac 上没变成已取走"
+        pc.shot(shots / "drop-mac-after.png")
+        info["另一台看到"] = other.js("[document.querySelectorAll('.dr-in').length, document.querySelector('#drIn') ? 1 : 0]")
+        iid = hdrop.for_mac()[0]["id"]
+        info["另一台硬取"] = other.js(f"fetch('/api/drop/file/{iid}/0/x').then(r => r.status)")
+        info["远程发送"] = other.js("fetch('/api/drop/send', { method: 'POST', headers: { 'X-Hub': '1' }, body: '{}' }).then(r => r.status)")
+        info["没走微信"] = not wx.exists()
+        # 微信卡片：放进框里不发，点了才发
+        pc.js(put % ("#ptWx", json.dumps("给甲方")))
+        time.sleep(1)
+        info["放进框没发"] = not wx.exists()
+        pc.js("document.querySelector('#ptWx [data-c=go]').click(); 1")
+        wait(lambda: wx.exists() and len(wx.read_text().splitlines()) == 3, 10)
+        info["点了才发"] = len(wx.read_text().splitlines()) if wx.exists() else 0
+        # 到期：两边都没了内容
+        m = json.loads((hdrop.ROOT / iid / "meta.json").read_text())
+        m["exp"] = time.time() - 1
+        hdrop._save(m)
+        info["到期后设备"] = bool(dev.until("!document.querySelector('.dr-in')", 12))
+        info["到期后硬取"] = dev.js(f"fetch('/api/drop/file/{iid}/0/x').then(r => r.status)")
+        info["到期后文件"] = [p.name for p in (hdrop.ROOT / iid).iterdir()]
+    finally:
+        for b in (dev, pc, other):
+            if b:
+                b.close()
+        srv.shutdown()
+        srv.server_close()
+    want = {"可选设备": ["公司 Windows", "我的 iPhone"], "按钮": "发到 我的 iPhone", "框里文件数": 2, "原文一致": True, "链接": ["https://example.com/a?b=1"],
+            "注入": False, "小图": True, "另一台看到": [0, 1], "另一台硬取": 404, "远程发送": 403, "没走微信": True, "放进框没发": True, "点了才发": 3,
+            "到期后设备": True, "到期后硬取": 404, "到期后文件": ["meta.json"]}
+    return info == want, {**info, "不符": {k: info.get(k) for k in want if info.get(k) != want[k]}}
+
+
+SCENARIOS = {"drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
 
 
 def main():

@@ -20,6 +20,7 @@ from . import live as hlive
 from . import relay as hrelay
 from . import create as hcreate
 from . import flowboard
+from . import drop as hdrop
 from . import portal as hportal
 from . import htmlshot
 from . import usage as husage
@@ -131,7 +132,7 @@ class Hub:
         self.relay = hrelay.Relay(self.live, resolve=self.resolve_file)       # 远程中继：serve() 里才真正连
         self.terms = {}                                                        # 本机中台页面开着的网页终端：编号 → Attach
         self.flow = self.live.flow = flowboard.Board(self.live)                 # Flow 出片进度：只读状态、只提醒
-        self.relay.watch = {"overview": lambda: self.query(indexer.overview), "portal": self.portal}      # 变了就告诉远程开着的页面
+        self.relay.watch = {"overview": lambda: self.query(indexer.overview), "portal": self.portal, "drop": hdrop.sig}      # 变了就告诉远程开着的页面
         self.live.web = self.relay                                             # 手机提醒走网页推送
 
     def portal(self):
@@ -140,6 +141,27 @@ class Hub:
             snap["projects"] = self.query(lambda db: [dict(id=r["id"], name=r["name"]) for r in db.execute(
                 "select id, name from projects where kind='project' order by last_active desc")])
         return snap
+
+    def drop(self):
+        """Mac 本机的「发到我的设备」：能发给谁、发过的取没取。"""
+        st = self.relay.status()
+        devs = [{k: d.get(k) for k in ("d", "name", "online", "push", "seen")} | {"iphone": "iPhone" in (d.get("ua") or d.get("own") or "")}
+                for d in st["devices"] if d["state"] == "paired"]
+        devs.sort(key=lambda d: (not d["iphone"], -(d["seen"] or 0)))        # 默认第一个：最近用过的 iPhone
+        return {"on": bool(st["configured"] and st["enabled"]), "online": st["state"] == "online", "devices": devs,
+                "items": hdrop.for_mac(), "max": hcreate.UPLOAD_MAX}
+
+    def drop_send(self, to, text, draft):
+        if (self.relay.devices().get(to) or {}).get("state") != "paired":
+            raise RuntimeError("先选一台配对过的设备")
+        m = hdrop.send(to, text, draft)
+        rid = None
+        try:                                                        # 通知只说来了什么，不带正文和文件名
+            rid = self.relay.push(f"Mac 发来{hdrop.kind(m)}", "1 小时内有效，点开查看", kind="drop", level="timeSensitive",
+                                  url="/#/portal", only={to}, ttl=hdrop.TTL)
+        except Exception:
+            pass
+        return {"ok": True, "id": m["id"], "pushed": bool(rid), "online": to in self.relay.online}
 
     def resolve_file(self, pid, rel):
         """项目里的文件 → 本机路径；规则同 8766 文件服务：只给正式项目和随手问，不出项目根，不碰受保护位置。"""
@@ -203,6 +225,10 @@ class Hub:
                 pass
             try:
                 hthumbs.run(self.db, limit=8, lock=self.lock)
+            except Exception:
+                pass
+            try:
+                hdrop.prune()                                        # 发到我的设备：满 1 小时的内容删掉
             except Exception:
                 pass
             if time.time() - getattr(self, "pruned", 0) > 3600:      # 每小时清一次：没了的成果的封面
@@ -323,6 +349,10 @@ def make_handler(hub, port, file_port=None):
                         return self._send(200, fh.read(), "image/jpeg", "private, max-age=600")
                 if path == "/api/relay":
                     return self._send(200, hub.relay.status())
+                if path == "/api/drop":                  # 本机；远程的 /api/drop 在 relay.py 里按设备给，不到这里
+                    if self.headers.get("X-Hub-Remote") == "1":
+                        return self._send(403, {"error": "remote"})
+                    return self._send(200, hub.drop())
                 if path == "/api/portal":
                     return self._send(200, hub.portal())
                 if path == "/api/portal/text":           # 本机：收到的一条文字（远程白名单里没有）
@@ -348,6 +378,10 @@ def make_handler(hub, port, file_port=None):
                 return self._upload(n)
             if urlparse(self.path).path == "/api/portal/upload":  # 拖进传送门的文件：先暂存，传完投发送单
                 return self._portal_upload(n)
+            if urlparse(self.path).path.startswith("/api/drop/") and self.headers.get("X-Hub-Remote") == "1":
+                return self._send(403, {"error": "remote"})
+            if urlparse(self.path).path == "/api/drop/upload":
+                return self._drop_upload(n)
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
@@ -371,6 +405,13 @@ def make_handler(hub, port, file_port=None):
                     d = hub.flow._get(body.get("id"))
                     ok = bool(d) and hub.flow._front(d.get("port"))
                     return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "专用 Chrome 没开，或没开调试端口"})
+                if path == "/api/drop/send":
+                    try:
+                        return self._send(200, hub.drop_send(str(body.get("to") or ""), body.get("text"), body.get("draft")))
+                    except RuntimeError as e:
+                        return self._send(400, {"error": str(e)})
+                if path == "/api/drop/del":
+                    return self._send(200, {"ok": hdrop.delete(body.get("id"))})
                 if path in ("/api/portal/send", "/api/portal/send-item", "/api/portal/reveal",
                             "/api/portal/assign", "/api/portal/skip", "/api/portal/clip"):
                     try:
@@ -405,7 +446,7 @@ def make_handler(hub, port, file_port=None):
                         return self._send(200, {"ok": hub.flow.show(d)})
                     ok = hub.live.jump(int(body.get("pid") or 0))
                     return self._send(200 if ok else 400, {"ok": True} if ok else {"error": "找不到这个终端标签（只支持 Terminal.app）"})
-                if path in ("/api/relay/pair", "/api/relay/revoke", "/api/relay/enable", "/api/relay/awake", "/api/relay/push-test", "/api/relay/preview-clear"):
+                if path in ("/api/relay/pair", "/api/relay/rename", "/api/relay/revoke", "/api/relay/enable", "/api/relay/awake", "/api/relay/push-test", "/api/relay/preview-clear"):
                     try:
                         if path == "/api/relay/preview-clear":
                             return self._send(200, {"removed": hrelay.clear_previews(), **hrelay.preview_stats()})
@@ -415,6 +456,8 @@ def make_handler(hub, port, file_port=None):
                             return self._send(200, hub.relay.set_awake(bool(body.get("on"))))
                         if path == "/api/relay/pair":
                             return self._send(200, hub.relay.pair())
+                        if path == "/api/relay/rename":
+                            return self._send(200, hub.relay.rename(str(body.get("d") or ""), body.get("name")))
                         if path == "/api/relay/revoke":
                             return self._send(200, hub.relay.revoke(str(body.get("d") or "")))
                         return self._send(200, hub.relay.set_enabled(bool(body.get("on"))))
@@ -565,6 +608,17 @@ def make_handler(hub, port, file_port=None):
                 return self._send(404, {"error": "not found"})
             except Exception as e:
                 return self._send(500, {"error": f"{type(e).__name__}: {e}"[:200]})
+
+        def _drop_upload(self, n):
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if n > hcreate.CHUNK_MAX:
+                return self._send(400, {"error": "分块太大"})
+            data = self.rfile.read(n)
+            try:
+                r = hdrop.stage(q.get("draft"), q.get("name"), q.get("up"), int(q.get("off", "0")), int(q.get("total", "-1")), data)
+            except (hcreate.Refuse, ValueError, RuntimeError) as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, {"done": r["done"], "got": r["got"]})
 
         def _portal_upload(self, n):
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}

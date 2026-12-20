@@ -36,6 +36,9 @@ AGENT = {"claude": "claude", "codex": "codex", "agy": "antigravity"}      # 命�
 KEYS = {"enter": b"\r", "esc": b"\x1b", "up": b"\x1b[A", "down": b"\x1b[B", "left": b"\x1b[D", "right": b"\x1b[C",
         "tab": b"\t", "shift-tab": b"\x1b[Z", "backspace": b"\x7f", "space": b" ",
         **{str(i): str(i).encode() for i in range(10)}}
+# 启动时给 agent 补的环境变量（用户自己设过的不动）。agy 在 Mac 上默认把 Option 打出的字符当快捷键：中文左引号
+# “ = Option+[ → 打开 Agent View，后面的字全丢；‘ 也被吞；粘贴同样中招（2026-12-18 用户报）。关掉它。
+AGENT_ENV = {"antigravity": {"AGY_CLI_MAC_OPTION_AS_ALT": "0"}}
 KEYS_MAX = 20
 TEXT_MAX = 20000
 KEY_GAP = 0.08          # 连按几个键之间停一下：一次读到好几个键，TUI 可能当成一个组合键
@@ -145,6 +148,9 @@ def run(argv):
     if not argv:
         sys.stderr.write("用法：hub run <claude|codex|agy> [参数…]\n")
         sys.exit(2)
+    name = os.path.basename(argv[0])
+    for k, v in AGENT_ENV.get(AGENT.get(name, name), {}).items():
+        os.environ.setdefault(k, v)
     if os.environ.get("HUB_RUN") or not (os.isatty(0) and os.isatty(1)):
         _direct(argv)
     try:

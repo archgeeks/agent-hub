@@ -458,6 +458,19 @@ class Remote(unittest.TestCase):
         self.assertEqual(enc("a\nb", False), b"a b")                              # 没开括号粘贴：不让换行提前提交
         self.assertEqual(enc("a\x1b[31mb\x07", True), b"a[31mb")
 
+    def test_3b_agy_option_chars(self):
+        """agy 不许把中文左引号当成 Option+[；用户自己设过就不改；别家不加。"""
+        from unittest import mock
+        K = "AGY_CLI_MAC_OPTION_AS_ALT"
+        for cmd, preset, want in (("agy", None, "0"), ("/x/agy", None, "0"), ("agy", "1", "1"), ("claude", None, None)):
+            env = {"HUB_RUN": "1", **({K: preset} if preset else {})}
+            with mock.patch.dict(os.environ, env), mock.patch.object(self.remote, "_direct", side_effect=SystemExit):
+                if not preset:
+                    os.environ.pop(K, None)
+                with self.assertRaises(SystemExit):
+                    self.remote.run([cmd])
+                self.assertEqual(os.environ.get(K), want)
+
     def test_4_live_mapping_and_send(self):
         from hubcore import live, config
         fs = FakeSys()
@@ -1154,6 +1167,44 @@ class RelayLink(unittest.TestCase):
         self.relay_mod._save(self.relay_mod.CFG, {"url": "https://hub.example.com", "mac_token": "t", "enabled": True})
         with self.assertRaises(RuntimeError):
             self.R.pair()
+
+    def test_pair_link_lifecycle(self):
+        """配对链接（2026-12-18）：关面板再开能拿回同一条；出新链接作废没人用的旧链接（两边都删）；
+        被打开后不再给链接、列进设备表、不被新链接顶掉；打开后太久没输对密码、或链接过期，登录作废。"""
+        R, rm = self.R, self.relay_mod
+        url1 = R.pair()["url"]
+        d1 = url1.split("#pair=")[1].split(".")[0]
+        row = {x["d"]: x for x in R.status()["devices"]}[d1]
+        self.assertEqual((row["state"], row["url"]), ("pending", url1))          # 再开面板拿回同一条
+        self.sent.clear()
+        d2, tok2, s2, salt2 = self.pair()
+        ctls = [rm.parse(x)[0] for x in self.sent]
+        self.assertIn({"ctl": "revoke", "d": d1}, ctls)                          # 中继那边也删
+        self.assertNotIn(d1, R.devices())
+        R._on_frame(rm.frame({"ctl": "dev-online", "d": d2}))                    # 有设备用链接连上了中继
+        row = {x["d"]: x for x in R.status()["devices"]}[d2]
+        self.assertTrue(row["linked"])
+        self.assertNotIn("url", row)
+        self.assertNotIn("tok", R.devices()[d2])
+        d3, *_ = self.pair()                                                     # 新链接不顶掉等输密码的
+        self.assertIn(d2, R.devices())
+        devs = R.devices()                                                       # 打开后超过 PAIR_LOGIN 才来登录
+        devs[d2]["linked"] = self.time.time() - rm.PAIR_LOGIN - 5
+        rm._save(rm.DEVS, devs)
+        self.assertIsNone(self.login(d2, s2, salt2))
+        self.assertNotIn(d2, R.devices())
+        devs = R.devices()                                                       # 没人打开、过了 10 分钟：状态里就清掉
+        devs[d3]["exp"] = self.time.time() - 1
+        rm._save(rm.DEVS, devs)
+        self.assertNotIn(d3, {x["d"] for x in R.status()["devices"]})
+        self.assertNotIn(d3, R.devices())
+        d4, tok4, s4, salt4 = self.pair()                                        # Mac 离线时被打开：重连按中继设备表补记
+        R._on_frame(rm.frame({"ctl": "hello", "devices": [{"d": d4, "state": "paired", "paired": int(self.time.time() * 1000)}]}))
+        self.assertTrue(R.devices()[d4].get("linked"))
+        self.assertIsInstance(self.login(d4, s4, salt4), self.e2e.Box)          # 及时输对：正常配对
+        rec = R.devices()[d4]
+        self.assertEqual(rec["state"], "paired")
+        self.assertFalse({"tok", "linked", "exp"} & set(rec))
 
 
 class RelayBuild(unittest.TestCase):
@@ -2598,6 +2649,97 @@ class Portal(unittest.TestCase):
         for m, p in (("POST", "/api/portal/send"), ("GET", "/api/portal/text?b=x&f=y"),
                      ("POST", "/api/portal/reveal"), ("POST", "/api/portal")):
             self.assertFalse(allowed(m, p), p)
+
+
+class Drop(unittest.TestCase):
+    """发到我的设备：只给选中的设备、满 1 小时删内容、按片段取、到期记录不含内容。"""
+    A, B = "a" * 16, "b" * 16
+
+    def setUp(self):
+        from hubcore import drop, relay
+        self.D, self.relay = drop, relay
+        self.old, drop.ROOT = drop.ROOT, Path(tempfile.mkdtemp(prefix="drop_")) / "drops"
+
+    def tearDown(self):
+        shutil.rmtree(self.D.ROOT.parent, ignore_errors=True)
+        self.D.ROOT = self.old
+
+    def put(self, name, data, draft="draft0001"):
+        half = len(data) // 2
+        self.D.stage(draft, name, "upload" + str(abs(hash(name)) % 1000), 0, len(data), data[:half])
+        self.D.stage(draft, name, "upload" + str(abs(hash(name)) % 1000), half, len(data), data[half:])
+
+    def get(self, d, path, rng=None, method="GET", body=None):
+        return self.relay.Relay._drop(d, method, path, {"range": rng} if rng else {}, body)
+
+    def test_1_only_target_device(self):
+        self.put("方案 a.bin", b"0123456789")
+        m = self.D.send(self.A, "看 https://x.cn/a", "draft0001")
+        self.assertEqual(self.D.for_device(self.B), [])
+        it = self.D.for_device(self.A)[0]
+        self.assertEqual((it["text"], it["files"][0]["name"]), ("看 https://x.cn/a", "方案 a.bin"))
+        u = f"/api/drop/file/{m['id']}/0/x"
+        self.assertEqual(self.get(self.B, u)[0], 404)
+        self.assertFalse(self.D.seen(self.B, m["id"]) or self.D.delete(m["id"], self.B))
+        st, h, data = self.get(self.A, u, "bytes=0-3")
+        self.assertEqual((st, h["range"], data), (206, "bytes 0-3/10", b"0123"))
+        self.assertEqual(self.D.for_mac()[0]["state"], "new")
+        self.assertEqual(self.get(self.A, "/api/drop/seen", method="POST", body=json.dumps({"id": m["id"]}).encode())[0], 200)
+        self.assertEqual(self.D.for_mac()[0]["state"], "seen")
+        self.assertEqual(self.get(self.A, u, "bytes=4-99")[2], b"456789")
+        self.assertEqual(self.D.for_mac()[0]["state"], "taken")
+        for bad in ("../../x", m["id"] + "/9/x", m["id"] + "/0x"):
+            self.assertEqual(self.get(self.A, "/api/drop/file/" + bad)[0], 404)
+        self.assertEqual(os.stat(self.D.ROOT).st_mode & 0o777, 0o700)
+
+    def test_2_expire(self):
+        self.put("机密.txt", b"secret")
+        m = self.D.send(self.A, "口令 123", "draft0001")
+        self.assertEqual(round(m["exp"] - m["at"]), 3600)
+        m["exp"] = m["at"] - 1; self.D._save(m)                       # 到点：清理之前也取不到
+        self.assertIsNone(self.D.file(self.A, m["id"], 0))
+        self.assertEqual(self.D.for_device(self.A), [])
+        left = "".join(p.read_text() for p in self.D.ROOT.rglob("*") if p.is_file())
+        self.assertNotIn("口令", left); self.assertNotIn("secret", left); self.assertNotIn("机密", left)
+        r = self.D.for_mac()[0]
+        self.assertTrue(r["dead"]); self.assertEqual((r["state"], r["kind"]), ("new", "文字、1 个文件"))
+        self.D.prune(m["exp"] + 86401)
+        self.assertEqual(self.D.for_mac(), [])
+        self.put("没发.txt", b"xx")
+        self.D.prune(__import__("time").time() + 3700)                 # 没发出去的草稿也清
+        self.assertEqual(list(self.D.ROOT.iterdir()), [])
+
+    def test_3_refuse_and_revoke(self):
+        for a in ((self.A, " ", None), (self.A, "x" * 100001, None), (self.A, "x", "../etc")):
+            with self.assertRaises(RuntimeError):
+                self.D.send(*a)
+        self.D.stage("draft0002", "a.bin", "upload9", 0, 10, b"123")
+        with self.assertRaises(RuntimeError):
+            self.D.send(self.A, "x", "draft0002")                      # 文件没传完不让发
+        self.D.send(self.A, "x"); self.D.send(self.B, "y")
+        self.D.drop_device(self.A)
+        self.assertEqual([m["to"] for m in self.D.for_mac()], [self.B])
+
+    def test_4_allowlist(self):
+        al = self.relay.allowed
+        self.assertTrue(al("GET", "/api/drop") and al("GET", "/api/drop/file/x/0/a") and al("POST", "/api/drop/seen") and al("POST", "/api/drop/del"))
+        self.assertFalse(al("POST", "/api/drop/send") or al("POST", "/api/drop/upload") or al("POST", "/api/relay/rename") or al("GET", "/api/dropx"))
+
+    def test_5_alias_survives_login(self):
+        relay = self.relay
+        old = relay._load(relay.DEVS, {})
+        try:
+            relay._save(relay.DEVS, {self.A: {"state": "paired", "name": "Windows 电脑", "key": "x"}})
+            R = relay.Relay.__new__(relay.Relay)
+            R.status = lambda: None
+            R.rename(self.A, " 公司\n Windows ")
+            rec = relay.Relay.devices()[self.A]
+            rec["name"] = "Windows 电脑"                               # 登录会重写 name，不动 alias
+            self.assertEqual(relay.dname(rec), "公司 Windows")
+            R.rename(self.A, "")
+            self.assertEqual(relay.dname(relay.Relay.devices()[self.A]), "Windows 电脑")
+        finally:
+            relay._save(relay.DEVS, old)
 
 
 class Usage(unittest.TestCase):

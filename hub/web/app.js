@@ -52,7 +52,7 @@ function viewRefresh(path) {
 /* 外壳：Mac 说总览 / 传送门变了 */
 function hubChanged(what) {
   if (what.includes("overview")) { ovAt = Date.now(); viewRefresh(OVP); }
-  if (what.includes("portal") && typeof portalLoad === "function" && location.hash !== "#/portal") portalLoad().then(() => { if (OV) renderSide(); });
+  if ((what.includes("portal") || what.includes("drop")) && typeof portalLoad === "function" && location.hash !== "#/portal") portalLoad().then(() => { if (OV) renderSide(); });
 }
 function viewBusy() {
   const a = document.activeElement;

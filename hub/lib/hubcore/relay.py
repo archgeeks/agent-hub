@@ -37,11 +37,12 @@ import struct
 import threading
 import time
 
-from . import awake, config, e2e, remote, wsclient
+from . import awake, config, e2e, remote, wsclient, drop
 
 CFG = config.HUB_HOME / "relay.json"
 DEVS = config.HUB_HOME / "devices.json"
 PAIR_TTL = 10 * 60          # 配对二维码有效期（秒）
+PAIR_LOGIN = 30 * 60        # 配对链接被打开（设备连上中继）后，这么久内要输对远程密码，过时作废（2026-12-18）
 HEARTBEAT = 15              # 多久给中继发一次心跳（秒）；中继 45 秒没收到就当 Mac 失联
 IDLE_DEAD = 35              # 这么久没收到中继任何数据就当断线，重连
 TICK = 5                    # 心跳线程多久醒一次；醒晚了 WOKE 秒以上 = 电脑刚睡醒，旧连接多半已死，马上重连
@@ -98,12 +99,17 @@ def push_box(s_key):
     return e2e.Box(hmac.new(s_key, b"hub-push", hashlib.sha256).digest())
 
 # 远程能调的中台接口（用户定 2026-12-04）：配对 / 撤销、在 Mac 屏幕上弹窗的（访达、本机程序、跳 Terminal、测试通知）不在里面
-ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|(project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
-ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload"
+ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|drop|(drop/file|project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
+ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload|drop/seen|drop/del"
                         r"|project/confirm|project/ignore|project/new|project/session|upload|project/remove|project/remove-info|project/restore)$")
 
 
-BULK = re.compile(r"^/(f/|api/(cover|thumb|htmlshot|flow/thumb|speedtest)[/?])")       # 文件、图片：让着按键和列表
+BULK = re.compile(r"^/(f/|api/(cover|thumb|htmlshot|flow/thumb|speedtest|drop/file)[/?])")       # 文件、图片：让着按键和列表
+
+
+def dname(rec):
+    """设备显示的名字：用户在「远程设备」里起的（alias）优先；设备自己报的名字每次登录都会重写，所以分开存。"""
+    return rec.get("alias") or rec.get("name")
 
 
 def allowed(method, path):
@@ -647,15 +653,48 @@ class Relay:
             b = self.boxes[key] = e2e.Box(key)
         return b
 
+    # ---------- 待配对（2026-12-18） ----------
+    # 一条待配对记录两个阶段：① 链接还没人用（有效到 exp，Mac 存着 tok，配对面板关了再开还能拿回链接）；
+    # ② 有设备用链接连上了中继（linked），等它输远程密码：PAIR_LOGIN 内没输对就作废。两阶段都能在面板上作废 / 撤销。
+    @staticmethod
+    def _pending(r):
+        return r.get("state") == "pending"
+
+    @staticmethod
+    def _deadline(r):
+        return r["linked"] + PAIR_LOGIN if r.get("linked") else r.get("exp", 0)
+
+    def _prune_pending(self, now=None):
+        """过期的待配对：Mac 和中继两边都删（中继那边靠 revoke 指令）。"""
+        now = now or time.time()
+        for d, r in list(self.devices().items()):
+            if self._pending(r) and self._deadline(r) < now:
+                self._revoke(d, "pair-expired")
+
+    def _mark_linked(self, d, at=None):
+        """有设备用这条链接连上了中继：链接已用掉，不再留 tok。"""
+        devs = self.devices()
+        r = devs.get(d)
+        if not r or not self._pending(r) or r.get("linked"):
+            return
+        r["linked"] = at or time.time()
+        r.pop("tok", None)
+        _save(DEVS, devs)
+        _log(f"pair linked d={d}")
+
     def status(self):
         cfg, now = self.cfg(), time.time()
+        self._prune_pending(now)
         devs = []
         for d, r in self.devices().items():
-            if r.get("state") == "pending" and r.get("exp", 0) < now:
-                continue
-            devs.append({"d": d, "name": r.get("name"), "ua": r.get("ua"), "state": r.get("state"),
-                         "created": r.get("created"), "paired": r.get("paired"), "seen": r.get("seen"),
-                         "online": d in self.online, "logged_in": bool(r.get("ks")), "push": d in self.push_devs})
+            row = {"d": d, "name": dname(r), "own": r.get("name"), "ua": r.get("ua"), "state": r.get("state"),
+                   "created": r.get("created"), "paired": r.get("paired"), "seen": r.get("seen"),
+                   "online": d in self.online, "logged_in": bool(r.get("ks")), "push": d in self.push_devs}
+            if self._pending(r):
+                row.update(linked=r.get("linked"), exp=self._deadline(r))
+                if r.get("tok") and not r.get("linked") and cfg.get("url"):     # 只走本机接口 /api/relay，不在远程白名单里
+                    row["url"] = f"{cfg['url']}/#pair={d}.{r['tok']}.{r['key']}.{cfg.get('pw_salt', '')}"
+            devs.append(row)
         devs.sort(key=lambda x: x.get("paired") or x.get("created") or 0, reverse=True)
         return {"preview": preview_stats(), "configured": bool(cfg.get("url") and cfg.get("mac_token")), "enabled": bool(cfg.get("enabled")),
                 "password": bool(cfg.get("pw_p")),
@@ -693,29 +732,49 @@ class Relay:
             raise RuntimeError(f"中继还没连上（{self.err or self.state}）")
         if not cfg.get("pw_p"):
             raise RuntimeError("先设远程密码：在 Mac 终端里运行 hub relay password")
+        self._prune_pending()
+        for k, v in list(self.devices().items()):            # 出新链接 = 之前没人用过的链接一律作废；已被打开、等输密码的不动
+            if self._pending(v) and not v.get("linked"):
+                self._revoke(k, "pair-replaced")
         d, tok, key = secrets.token_hex(8), secrets.token_urlsafe(32), os.urandom(32)
         now = time.time()
-        devs = {k: v for k, v in self.devices().items()
-                if not (v.get("state") == "pending" and v.get("exp", 0) < now and not v.get("seen"))}
-        devs[d] = {"key": e2e.b64u(key), "state": "pending", "created": now, "exp": now + PAIR_TTL}
+        devs = self.devices()
+        devs[d] = {"key": e2e.b64u(key), "tok": tok, "state": "pending", "created": now, "exp": now + PAIR_TTL}
         _save(DEVS, devs)
         self._raw(frame({"ctl": "pair-offer", "d": d, "th": _sha(tok), "exp": int((now + PAIR_TTL) * 1000)}))
         _log(f"pair offer d={d}")
         return {"d": d, "url": f"{cfg['url']}/#pair={d}.{tok}.{e2e.b64u(key)}.{cfg['pw_salt']}", "exp": now + PAIR_TTL}
 
+    def rename(self, d, name):
+        """给设备起名（空 = 用回它自己报的名字）。"""
+        devs = self.devices()
+        if d not in devs:
+            raise RuntimeError("没有这台设备")
+        name = re.sub(r"\s+", " ", "".join(c for c in str(name or "") if c.isprintable())).strip()[:40]
+        if name:
+            devs[d]["alias"] = name
+        else:
+            devs[d].pop("alias", None)
+        _save(DEVS, devs)
+        return self.status()
+
     def revoke(self, d, why="revoke"):
+        self._revoke(d, why)
+        return self.status()
+
+    def _revoke(self, d, why="revoke"):
         devs = self.devices()
         devs.pop(d, None)
         _save(DEVS, devs)
         self._drop_sessions(d)
         self.tids.pop(d, None)
         self.idem.pop(d, None)
+        drop.drop_device(d)
         try:
             self._raw(frame({"ctl": "revoke", "d": d}))
         except Exception:
             pass
         _log(f"{why} d={d}")
-        return self.status()
 
     # ---------- 网页推送 ----------
     def push_targets(self):
@@ -724,7 +783,7 @@ class Relay:
     def push_ready(self):
         return self.state == "online" and bool(self.push_targets())
 
-    def push(self, title, body, pid=None, kind=None, level="active", url=None, only=None):
+    def push(self, title, body, pid=None, kind=None, level="active", url=None, only=None, ttl=None):
         """把一条通知发给开了通知的设备（各用各的推送钥匙加密）。返回这次的编号；没有可发的设备返回 None。"""
         targets = self.push_targets()
         if only:
@@ -738,7 +797,7 @@ class Relay:
         pt = json.dumps(note, ensure_ascii=False, separators=(",", ":")).encode()
         msgs = [{"d": d, "data": e2e.b64u(push_box(e2e.unb64u(r["key"])).seal(b"push:" + d.encode(), pt)),
                  "topic": f"hub{pid}" if pid else None} for d, r in targets.items()]
-        self._raw(frame({"ctl": "push", "id": rid, "msgs": msgs, "ttl": PUSH_TTL,
+        self._raw(frame({"ctl": "push", "id": rid, "msgs": msgs, "ttl": ttl or PUSH_TTL,
                          "urgency": "high" if level == "timeSensitive" else "normal", "sub": self.cfg().get("url")}))
         _log(f"push sent id={rid} devices={len(msgs)} kind={kind}")
         return rid
@@ -755,7 +814,7 @@ class Relay:
             self.wake_push.clear()
         res = self.push_results.pop(rid, None)
         names = self.devices()
-        return {"ok": res is not None, "results": [{**r, "name": (names.get(r.get("d")) or {}).get("name")} for r in res or []]}
+        return {"ok": res is not None, "results": [{**r, "name": dname(names.get(r.get("d")) or {})} for r in res or []]}
 
     # ---------- 连接 ----------
     def start(self):
@@ -840,6 +899,9 @@ class Relay:
             _log(f"relay hello colo={self.colo}")
             self.online = set(head.get("online") or [])
             self.push_devs = set(head.get("push") or [])
+            self._sync_linked(head.get("devices"))
+        elif ctl == "devices":
+            self._sync_linked(head.get("devices"))
         elif ctl == "push-devs":
             self.push_devs = set(head.get("push") or [])
         elif ctl == "push-result":
@@ -851,6 +913,7 @@ class Relay:
                 _log(f"push result d={r.get('d')} status={r.get('status')} {str(r.get('detail') or '')[:120]}")
         elif ctl == "dev-online":
             self.online.add(head.get("d"))
+            self._mark_linked(head.get("d"))
             _log(f"dev online d={head.get('d')}")
         elif ctl == "dev-offline":                  # 中继只在这台设备已经没有任何连接时才发
             d = head.get("d")
@@ -859,6 +922,13 @@ class Relay:
             _log(f"dev offline d={d} sessions={n}")
         elif head.get("from"):
             self._on_device(head["from"], payload)
+
+    def _sync_linked(self, rows):
+        """Mac 不在线时有设备用了链接：重连后按中继的设备表补记（用中继记下的连上时间）。"""
+        for x in rows or []:
+            if isinstance(x, dict) and x.get("state") == "paired" and x.get("d"):
+                at = x.get("paired")
+                self._mark_linked(x["d"], at / 1000 if isinstance(at, (int, float)) and at else None)
 
     # ---------- 设备消息 ----------
     def sessions(self, d):
@@ -953,7 +1023,7 @@ class Relay:
         if time.time() - (rec.get("seen") or 0) > 60:
             rec["seen"] = rec["ks_used"] = time.time()
             _save(DEVS, devs)
-        name = rec.get("name") or d
+        name = dname(rec) or d
         pid = head.get("pid")
         if t == "ping":                                      # 页面问「Mac 还在吗」：中继自己回的心跳测不到 Mac 这一段
             return self.send(sess, {"t": "pong", "n": head.get("n")})
@@ -1048,6 +1118,8 @@ class Relay:
         cfg = self.cfg()
         if not cfg.get("pw_p"):
             return self._notice(d, {"t": "nopw"})
+        if self._pending(rec) and self._deadline(rec) < time.time():     # 链接过期 / 打开后太久没输对密码
+            return self._revoke(d, "pair-expired")                     # 中继随即断开它（4003），页面提示要重新配对
         box = e2e.Box(kpw(e2e.unb64u(rec["key"]), bytes.fromhex(cfg["pw_p"])))
         rec["seen"] = time.time()
         try:
@@ -1075,7 +1147,8 @@ class Relay:
                    name=str(head.get("name") or rec.get("name") or "")[:40] or None, ua=str(head.get("ua") or "")[:160] or None)
         self._drop_sessions(d)                               # 换了会话钥匙：旧钥匙的会话不能再接着用
         rec.setdefault("paired", now)
-        rec.pop("exp", None)
+        for k in ("exp", "tok", "linked"):
+            rec.pop(k, None)
         _save(DEVS, devs)
         reply = e2e.pack({"t": "login", "dn": str(head.get("dn") or "")[:64], "ks": e2e.b64u(ks)})
         self._raw(frame({"to": d}, b"P" + box.seal(b"m2d:" + d.encode(), reply)))
@@ -1143,7 +1216,7 @@ class Relay:
 
     def _http(self, sess, name, rid, method, path, hin, body):
         key = str(hin.get("idem") or "")[:40]
-        run = lambda: self._answer(name, method, path, hin, body)      # noqa: E731
+        run = lambda: self._answer(sess.d, name, method, path, hin, body)      # noqa: E731
         status, hdrs, data = self._once(sess.d, key, run) if method == "POST" and key else run()
         z = {}
         if path.startswith("/api/") and not path.startswith("/api/speedtest") and re.match(r"application/json|text/", hdrs.get("ct") or ""):
@@ -1161,7 +1234,7 @@ class Relay:
                 break
             self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1, **({"q": 1} if win else {})}, chunk)
 
-    def _answer(self, name, method, path, hin, body):
+    def _answer(self, d, name, method, path, hin, body):
         try:
             if path.startswith("/api/speedtest"):        # 测速：下行回随机字节（不可压缩），上行报收到多少
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
@@ -1170,6 +1243,10 @@ class Relay:
                 else:
                     n = max(0, min(int((qs.get("n") or ["0"])[0] or 0), SPEED_MAX))
                     status, hdrs, data = 200, {"ct": "application/octet-stream"}, os.urandom(n)
+            elif re.match(r"/api/drop(/|\?|$)", path):     # 发到我的设备：只给这台设备自己的（d 来自加密会话）
+                status, hdrs, data = self._drop(d, method, path, hin, body)
+                if method != "GET":
+                    _log(f"http via=relay:{name} {method} {path.split('?')[0]} {status}")
             elif path.startswith("/f/"):
                 status, hdrs, data = self._file(path, hin)
                 rg = hin.get("range") or ""
@@ -1188,6 +1265,45 @@ class Relay:
             data = json.dumps({"error": f"Mac 上出错：{msg}"}, ensure_ascii=False).encode()
             _log(f"http error via=relay:{name} {path.split('?')[0]} {msg}")
         return status, hdrs, data
+
+    @staticmethod
+    def _drop(d, method, path, hin, body):
+        """/api/drop 列表；/api/drop/file/<编号>/<第几个>/<文件名>[?w=宽] 取文件（可按片段）；POST seen、del。"""
+        js = {"ct": "application/json"}
+        out = lambda st, o: (st, js, json.dumps(o, ensure_ascii=False).encode())      # noqa: E731
+        p, _, qs = path.partition("?")
+        if method == "POST":
+            iid = json.loads(body or b"{}").get("id")
+            ok = drop.seen(d, iid) if p == "/api/drop/seen" else drop.delete(iid, d)
+            return out(200 if ok else 404, {"ok": True} if ok else {"error": "已经过期或删掉了"})
+        if p == "/api/drop":
+            return out(200, {"on": True, "items": drop.for_device(d)})
+        m = re.match(r"/api/drop/file/([0-9a-f]{16})/(\d{1,3})(/|$)", p)
+        f = m and drop.file(d, m[1], int(m[2]))
+        if not f:
+            return out(404, {"error": "已经过期或删掉了，请在 Mac 上重新发"})
+        w = (urllib.parse.parse_qs(qs).get("w") or [""])[0]
+        if w.isdigit():
+            b = drop.preview(f, min(2048, max(160, int(w))))
+            return (200, {"ct": b[0]}, b[1]) if b else out(415, {"error": "这张图预览不了，可以下载"})
+        size = os.path.getsize(f)
+        ct = mimetypes.guess_type(f)[0] or ""
+        if not re.match(r"(image/(?!svg)|video/|audio/|application/(pdf|zip)$)", ct):      # 其余一律当普通文件下载，不让浏览器当网页打开
+            ct = "application/octet-stream"
+        start, end, rng = 0, size - 1, re.match(r"bytes=(\d+)-(\d*)$", hin.get("range") or "")
+        if rng:
+            start = int(rng[1])
+            end = min(int(rng[2]) if rng[2] else size - 1, size - 1, start + RANGE_CAP - 1)
+        elif size > SMALL:
+            return out(413, {"error": "文件太大，要分段取"})
+        with open(f, "rb") as fh:
+            fh.seek(start)
+            data = fh.read(max(0, end - start + 1))
+        if end >= size - 1:
+            drop.got(d, m[1], int(m[2]))
+        if rng and size:
+            return 206, {"ct": ct, "range": f"bytes {start}-{end}/{size}", "size": size}, data
+        return 200, {"ct": ct, "size": size}, data
 
     def _file(self, path, hin):
         """/f/<项目>/<相对路径>?page=N | pages=1 | orig=1 —— 按 10MB 规则给原件、预览、PDF 页图或视频片段。"""

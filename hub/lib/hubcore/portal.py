@@ -36,6 +36,12 @@ def _disp(name):
     return re.sub(r"([A-Za-z0-9])([\u4e00-\u9fff])", r"\1 \2", re.sub(r"([\u4e00-\u9fff])([A-Za-z0-9])", r"\1 \2", name))
 
 
+def channel(s):
+    """这个传送门走的是哪家聊天应用（按钮写「发到微信」，不让人误以为是自己的通道）。"""
+    return s.get("channel") or ("微信" if re.search(r"wechat|wxintake", " ".join([STATUS, *map(str, s.get("send_cmd") or [])]), re.I)
+                                else _disp(s.get("name") or "传送门"))
+
+
 def status():
     s = _load(STATUS)
     if not s:
@@ -104,6 +110,7 @@ def snapshot():
                 ev["project"] = os.path.basename(str(e["project"]).rstrip("/"))   # 页面不拿本机绝对路径
             events.append(ev)
     return {"installed": True, "status": st, "events": events[:200], "name": _disp(s.get("name") or "传送门"),
+            "channel": channel(s),
             "triage": triage()}
 
 

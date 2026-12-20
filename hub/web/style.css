@@ -711,3 +711,30 @@ button.fb-i { cursor: zoom-in; } button.fb-i:hover, button.fb-i:focus-visible { 
 .pt-sel { border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; background: var(--panel); color: inherit; font: inherit; font-size: 13px; max-width: 60vw; }
 .hshot { display: grid; gap: 10px; }
 .hs-img { width: 100%; border: 1px solid var(--line); border-radius: 6px; min-height: 120px; background: var(--panel); cursor: zoom-in; }
+/* 传送门：发到我的设备（自己的通道）/ 发到聊天应用，两张卡片颜色分开 */
+.pt-send, .dr-in { grid-template-columns: minmax(0, 1fr); }
+.ptOwn { border-left: 4px solid var(--accent); }
+.ptWx { border-left: 4px solid #07a35a; }
+.pt-wxgo { background: #07a35a; border-color: #07a35a; color: #fff; }
+.pt-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.pt-chips:empty { display: none; }
+.pt-chip { display: flex; align-items: center; gap: 6px; max-width: 280px; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; font-size: 12px; }
+.pt-chip img { width: 32px; height: 32px; object-fit: cover; border-radius: 4px; }
+.pt-chip button { border: 0; background: none; color: var(--muted); cursor: pointer; }
+.dr-s { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 5px 0; border-top: 1px solid var(--line); min-width: 0; }
+.dr-s .sub { white-space: nowrap; }
+.dr-s .btn { padding: 1px 8px; font-size: 12px; white-space: nowrap; flex: none; }
+.dr-s .pt-n { flex: 0 1 auto; }
+#drList:empty { display: none; }
+.dr-s.dead { opacity: .65; }
+@media (max-width: 640px) { .dr-s { flex-wrap: wrap; } }
+.pt-k.ok { color: #22a06b; border-color: #22a06b; }
+.dr-in { margin-top: 10px; display: grid; gap: 8px; }
+.dr-in ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.dr-t { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; user-select: text; -webkit-user-select: text; }
+.dr-t a { color: var(--accent); text-decoration: underline; }
+.dr-ft { flex-wrap: nowrap; }
+.dr-ft .sub { min-width: 0; }
+.dr-ft .btn { white-space: nowrap; flex: none; padding: 5px 12px; font-size: 14px; }
+.dr-imgs { display: flex; flex-wrap: wrap; gap: 6px; }
+.dr-imgs img { width: 96px; height: 96px; object-fit: cover; border-radius: 6px; cursor: zoom-in; }

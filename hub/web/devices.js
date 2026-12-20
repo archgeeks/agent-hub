@@ -18,13 +18,20 @@ async function dvRender(full = true) {
   let s;
   try { s = await api("/api/relay"); } catch (e) { box.querySelector(".dv-body").textContent = "读不到：" + e.message; return; }
   const st = { online: ["已连上中继", "ok"], connecting: ["连接中…", "w"], error: [`连不上：${s.error || ""}`, "bad"], off: ["没开", "off"] }[s.state] || [s.state, ""];
-  const devs = s.devices.filter(d => d.state === "paired");
+  // 待配对（2026-12-18）：没人用过的链接关了面板再开照样显示（可再复制、可作废）；已被打开、等输密码的列进设备表，可撤销
+  const devs = s.devices.filter(d => d.state === "paired" || (d.state === "pending" && d.linked));
   const pending = DV.pair && s.devices.find(d => d.d === DV.pair.d);
-  const justPaired = DV.pair && pending && pending.state === "paired";
-  if (justPaired) { toast(`已配对：${pending.name || "新设备"}`); DV.pair = null; full = true; }
-  const listHtml = devs.length ? devs.map(d => `<div class="dv-row"><span class="dv-dot ${d.online ? "on" : ""}"></span>
+  if (DV.pair && pending && pending.state === "paired") { toast(`已配对：${pending.name || "新设备"}`); DV.pair = null; full = true; }
+  else if (DV.pair && pending && pending.linked) { toast("有设备打开了配对链接，等它输远程密码"); DV.pair = null; full = true; }
+  else if (DV.pair && !pending) { DV.pair = null; full = true; }
+  const open = !DV.pair && s.devices.find(d => d.state === "pending" && !d.linked && d.url);
+  if (open) { DV.pair = { d: open.d, url: open.url, exp: open.exp }; full = true; }
+  const listHtml = devs.length ? devs.map(d => d.state === "pending" ? `<div class="dv-row"><span class="dv-dot ${d.online ? "on" : ""}"></span>
+          <div class="dv-n"><b>等它输远程密码</b><span class="sub">${dvAgo(d.linked)}有设备打开了配对链接 · ${Math.max(1, Math.round((d.exp - Date.now() / 1000) / 60))} 分钟内没输对就自动作废 · 不是你的设备就撤销</span></div>
+          <button class="btn ghost dv-rv" data-d="${d.d}">撤销</button></div>` : `<div class="dv-row"><span class="dv-dot ${d.online ? "on" : ""}"></span>
           <div class="dv-n"><b>${esc(d.name || "（未命名）")}</b><span class="sub">${d.online ? "在线" : "上次 " + dvAgo(d.seen)} · 配对于 ${dvAgo(d.paired)} · ${d.push ? "通知已开" : "通知没开"}</span></div>
           ${d.push ? `<button class="btn ghost dv-pt" data-d="${d.d}" title="给这台设备发一条测试通知">测试通知</button>` : ""}
+          <button class="btn ghost dv-nm" data-d="${d.d}" data-n="${esc(d.name || "")}" data-own="${esc(d.own || "")}" title="起个好认的名字，例如 公司 Windows">改名</button>
           <button class="btn ghost dv-rv" data-d="${d.d}">撤销</button></div>`).join("") : `<p class="sub">还没有。</p>`;
   const stHtml = `<i></i>${st[0]} · <a href="${esc(s.url || "")}" target="_blank" rel="noopener">${esc(s.url || "")}</a>
         <span class="spacer"></span><button class="btn ghost dv-tg">${s.enabled ? "关闭远程" : "打开远程"}</button>`;
@@ -47,7 +54,7 @@ async function dvRender(full = true) {
     : `<div class="dv-st ${st[1]}">${stHtml}</div>
       ${DV.pair ? `<div class="dv-pair">${dvQR(DV.pair.url)}<div><b>用手机相机或网页 App 扫这个码</b>
           <p class="sub">10 分钟内有效，只能用一次。iPhone：扫码在 Safari 打开 → 分享 → 添加到主屏幕；从主屏幕打开后若要求配对，在 App 里再扫一次（再出一个新码）。Android：用 Chrome 打开，按提示安装。</p>
-          <p><button class="btn dv-copy">复制配对链接</button> <span class="sub">发到自己另一台电脑或手机，在那边的浏览器打开</span></p>
+          <p><button class="btn dv-copy">复制配对链接</button> <button class="btn ghost dv-void">作废此链接</button> <span class="sub">发到自己另一台电脑或手机，在那边的浏览器打开。关掉这个面板链接仍有效；发错了点「作废」，再出新链接旧的也自动作废</span></p>
           <p class="sub dv-cd"></p></div></div>`
         : `<button class="btn primary dv-new" ${s.state === "online" ? "" : "disabled"}>配对新设备</button>`}
       <h3>已配对的设备 <span class="sub dv-n-count">${devs.length}</span></h3>
@@ -62,7 +69,7 @@ function dvCountdown(box) {
   if (!DV.pair) return;
   const left = Math.max(0, Math.round(DV.pair.exp - Date.now() / 1000));
   const cd = box.querySelector(".dv-cd"); if (cd) cd.textContent = left ? `还剩 ${Math.floor(left / 60)} 分 ${left % 60} 秒` : "已过期，再点一次配对";
-  if (!left) { DV.pair = null; dvRender(true); }
+  if (!left) { DV.pair = null; setTimeout(() => dvRender(true), 1500); }      // 稍等一下再读：服务端已清掉这条，不会又被恢复显示
 }
 function dvOpen() {
   dvClose();
@@ -75,6 +82,9 @@ function dvOpen() {
     if (ev.target === m || ev.target.closest(".dv-x")) return dvClose();
     try {
       if (ev.target.closest(".dv-new")) { DV.pair = await api("/api/relay/pair", {}); return dvRender(); }
+      if (ev.target.closest(".dv-void") && DV.pair) {
+        await api("/api/relay/revoke", { d: DV.pair.d }); DV.pair = null; toast("配对链接已作废"); return dvRender();
+      }
       if (ev.target.closest(".dv-copy")) {
         try { await navigator.clipboard.writeText(DV.pair.url); toast("已复制配对链接（10 分钟内有效、只能用一次）"); }
         catch { prompt("复制这个链接：", DV.pair.url); }
@@ -89,6 +99,12 @@ function dvOpen() {
             : `没发出去：${x ? (x.status || "") + " " + (x.detail || "") : "没结果"}`);
         } finally { pt.disabled = false; pt.textContent = "测试通知"; }
         return;
+      }
+      const nm = ev.target.closest(".dv-nm");
+      if (nm) {
+        const v = prompt(`给这台设备起个名字（留空 = 用回「${nm.dataset.own || "原来的名字"}」）：`, nm.dataset.n);
+        if (v === null) return;
+        await api("/api/relay/rename", { d: nm.dataset.d, name: v }); toast("已改名"); return dvRender(false);
       }
       const rv = ev.target.closest(".dv-rv");
       if (rv && confirm("撤销这台设备？它会立刻断开，要用得重新配对。")) { await api("/api/relay/revoke", { d: rv.dataset.d }); toast("已撤销"); return dvRender(); }
