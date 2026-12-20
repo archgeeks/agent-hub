@@ -21,6 +21,7 @@ from . import relay as hrelay
 from . import create as hcreate
 from . import flowboard
 from . import bigup as hbigup
+from . import files as hfiles
 from . import drop as hdrop
 from . import portal as hportal
 from . import htmlshot
@@ -172,6 +173,8 @@ class Hub:
             return None
         root = os.path.realpath(p["root"])
         f = os.path.realpath(os.path.join(root, rel or "index.html"))
+        if hfiles.private(f):                        # ~/.agents 本身是项目：里面中台的数据（设备钥匙、通行码）不能经远程取走
+            return None
         return f if f.startswith(root + "/") and os.path.isfile(f) else None
 
     def scan(self, full=False):
@@ -342,6 +345,11 @@ def make_handler(hub, port, file_port=None):
                     j = hub.query(hub.flow.thumb_job, rid, iid)
                     b = j and hub.flow.thumb_make(*j)
                     return self._send(200, b, "image/jpeg", "public, max-age=31536000, immutable") if b else self._send(404, b"", "text/plain")
+                if path.startswith("/api/fs/"):           # 「＋」里的文件管理器（files.py），只读
+                    c, b = hfiles.api(hub.query, path, q, lambda pid: hub.query(_upload_root, pid))
+                    if isinstance(b, bytes):
+                        return self._send(c, b, "image/jpeg" if b else "text/plain", "public, max-age=31536000, immutable" if b and q.get("v") else "no-store")
+                    return self._send(c, b)
                 if path.startswith("/api/htmlshot/"):     # 网页成果整页截图（手机看）：只给项目里的 .html
                     f = hub.resolve_file(path[len("/api/htmlshot/"):], q.get("rel", ""))
                     if not f or not f.lower().endswith((".html", ".htm")):

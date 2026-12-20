@@ -105,10 +105,10 @@ function npBar() {
 }
 
 /* ---------- 新会话 ---------- */
-function npSession(p) {
+function npSession(p, say) {
   const files = NP_UPLOADED[p.id] || [];
   const lastAg = localStorage.getItem("hub.quick.agent") || "claude";
-  const pre = files.length ? `我刚把这些文件放进了项目：${files.join("、")}。\n` : "";
+  const pre = (files.length ? `我刚把这些文件放进了项目：${files.join("、")}。\n` : "") + (say ? say + "\n" : "");
   // 草稿：每个项目一份，边写边存；弹窗不管怎么关掉，再点「新会话」都还在，开成功才清
   const dkey = "hub.np.draft." + p.id, draft = localStorage.getItem(dkey) || "";
   const d = npModal(`在「${p.name}」开新会话`, `

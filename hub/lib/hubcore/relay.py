@@ -69,6 +69,7 @@ PART = 128 * 1024           # 加密通道里一条消息最多带这么多正�
 BULK_PART = 64 * 1024       # 文件、图片一块多大：小一点，按键最多等这一块
 WIN0, WIN_MIN, WIN_MAX, WIN_STUCK = 256 * 1024, 128 * 1024, 4 * 1024 * 1024, 15      # 文件的在途上限：起步、最小、最大；多少秒没确认就当丢了
 PREVIEW_DIR = config.HUB_HOME / "preview"
+LANES, LANE_IDLE, LANE_DEAD, LANE_RETRY = 4, 45, 12, 300      # 取原件时另开几条连接、闲多少秒关、多少秒没回应算断、开不成多少秒后再试
 SPEED_MAX = 8 * 1024 * 1024     # 测速：一次最多回这么多随机字节
 VIDEO_PV = ["-vf", "scale=-2:'min(720,ih)'", "-b:v", "1500k", "-maxrate", "2000k", "-bufsize", "3000k",
             "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", "-tag:v", "avc1"]   # 远程看视频的预览版：720p、约 1.6 Mbps
@@ -99,12 +100,12 @@ def push_box(s_key):
     return e2e.Box(hmac.new(s_key, b"hub-push", hashlib.sha256).digest())
 
 # 远程能调的中台接口（用户定 2026-12-04）：配对 / 撤销、在 Mac 屏幕上弹窗的（访达、本机程序、跳 Terminal、测试通知）不在里面
-ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|drop|(drop/file|project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
+ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|drop|fs/(list|recent|projects|find|stat|hash)|(fs/thumb|drop/file|project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
 ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload|drop/seen|drop/del"
                         r"|project/confirm|project/ignore|project/new|project/session|upload|upload/begin|upload/part|upload/end|upload/cancel|project/remove|project/remove-info|project/restore)$")
 
 
-BULK = re.compile(r"^/(f/|api/(cover|thumb|htmlshot|flow/thumb|speedtest|drop/file)[/?])")       # 文件、图片：让着按键和列表
+BULK = re.compile(r"^/(f/|api/(fs/thumb|cover|thumb|htmlshot|flow/thumb|speedtest|drop/file)[/?])")       # 文件、图片：让着按键和列表
 
 
 def dname(rec):
@@ -446,7 +447,7 @@ class Window:
 
     def __init__(self, clock=time.time):
         self.clock, self.cond = clock, threading.Condition()
-        self.size, self.sent, self.acked = WIN0, 0, 0
+        self.size, self.sent, self.acked, self.lost = WIN0, 0, 0, 0      # lost：认定丢了的，设备报的累计数里不会有它
         self.marks, self.rates, self.moved = collections.deque(), collections.deque(), clock()
         self.first = None                        # 路上空了以后，最快的一次送达用时
 
@@ -460,8 +461,7 @@ class Window:
                 if out < self.size:                       # 还没满就再放一块（最多超出一块）：要是非得整块放得下，窗口会卡在两块大小涨不上去
                     break
                 if now - self.moved > WIN_STUCK:          # 确认丢了、或设备那头卡住：别永远停在这里
-                    self.acked = self.sent
-                    self.marks.clear()
+                    self._forgive()
                     continue
                 self.cond.wait(0.5)
             if out <= 0:
@@ -470,9 +470,21 @@ class Window:
             self.marks.append((self.sent, now, self.acked))
             return True
 
+    def _forgive(self):
+        self.lost += self.sent - self.acked
+        self.acked, self.moved = self.sent, self.clock()
+        self.marks.clear()
+
+    def forgive(self):
+        """有一条旁路断了：路上的不知道到了多少，都当丢了，别占着窗口。不记下 lost 的话，之后报的数永远追不上，窗口就一直是满的。"""
+        with self.cond:
+            self._forgive()
+            self.cond.notify_all()
+
     def ack(self, got, rtt=None):
         with self.cond:
             now = self.clock()
+            got += self.lost
             if got <= self.acked:
                 return
             self.acked, self.moved, m = got, now, None
@@ -493,9 +505,103 @@ class Window:
         """断线回来：路上的当都丢了，从设备说的数接着算。"""
         with self.cond:
             self.sent = self.acked = got
+            self.lost = 0
             self.marks.clear()
             self.moved = self.clock()
             self.cond.notify_all()
+
+
+class Lane:
+    """下载用的一条旁路连接（/ws/mac-lane）：只发文件块。lock 管住「取序号 → 发出去」的先后。"""
+
+    def __init__(self, no, ws):
+        self.no, self.ws, self.lock, self.busy, self.used, self.alive = no, ws, threading.Lock(), 0, time.time(), True
+        self.recent = collections.deque(maxlen=64)      # 最近经它发的请求 (会话, 编号, 状态, 头)：断了要告诉页面重来
+
+    def close(self):
+        self.alive = False
+        self.ws.cut()
+
+
+class Lanes:
+    """单条 TCP 在长距离、有丢包的线路上跑不满（2026-12-19 实测 Mac 上行：1 条 0.2–0.6 MB/s，6 条 0.6–1.0）。
+    有设备在取原件时开 LANES 条，闲 LANE_IDLE 秒关掉。开不成（旧中继、断网）就用主连接，过一会儿再试。"""
+
+    def __init__(self, dial, on_dead=lambda lane: None):
+        self.dial, self.on_dead, self.lock, self.all, self.opening, self.retry_at = dial, on_dead, threading.Lock(), {}, False, 0
+        self.opened = threading.Event()
+
+    def warm(self):
+        """不够就在后台补开。页面来问文件信息（马上要下载）时先调一次。"""
+        with self.lock:
+            up = sum(x.alive for x in self.all.values())
+            if up < LANES and not self.opening and time.time() >= self.retry_at:
+                self.opening = True
+                self.opened.clear()
+                threading.Thread(target=self._open, daemon=True).start()
+        return up
+
+    def pick(self, wait=2.0):
+        """给一条最闲的（busy 已加一，用完 done）；一条都没有就等它开好，开不成返回 None、用主连接。
+        要等：不等的话最先要的几块（3MB）全排在主连接上，慢的线路要十来秒才轮到旁路（2026-12-20 整链路测出来的）。"""
+        if not self.warm() and self.opening:
+            self.opened.wait(wait)
+        with self.lock:
+            up = [x for x in self.all.values() if x.alive]
+            if not up:
+                return None
+            x = min(up, key=lambda l: (l.busy, l.used))
+            x.busy += 1
+            x.used = time.time()
+            return x
+
+    def done(self, x):
+        with self.lock:
+            x.busy -= 1
+            x.used = time.time()
+
+    def _open(self):
+        def one(no):
+            try:
+                ws = self.dial()
+            except Exception as e:
+                _log(f"lane {no} 没开成 {type(e).__name__}: {e}"[:120])
+                self.retry_at = time.time() + LANE_RETRY
+                return
+            x = Lane(no, ws)
+            with self.lock:
+                self.all[no] = x
+            self.opened.set()                                # 有一条就能先用
+            threading.Thread(target=self._read, args=(x,), daemon=True).start()
+            threading.Thread(target=self._beat, args=(x,), daemon=True).start()
+        with self.lock:
+            need = [n for n in range(1, LANES + 1) if not (self.all.get(n) and self.all[n].alive)]
+        ts = [threading.Thread(target=one, args=(n,), daemon=True) for n in need]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.opening = False
+        self.opened.set()
+        _log(f"lanes open={sum(x.alive for x in self.all.values())}")
+
+    def _read(self, x):
+        try:
+            while True:
+                x.ws.recv()                              # 只有心跳的回应；断了、太久没动静会抛异常
+        except Exception:
+            x.alive = False
+            x.ws.close()
+            self.on_dead(x)
+
+    def _beat(self, x):
+        while x.alive:                                       # 每 TICK 秒问一次：旁路只开着几十秒，断了要快点发现（主连接是 HEARTBEAT）
+            time.sleep(TICK)
+            if not x.busy and time.time() - x.used > LANE_IDLE:
+                x.close()
+            else:
+                try:
+                    x.ws.send("ping")
+                except Exception:
+                    x.alive = False
 
 
 class Session:
@@ -508,6 +614,7 @@ class Session:
         self.d, self.dn, self.sn, self.box, self.page = d, dn, secrets.token_hex(8), box, page
         self.created = time.time()
         self.seq_in = self.seq_out = 0
+        self.lane_seq = collections.Counter()    # 旁路连接各有各的递增序号（几条连接谁先到不一定，不能共用一个）
         self.attaches, self.live, self.live_sig, self.live_at = {}, False, None, 0
         self.offline = None                      # 断线的时间；None = 连着
         self.win = Window() if "ack" in self.caps else None      # 设备会报收到多少才限；旧页面不限
@@ -622,6 +729,8 @@ class Relay:
         self.resolve = resolve                  # (项目编号, 相对路径) → 本机文件路径或 None（server 给；规则同 8766 文件服务）
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.bulk = ThreadPoolExecutor(max_workers=6)           # 文件、图片单独一池：等窗口时占着线程，不能把接口请求堵住
+        self.dl = ThreadPoolExecutor(max_workers=8)             # 取原件单独一池：一个大文件同时要好几段，不占看图的名额
+        self.lanes = Lanes(self._dial_lane, self._lane_dead)
         self.ws = None
         self.transport = transport          # 测试时换成假的：transport(bytes) 代替 ws.send
         self.state, self.err, self.since = "off", None, None
@@ -829,6 +938,39 @@ class Relay:
         if not ws:
             raise RuntimeError("中继没连上")
         ws.send(data)
+
+    def _dial_lane(self):
+        cfg = self.cfg()
+        if self.transport or self.state != "online":
+            raise RuntimeError("中继没连上")
+        url = cfg["url"].replace("https://", "wss://").replace("http://", "ws://") + "/ws/mac-lane"
+        ws = wsclient.WS(url, {"Authorization": "Bearer " + cfg["mac_token"]}, timeout=10)
+        ws.settimeout(LANE_DEAD)
+        return ws
+
+    def _lane_dead(self, lane):
+        """一条旁路断了：刚经它发的几段可能丢在路上，让页面马上重取，不用等超时；占着的窗口放掉。已经收齐的页面不理会。"""
+        now, wins = time.time(), {}
+        for sess, rid, at, status, hdrs in list(lane.recent):
+            if sess.win:
+                wins[id(sess.win)] = sess.win
+            if now - at < 60:
+                self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": 0, "end": True, "cut": 1})
+        for w in wins.values():
+            w.forgive()
+
+    def _send_lane(self, sess, lane, head, body):
+        """经旁路发一块；这条断了抛异常。序号按旁路各自递增，编号 ln 一起加密，页面按它分别防重放。"""
+        with lane.lock:
+            if not lane.alive:
+                raise OSError("lane")
+            sess.lane_seq[lane.no] += 1
+            pt = e2e.pack({**head, "dn": sess.dn, "ln": lane.no, "seq": sess.lane_seq[lane.no]}, body)
+            try:
+                lane.ws.send(frame({"to": sess.d}, b"S" + sess.box.seal(b"m2d:" + sess.d.encode(), pt)))
+            except Exception:
+                lane.alive = False
+                raise
 
     def _loop(self):
         fails = 0
@@ -1091,7 +1233,8 @@ class Relay:
                 _log(f"http deny via=relay:{name} {m} {p.split('?')[0]}")
                 return self.send(sess, {"t": "http", "id": rid, "s": 403, "h": {"ct": "application/json"}, "part": 0, "end": True},
                                  json.dumps({"error": "远程不能做这个操作（只能在 Mac 本机）"}, ensure_ascii=False).encode())
-            (self.bulk if BULK.match(p) else self.pool).submit(self._http, sess, name, rid, m, p, head.get("h") or {}, body)
+            pool = self.dl if p.startswith("/f/") and "orig=1" in p and (head.get("h") or {}).get("range") else self.bulk if BULK.match(p) else self.pool
+            pool.submit(self._http, sess, name, rid, m, p, head.get("h") or {}, body)
         elif t == "screen":                                  # 快照：Terminal 窗口此刻的文字（旧包装用）
             s = self.live.screen(pid) if isinstance(pid, int) else None
             self.live.mark_seen(pid)
@@ -1226,13 +1369,28 @@ class Relay:
         win, size = sess.win if big and not path.startswith("/api/speedtest") else None, BULK_PART if big else PART       # 测速要测满，不限
         n = max(1, -(-len(data) // size))
         alive = lambda: not sess.offline and self.sess.get(sess.sn) is sess and rid not in sess.cancelled      # noqa: E731
-        for i in range(n):
-            chunk = data[i * size:(i + 1) * size]
-            if i and not alive():                         # 传到一半断了（手机会重新要）、或不要了：别再发
-                break
-            if win and chunk and not win.take(len(chunk), alive):
-                break
-            self.send(sess, {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1, **({"q": 1} if win else {})}, chunk)
+        lane = self.lanes.pick() if win and status == 206 and "lane" in sess.caps and "orig=1" in path else None
+        if lane:
+            lane.recent.append((sess, rid, time.time(), status, hdrs))
+        try:
+            for i in range(n):
+                chunk = data[i * size:(i + 1) * size]
+                if i and not alive():                         # 传到一半断了（手机会重新要）、或不要了：别再发
+                    break
+                if win and chunk and not win.take(len(chunk), alive):
+                    break
+                h = {"t": "http", "id": rid, "s": status, "h": hdrs, "part": i, "end": i == n - 1, **({"q": 1} if win else {})}
+                if not lane:
+                    self.send(sess, h, chunk)
+                    continue
+                try:
+                    self._send_lane(sess, lane, h, chunk)
+                except Exception:                             # 这条旁路断了：路上的可能丢了几块，接不上，告诉页面这一段重来
+                    self.send(sess, {**h, "end": True, "cut": 1, "q": 0})
+                    break
+        finally:
+            if lane:
+                self.lanes.done(lane)
 
     def _answer(self, d, name, method, path, hin, body):
         try:
@@ -1253,6 +1411,8 @@ class Relay:
                 if (hin.get("orig") or "orig=1" in path) and (not rg or rg.startswith("bytes=0-")):   # 分块取原件：只在第一块记一笔
                     _log(f"file orig via=relay:{name} {len(data)} 字节")
             else:
+                if path.startswith("/api/fs/stat?") and not self.transport:
+                    self.lanes.warm()
                 status, ct, data = self.api(method, path, body or None)
                 hdrs = {"ct": ct}
                 if path == "/api/files" and status == 200:

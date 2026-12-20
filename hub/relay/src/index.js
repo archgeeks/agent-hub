@@ -27,7 +27,7 @@ async function sha256hex(s) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.pathname === "/ws/mac" || url.pathname === "/ws/dev" || url.pathname === "/push/key") {
+    if (url.pathname === "/ws/mac" || url.pathname === "/ws/mac-lane" || url.pathname === "/ws/dev" || url.pathname === "/push/key") {
       const r = new Request(req);                         // 连到的 Cloudflare 节点：给诊断用（只是机场代码）
       r.headers.set("X-Hub-Colo", String(req.cf?.colo || "").slice(0, 8));
       return env.HUB.get(env.HUB.idFromName("main")).fetch(r);
@@ -48,9 +48,16 @@ export class Hub extends DurableObject {
       return new Response(JSON.stringify({ key: (await this.vapid()).pub }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
     if (req.headers.get("Upgrade") !== "websocket") return new Response("需要 WebSocket", { status: 426 });
-    if (url.pathname === "/ws/mac") {
+    if (url.pathname === "/ws/mac" || url.pathname === "/ws/mac-lane") {
       const tok = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/, "");
       if (!tok || !this.env.MAC_TOKEN_HASH || (await sha256hex(tok)) !== this.env.MAC_TOKEN_HASH) return new Response("forbidden", { status: 403 });
+      if (url.pathname === "/ws/mac-lane") {        // Mac 下载大文件时另开的几条连接：只往设备转密文，不算「Mac 在线」，也不收设备的话
+        if (this.open("lane").length >= 12) return new Response("too many", { status: 429 });
+        const [client, server] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(server, ["lane"]);
+        server.serializeAttachment({ role: "lane", id: crypto.randomUUID(), at: Date.now() });
+        return new Response(null, { status: 101, webSocket: client });
+      }
       await this.ctx.storage.delete("macLeft");
       for (const ws of this.ctx.getWebSockets("mac")) { try { ws.close(4000, "replaced"); } catch {} }
       const [client, server] = Object.values(new WebSocketPair());
@@ -160,6 +167,10 @@ export class Hub extends DurableObject {
     const a = ws.deserializeAttachment() || {};
     let head, payload;
     try { [head, payload] = parse(msg); } catch { return; }
+    if (a.role === "lane") {
+      if (head.to) for (const w of this.ctx.getWebSockets("dev:" + head.to)) { try { w.send(frame({ from: "mac" }, payload)); } catch {} }
+      return;
+    }
     if (a.role === "mac") {
       this.macRx = Date.now();                  // 正发大块内容时心跳会排队：有消息来就算在
       if (head.ctl === "pair-offer") {

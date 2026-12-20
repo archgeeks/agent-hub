@@ -28,7 +28,7 @@ TMP = Path(tempfile.mkdtemp(prefix="hub-chain-"))
 os.environ["HUB_HOME"] = str(TMP / "home")
 os.environ["HUB_USER_HOME"] = str(TMP / "user")
 sys.path.insert(0, str(HUB / "lib"))
-from hubcore import bigup as hbig, e2e, relay, relay_build, thumbs, wsclient  # noqa: E402
+from hubcore import bigup as hbig, e2e, files as hfiles, relay, relay_build, thumbs, wsclient  # noqa: E402
 from hubcore.htmlshot import _CDP, _free_port  # noqa: E402
 
 BASE = int(os.environ.get("CHAIN_PORT", "18787"))
@@ -114,6 +114,7 @@ class FakeHub:
         self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
         self.item = None
         self.posts, self.post_delay, self.t0 = 0, 0, time.time()
+        self.fs = {}                          # 文件管理器：项目编号 → 文件夹
         self.up_root, self.old_up, self.up_log = None, False, []        # 大文件直传：收到哪个文件夹；old_up = 装成没有直传接口的旧 Mac
 
     def __call__(self, m, p, b):
@@ -126,6 +127,10 @@ class FakeHub:
             time.sleep(self.post_delay)
         if path.startswith("/api/project/") and self.slow:
             time.sleep(self.slow)
+        if path.startswith("/api/fs/") and self.fs:
+            from urllib.parse import parse_qs, unquote, urlparse
+            c, j = hfiles.api(lambda fn: [(k, self.names[k], r) for k, r in self.fs.items()], unquote(path), {k: v[0] for k, v in parse_qs(urlparse(p).query).items()}, self.fs.get)
+            return (c, "image/jpeg", j) if isinstance(j, bytes) else (c, "application/json", json.dumps(j, ensure_ascii=False).encode())
         j = {"ok": True, "p": p}
         if path == "/api/overview":
             j = {"projects": [{"id": k, "name": n, "kind": "project", "root": "/示例/" + k, "total": 1, "sessions": {"claude": 1}, "exists": True, "thumbs": [],
@@ -480,6 +485,8 @@ class Browser:
 
     def js(self, expr, timeout=30):
         r = self.cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, timeout=timeout)
+        if r.get("exceptionDetails") and os.environ.get("CHAIN_DEBUG"):
+            log("页面报错", (r["exceptionDetails"].get("exception") or {}).get("description", "")[:300], "←", expr[:120])
         return (r.get("result") or {}).get("value")
 
     def until(self, expr, timeout):
@@ -1504,7 +1511,7 @@ def bigup(mac):
         info["旧 Mac 超过 100MB"] = b.js("window.E")
         mac.hub.old_up = False
         info["离开页面会问"] = b.js("(() => { const j = hubSend(mkFile('i.zip', 9, 10), { pid: 'p1' }); j.done.catch(() => 0); const e = new Event('beforeunload', { cancelable: true }); dispatchEvent(e); j.cancel(); return e.defaultPrevented; })()")
-        names = sorted(str(x.relative_to(root)) for x in (root / "input").rglob("*.zip"))
+        names = sorted(str(x.relative_to(root)) for x in (root / "input").rglob("?.zip"))        # 只数自己传的（单字母名），别的场景也往这里传
         info["日志里逐块记了"] = sum("/api/upload/part" in x for x in mac.log_lines())
     finally:
         _line()
@@ -1514,6 +1521,285 @@ def bigup(mac):
           and info["坏块：80 块共收到"] == 81 and info["取消后"] == ["已取消", 0, 0] and "旧版" in info["旧 Mac 超过 100MB"] and info["离开页面会问"]
           and info["大文件途中传 0.3MB 毫秒"] < 6000 and names == [f"input/20261220/{c}.zip" for c in "abcdeg"])
     return ok, info
+
+
+def _png(w, h, rgb):
+    import struct
+    import zlib
+    ck = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))      # noqa: E731
+    row = lambda y: b"\0" + b"".join(bytes((min(255, rgb[0] + x * 90 // w), rgb[1], min(255, rgb[2] + y * 90 // h))) for x in range(w))      # noqa: E731
+    return b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ck(b"IDAT", zlib.compress(b"".join(map(row, range(h))), 1)) + ck(b"IEND", b"")
+
+
+def _fs_begin(mac):
+    """两个假项目：有图、PDF、表格、文件夹。"""
+    import subprocess as sp
+    A, B = TMP / "fs" / "甲", TMP / "fs" / "乙"
+    if not A.exists():
+        for d in (A / "input/20261220", A / "input/20261218", A / "成果/效果图", B / "input/20261219"):
+            d.mkdir(parents=True)
+        for i, c in enumerate([(200, 120, 80), (60, 120, 170), (80, 150, 100), (150, 90, 160)]):
+            (A / f"成果/效果图/立面方案{i + 1}.png").write_bytes(_png(640, 420, c))
+        (A / "input/20261220/总平面图.png").write_bytes(_png(600, 600, (90, 140, 90)))
+        (A / "input/20261218/面积表.csv").write_text("名称,面积\n甲,100\n")
+        (B / "input/20261219/示例园区资料.rar").write_bytes(os.urandom(3000))
+        (A / "AGENTS.md").write_text("# 示例项目甲\n")
+        sp.run(["/usr/sbin/cupsfilter", "-i", "text/plain", "-m", "application/pdf", str(A / "AGENTS.md")], stdout=open(A / "input/20261220/设计任务书.pdf", "wb"), stderr=sp.DEVNULL)
+    mac.hub.fs = {"p1": str(A), "p2": str(B)}
+    mac.R.resolve = lambda pid, rel: hfiles.real(mac.hub.fs[pid], rel) if pid in mac.hub.fs else None
+    return A, B
+
+
+def files(mac):
+    """「＋」里的文件管理器：菜单、缩略图、进出文件夹、返回键、多选进输入框、跨项目写完整路径、找文件、放大看、项目页开新会话；电脑和手机尺寸。"""
+    info, ok, shots = {}, True, Path(os.environ.get("CHAIN_SHOTS", TMP))
+    A, B = _fs_begin(mac)
+    names = "[...document.querySelectorAll('.fm-n')].map(x => x.innerText)"
+    on = lambda n: f"[...document.querySelectorAll('.fm-c')].find(x => x.title.startsWith('{n}'))"      # noqa: E731
+    box = "document.querySelector('#ttxt').value"
+    try:
+        for tag, size in (("电脑", (1280, 800)), ("手机", (390, 844))):
+            b, r = Browser(profile="fs-" + tag, size=size), {}
+            hit = lambda sel: b.js(f"(() => {{ const x = {sel}; if (!x) return 'none'; const r = x.getBoundingClientRect(), e = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return !!e && (x.contains(e) || e.contains(x)) && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1; }})()")      # noqa: E731
+            see = lambda expr, what, t=15: (_ for _ in ()).throw(AssertionError(f"{tag}：{what} {b.js(names)} {b.js('(document.querySelector(`.fm-none`)||{}).innerText')}")) if not b.until(expr, t) else None      # noqa: E731
+            try:
+                login_page(b, mac)
+                b.js("LIVE.data = { agents: [{ pid: 501, remote: true, agent: 'codex', project: '示例项目甲', project_id: 'p1', cwd: %s }] }; rcOpen(501); 1" % json.dumps(str(A)))
+                see("!!document.querySelector('#ttxt')", "终端没打开")
+                b.js("document.querySelector('.tinp .upl-plus').click(); 1")
+                r["菜单对齐"] = b.js("Math.abs(document.querySelector('.upl-menu').getBoundingClientRect().left - document.querySelector('.tinp .upl-plus').getBoundingClientRect().left) < 2")
+                r["菜单"] = [b.js("[...document.querySelectorAll('.upl-menu b')].map(x => x.innerText)"), hit("document.querySelector('.upl-menu [data-a=mac]')")]
+                b.shot(shots / f"fm-menu-{size[0]}.png")
+                b.js("document.querySelector('.upl-menu [data-a=mac]').click(); 1")
+                see(f"{names}.includes('input') && {names}.includes('成果')", "没列出文件夹")
+                b.js(on("成果") + ".click(); 1")
+                see(f"{names}.includes('效果图')", "没进文件夹")
+                b.js(on("效果图") + ".click(); 1")
+                see("document.querySelectorAll('.fm-t img.in').length === 4", "缩略图没出来")
+                r["面包屑"] = b.js("document.querySelector('.fm-crumb').innerText.replace(/\\s+/g, ' ')")
+                for n in ("立面方案1", "立面方案3"):
+                    b.js(on(n) + ".click(); 1")
+                r["按钮点得到"] = [hit("document.querySelector('.fm-ok')"), hit("document.querySelector('.fm-down')"), hit("document.querySelector('.fm-x')")]
+                r["底栏"] = b.js("document.querySelector('.fm-sum').innerText")
+                b.shot(shots / f"fm-sel-{size[0]}.png")
+                b.js(on("立面方案2") + ".querySelector('.fm-look').click(); 1")
+                see("(document.querySelector('.lb img') || {}).naturalWidth > 300", "放大看没出来")
+                r["放大在最上层"] = hit("document.querySelector('.lb-x')")
+                b.js("document.querySelector('.lb-x').click(); 1")
+                see("!document.querySelector('.lb')", "放大没关掉")
+                r["关了放大还在原处"] = b.js(names).count("立面方案2.png")
+                b.js("history.back(); 1")
+                see(f"{names}.includes('效果图')", "返回键没回上一层")
+                r["选中的还在"] = b.js("document.querySelector('.fm-sum').innerText")
+                b.js(on("效果图") + ".querySelector('.fm-ck').click(); 1")
+                b.js("document.querySelector('.fm-ok').click(); 1")
+                see(f"({box}).includes('请看')", "没写进输入框")
+                time.sleep(0.5)
+                r["写进去的"] = b.js(box)
+                r["终端还在"] = b.js("!!document.querySelector('.tv') && !document.querySelector('.fm')")
+                # 忘了传到哪个项目：最近的里找，跨项目写完整路径
+                b.js("document.querySelector('#ttxt').value = ''; document.querySelector('.tinp .upl-plus').click(); document.querySelector('.upl-menu [data-a=mac]').click(); 1")
+                see(f"{names}.length > 0", "第二次没打开")
+                b.js("document.querySelector('[data-tab=recent]').click(); 1")
+                see(f"{names}.includes('示例园区资料.rar')", "最近里没有")
+                r["PDF 缩略图"] = b.until("!!(" + on("设计任务书") + ".querySelector('img.in'))", 30)
+                time.sleep(0.4)
+                b.shot(shots / f"fm-recent-{size[0]}.png")
+                b.js("(() => { const q = document.querySelector('.fm-q'); q.value = '园区'; q.dispatchEvent(new Event('input')); return 1; })()")
+                see(f"{names}.length === 1", "没找到")
+                b.js(on("示例园区") + ".click(); document.querySelector('.fm-ok').click(); 1")
+                see(f"({box}).includes('示例园区')", "第二次没写进去")
+                r["跨项目"] = b.js(box)
+                # 关掉：✕、Esc；历史不乱，终端不会跟着关
+                for how in ("document.querySelector('.fm-x').click()", "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))"):
+                    b.js("document.querySelector('.tinp .upl-plus').click(); document.querySelector('.upl-menu [data-a=mac]').click(); 1")
+                    see(f"{names}.includes('成果')", "再打开没内容")
+                    b.js(on("成果") + ".click(); 1")
+                    see(f"{names}.includes('效果图')", "没进去")
+                    b.js(how + "; 1")
+                    see("!document.querySelector('.fm')", "没关掉")
+                    time.sleep(0.4)
+                    ok = ok and b.js("!!document.querySelector('.tv')")
+                b.js("history.back(); 1")
+                see("!document.querySelector('.tv')", "返回键没关终端")
+                # 项目页：选了带上开新会话
+                b.js("location.hash = '#/p/p1'; 1")
+                see("!!document.querySelector('#npFiles')", "项目页没有「文件」")
+                b.js("document.querySelector('#npFiles').click(); 1")
+                see(f"{names}.includes('input')", "项目页没列出")
+                b.js(on("AGENTS") + ".click(); document.querySelector('.fm-ok').click(); 1")
+                see("(document.querySelector('#npText') || { value: '' }).value.includes('AGENTS.md')", "没带进新会话")
+                r["新会话"] = b.js("document.querySelector('#npText').value")
+                # 弹窗里再开：在弹窗上面
+                b.js("document.querySelector('.np .upl-plus').click(); document.querySelector('.upl-menu [data-a=mac]').click(); 1")
+                see(f"{names}.includes('input')", "弹窗里没打开")
+                r["在弹窗之上"] = hit("document.querySelector('.fm-x')")
+                info[tag] = r
+                ok = (ok and all(x is True for x in r["按钮点得到"]) and r["菜单"][1] is True and r["菜单对齐"] and r["放大在最上层"] is True and r["关了放大还在原处"] == 1 and r["选中的还在"].startswith("已选 2 个")
+                      and r["写进去的"].splitlines() == ["请看 成果/效果图/ 里的文件：立面方案1.png、立面方案3.png", "请看 成果/ 里的文件夹：效果图/"] and r["终端还在"]
+                      and r["跨项目"] == f"请看 {B}/input/20261219/ 里的文件：示例园区资料.rar" and r["PDF 缩略图"] and r["在弹窗之上"] is True and "AGENTS.md" in r["新会话"])
+            finally:
+                b.close()
+    finally:
+        mac.hub.fs, mac.R.resolve = {}, None
+    return ok, info
+
+
+SAVE = "window.origSave = async f => { window.SAVED = f; return true; }; 1"
+GETF = """window.getF = rel => { window.R = window.E = null; const t = Date.now(); window.J = hubGet({ pid: 'p1', rel }); J.done.then(async r => { const s = await sha(r.file); window.R = { sha: s, n: r.file.name, size: r.file.size, ms: Date.now() - t }; }, e => { window.E = e.message; }); return 1; }; 1"""
+
+
+def download(mac):
+    """下载的可靠性：断线、半开、旁路断了、Mac 重启、刷新后接着下、坏段重取、文件中途改了、取消、开不了旁路、锁定时清掉。"""
+    b, info = Browser(size=(1280, 800)), {}
+    A, _ = _fs_begin(mac)
+    data = os.urandom(24 * 1024 * 1024 + 333)
+    (A / "大文件.zip").write_bytes(data)
+    want, asked = hashlib.sha256(data).hexdigest(), []
+    file_ = mac.R._file
+    mac.R._file = lambda p, h: (asked.append(h.get("range")), file_(p, h))[1]
+    row = "([...document.querySelectorAll('.upj')].pop() || {}).innerText || ''"
+    got = "(window.J || {}).got || 0"
+    dirs = "(async () => { const r = [], d = await (await navigator.storage.getDirectory()).getDirectoryHandle('hub-dl', { create: true }); for await (const [n] of d.entries()) r.push(n); return r.length; })()"
+
+    def begin(rel="大文件.zip", mb=5):
+        asked.clear()
+        b.js(f"getF({json.dumps(rel)})")
+        assert b.until(f"({got}) > {mb * 1048576}", 40), f"没开始下：{b.js(row)} {b.js('window.E')}"
+
+    def finish(tag, t=90):
+        assert b.until("!!window.R || !!window.E", t), f"{tag}：没下完 {b.js(row)}"
+        r = b.js("window.R")
+        assert r and r["sha"] == want, f"{tag}：{b.js('window.E')} {r}"
+        info[tag + "：48 块多取了"] = len(asked) - 49
+
+    def clean():
+        b.js("(async () => { for (const x of document.querySelectorAll('.upj .dlj-x')) x.click(); await (await navigator.storage.getDirectory()).removeEntry('hub-dl', { recursive: true }).catch(() => 0); })()")
+    try:
+        login_page(b, mac)
+        prep = lambda: [b.js(x) for x in (MKFILE, SAVE, GETF)]      # noqa: E731
+        prep()
+        slow = lambda: (ctl("rate?kbps=0&upall=20000", P_MCTL), ctl("delay?ms=40", P_MCTL))      # noqa: E731
+        slow()
+        begin()
+        ctl("reset")
+        finish("手机断线")
+        info["样子"] = b.js(row)
+        b.shot(Path(os.environ.get("CHAIN_SHOTS", TMP)) / "down-done.png")
+        info["旁路"] = [x.no for x in mac.R.lanes.all.values() if x.alive]
+        clean()
+        begin()
+        for x in list(mac.R.lanes.all.values())[:2]:
+            x.ws.cut()
+        finish("旁路断两条")
+        clean()
+        begin()
+        ctl("freeze", P_MCTL)                        # Mac 所有连接半开（换网）
+        finish("Mac 半开", 120)
+        clean()
+        begin()
+        mac.restart()
+        finish("Mac 重启")
+        clean()
+        begin(mb=10)
+        b.cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{P_PROXY}/?r=2"})
+        time.sleep(1)
+        assert b.until("typeof hubGet === 'function' && " + f"({ONLINE}).includes('在线')", 40), "刷新后没回到在线"
+        prep()
+        asked.clear()
+        b.js("getF('大文件.zip')")
+        finish("刷新后接着下")
+        resumed = info.pop("刷新后接着下：48 块多取了")
+        info["刷新后只取了"] = resumed + 49
+        clean()
+        # 传坏了一段：核对出来只重取那一段
+        hit = []
+
+        def bad(p, h):
+            asked.append(h.get("range"))
+            st, hd, d = file_(p, h)
+            if h.get("range", "").startswith(f"bytes={5 * 1048576}-") and not hit:
+                hit.append(1)
+                d = b"\0" * len(d)
+            return st, hd, d
+        keep, mac.R._file = mac.R._file, bad
+        asked.clear()
+        b.js("getF('大文件.zip')")
+        finish("坏了一段")
+        mac.R._file = keep
+        clean()
+        # 中途 Mac 上改了文件：说清楚，不给拼起来的坏文件
+        (A / "会改.zip").write_bytes(data)
+        begin("会改.zip")
+        (A / "会改.zip").write_bytes(data[:-1] + b"z")
+        assert b.until("!!window.R || !!window.E", 60), "改了文件后没结果"
+        info["中途改了"] = [b.js("window.R"), b.js("window.E")]
+        clean()
+        begin()
+        b.js("J.cancel(); 1")
+        time.sleep(2)
+        n = len(asked)
+        time.sleep(1.5)
+        info["取消后"] = [b.js("window.E"), len(asked) - n, b.js(dirs)]
+        # 旧中继开不了旁路：走主连接
+        mac.R.lanes = relay.Lanes(lambda: (_ for _ in ()).throw(OSError("旧中继")))
+        asked.clear()
+        b.js("getF('大文件.zip')")
+        finish("没有旁路")
+        info["空文件"] = None
+        (A / "空.txt").write_bytes(b"")
+        b.js("getF('空.txt')")
+        assert b.until("!!window.R || !!window.E", 20)
+        info["空文件"] = b.js("window.R && window.R.size")
+        info["锁定前后"] = [b.js(dirs)]
+        b.js("window.confirm = () => true; document.querySelector('#rmore').click(); document.querySelector('#rmenu [data-a=lock]').click(); 1")
+        assert b.until("!!document.querySelector('#gpass')", 20), "没锁定"
+        info["锁定前后"].append(b.js(dirs))
+    finally:
+        ctl("rate?kbps=0", P_MCTL)
+        ctl("delay?ms=0", P_MCTL)
+        mac.R._file, mac.R.lanes = file_, relay.Lanes(mac.R._dial_lane, mac.R._lane_dead)
+        mac.hub.fs, mac.R.resolve = {}, None
+        b.close()
+    extra = [v for k, v in info.items() if k.endswith("多取了")]
+    ok = (max(extra) <= 14 and info["坏了一段：48 块多取了"] == 8 and info["刷新后只取了"] <= 41 and len(info["旁路"]) == relay.LANES and info["中途改了"][0] is None and "改过" in info["中途改了"][1]
+          and info["取消后"] == ["已取消", 0, 0] and info["空文件"] == 0 and info["锁定前后"][0] > 0 and info["锁定前后"][1] == 0)
+    return ok, info
+
+
+def downspeed(mac):
+    """下载速度：照 2026-12-19 实测（Mac 上行 1 条约 0.4 MB/s，合起来约 1 MB/s，往返约 0.36 秒），和原来一块等一块比；同时问 Mac 要多久。单独跑。"""
+    b, info = Browser(size=(1280, 800)), {}
+    A, _ = _fs_begin(mac)
+    data = os.urandom(12 * 1024 * 1024)
+    (A / "测.bin").write_bytes(data)
+    want = hashlib.sha256(data).hexdigest()
+    run = """(async how => { let done = false; const pings = [], t0 = Date.now();
+      const p = (how === 'old' ? (async () => { const out = []; let off = 0; const n = %d; while (off < n) { const r = await fetch('/f/p1/%%E6%%B5%%8B.bin?orig=1', { headers: { Range: `bytes=${off}-${Math.min(n, off + 1048576) - 1}` } }); const x = await r.arrayBuffer(); out.push(x); off += x.byteLength; } return new File(out, 'x'); })()
+        : hubGet({ pid: 'p1', rel: '测.bin' }).done.then(r => r.file)).then(f => { done = true; return f; });
+      await new Promise(r => setTimeout(r, 1500));
+      while (!done) { const t = Date.now(); await fetch('/api/ping'); pings.push(Date.now() - t); await new Promise(r => setTimeout(r, 500)); }
+      const f = await p, ms = Date.now() - t0; pings.sort((a, b) => a - b);
+      return { mbs: +(f.size / 1048576 / ms * 1000).toFixed(2), p50: pings[pings.length >> 1], p90: pings[Math.max(0, Math.ceil(pings.length * .9) - 1)], sha: await sha(f) }; })""" % len(data)
+    try:
+        login_page(b, mac)
+        for x in (MKFILE, SAVE):
+            b.js(x)
+        ctl("rate?kbps=0&up=3400&upall=8400", P_MCTL)
+        ctl("delay?ms=90", P_MCTL)
+        ctl("delay?ms=90")
+        for i in range(2):
+            old, new = b.js(run + "('old')", timeout=200), b.js(run + "('new')", timeout=200)
+            assert old["sha"] == want == new["sha"], "内容不一致"
+            info[f"第{i + 1}轮"] = {"原来 MB/s": old["mbs"], "现在 MB/s": new["mbs"], "原来问一次 p50/p90": [old["p50"], old["p90"]], "现在问一次 p50/p90": [new["p50"], new["p90"]]}
+            b.js("(async () => { await (await navigator.storage.getDirectory()).removeEntry('hub-dl', { recursive: true }); })()")
+    finally:
+        ctl("rate?kbps=0", P_MCTL)
+        ctl("delay?ms=0", P_MCTL)
+        ctl("delay?ms=0")
+        mac.hub.fs, mac.R.resolve = {}, None
+        b.close()
+    return all(r["现在 MB/s"] >= 0.75 and r["现在 MB/s"] > 1.8 * r["原来 MB/s"] and r["现在问一次 p50/p90"][1] < 3000 for r in info.values()), info
 
 
 def upui(mac):
@@ -1561,7 +1847,7 @@ def upui(mac):
     return ok and len(info["手机"]["项目页"][1]) == 6, info
 
 
-SCENARIOS = {"upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
+SCENARIOS = {"files": files, "download": download, "downspeed": downspeed, "upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
 
 
 def main():

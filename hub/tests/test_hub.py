@@ -1581,6 +1581,104 @@ class Items(unittest.TestCase):
         self.assertEqual(sorted(p.stem for p in (P["a"] / ".hub" / "items").glob("old*.json")), ["old2"])
 
 
+def fixture_png(w, h):
+    import struct
+    import zlib
+    ck = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))      # noqa: E731
+    rows = b"".join(b"\0" + b"".join(bytes((x * 255 // w, y * 255 // h, 150)) for x in range(w)) for y in range(h))
+    return b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ck(b"IDAT", zlib.compress(rows)) + ck(b"IEND", b"")
+
+
+class Lanes(unittest.TestCase):
+    """下载的旁路连接：各自递增序号；断了发 cut；开不成就退回主连接、过一阵才再试；闲了关。"""
+
+    def setUp(self):
+        from hubcore import relay
+        self.M = relay
+
+        class WS:
+            def __init__(s):
+                s.out, s.fail, s.ev = [], False, threading.Event()
+
+            def send(s, b):
+                if s.fail:
+                    raise OSError("x")
+                s.out.append(b)
+
+            def recv(s):
+                s.ev.wait(20)
+                raise OSError("关了")
+
+            def cut(s):
+                s.ev.set()
+            close = cut
+        self.WS = WS
+
+    def ready(self, ln):
+        x = ln.pick()                                       # 第一次要等它开好，不排到主连接上
+        if x:
+            ln.done(x)
+        end = time.time() + 5
+        while ln.opening and time.time() < end:
+            time.sleep(0.01)
+
+    def test_pick(self):
+        made = []
+        ln = self.M.Lanes(lambda: made.append(self.WS()) or made[-1])
+        self.ready(ln)
+        got = [ln.pick() for _ in range(self.M.LANES)]
+        self.assertEqual(sorted(x.no for x in got), list(range(1, self.M.LANES + 1)))      # 分给不同的几条
+        ln.done(got[2])
+        self.assertIs(ln.pick(), got[2])
+        [x.close() for x in got]
+        tries = []
+
+        def bad():
+            tries.append(1)
+            raise OSError("旧中继")
+        ln = self.M.Lanes(bad)
+        self.ready(ln)
+        n = len(tries)
+        t = time.time()
+        self.assertIsNone(ln.pick())                         # 开不成：马上退回主连接，不干等
+        self.assertLess(time.time() - t, 0.5)
+        time.sleep(0.05)
+        self.assertEqual((n, len(tries)), (self.M.LANES, n))                                # 一阵子内不再试
+
+    def test_send(self):
+        from hubcore import e2e
+        M, main = self.M, []
+        R = M.Relay(None, transport=main.append, resolve=lambda p, r: str(f))
+        key = os.urandom(32)
+        box = e2e.Box(key)
+        sess = M.Session("d" * 16, "dn1", box, caps=["ack", "lane"])
+        R.sess[sess.sn] = sess
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "a.bin"
+            data = os.urandom(200000)
+            f.write_bytes(data)
+            wss = []
+            R.lanes = M.Lanes(lambda: wss.append(self.WS()) or wss[-1])
+            self.ready(R.lanes)
+            un = lambda b: e2e.unpack(e2e.Box(key).open(b"m2d:" + b"d" * 16, M.parse(b)[1][1:]))      # noqa: E731
+            R._http(sess, "x", 7, "GET", "/f/p/a.bin?orig=1", {"range": "bytes=0-199999"}, None)
+            out = [un(b) for w in wss for b in w.out if not isinstance(b, str)]
+            self.assertEqual((b"".join(b for _, b in out), main), (data, []))
+            self.assertEqual([h["seq"] for h, _ in out], list(range(1, len(out) + 1)))
+            self.assertEqual(len({h["ln"] for h, _ in out}), 1)
+            for w in wss:
+                w.fail = True
+            R._http(sess, "x", 8, "GET", "/f/p/a.bin?orig=1", {"range": "bytes=0-199999"}, None)
+            h, _ = un(main[-1])
+            self.assertEqual((h["id"], h.get("cut"), h["end"], "ln" in h), (8, 1, True, False))
+            sess2 = M.Session("d" * 16, "dn2", box, caps=["ack"])                            # 旧页面：照旧走主连接
+            R.sess[sess2.sn] = sess2
+            main.clear()
+            R._http(sess2, "x", 9, "GET", "/f/p/a.bin?orig=1", {"range": "bytes=0-99"}, None)
+            self.assertEqual(un(main[0])[1], data[:100])
+            [w.cut() for w in wss]
+
+
 class NewProject(unittest.TestCase):
     """新建项目、上传、开会话的接口：位置限制、远程只能选列出的位置、没会话也列出、分块上传、同名不覆盖。"""
 
@@ -1607,6 +1705,84 @@ class NewProject(unittest.TestCase):
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
+
+    def test_files(self):
+        """文件管理器：列文件夹、最近上传、按名找、缩略图、核对哈希；不出项目根，隐藏的、中台数据、链接到外面的不给。"""
+        import hashlib
+        from unittest import mock
+        from hubcore import config, files, relay
+        pr = str(config.PROJECTS_ROOT)
+        made = [self.req("/api/project/new", {"parent": pr, "name": n})[1] for n in ("文件甲", "文件乙")]
+        (ra, pa), (rb, pb) = [(m["root"], m["id"]) for m in made]
+        enc = urllib.parse.quote
+        ls = lambda pid, d="": self.req(f"/api/fs/list?pid={pid}&dir={enc(d)}", remote=True)      # noqa: E731
+
+        def raw(path):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers={"Host": f"127.0.0.1:{self.port}"}), timeout=60) as r:
+                    return r.status, r.headers.get("Content-Type"), r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, "", e.read()
+        w = lambda root, rel, b=b"x": (os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True), open(os.path.join(root, rel), "wb").write(b))      # noqa: E731
+        try:
+            png = fixture_png(1200, 800)
+            w(ra, "input/20261220/立面 图.png", png)
+            w(ra, "input/20261220/说明.txt")
+            w(ra, "input/20261220/.abc.upload")
+            w(ra, "node_modules/x.js")
+            w(ra, ".env", b"secret")
+            w(ra, "成果/方案/终版.pdf", b"not a pdf")
+            w(rb, "input/20261219/示例园区.rar", b"r" * 100)
+            os.symlink("/etc", os.path.join(ra, "外面"))
+            c, r = ls(pa)
+            self.assertEqual((c, {x["n"] for x in r["items"]}, r["root"]), (200, {"AGENTS.md", "input", "成果"}, ra))
+            self.assertTrue(r["items"][0].get("dir"))                              # 文件夹在前
+            c, r = ls(pa, "input/20261220")
+            self.assertEqual({x["n"]: x["th"] for x in r["items"]}, {"立面 图.png": True, "说明.txt": False})
+            pic = next(x for x in r["items"] if x["th"])
+            self.assertEqual((pic["rel"], pic["k"], pic["s"]), ("input/20261220/立面 图.png", "image", len(png)))
+            for bad in ("../文件乙", "input/../..", "外面", ".hub", "node_modules", "没有"):
+                self.assertEqual(ls(pa, bad)[0], 404, bad)
+            self.assertEqual(ls("bucket:misc")[0], 404)
+            # 缩略图：小 JPEG；第二次用缓存；出不了的 404 且不反复试
+            u = f"/api/fs/thumb/{pa}/{enc(pic['rel'])}?v={pic['v']}"
+            c, ct, b = raw(u)
+            self.assertEqual((c, ct, b[:2]), (200, "image/jpeg", b"\xff\xd8"))
+            self.assertLess(len(b), 60000)
+            with mock.patch.object(files, "_make", side_effect=AssertionError("该用缓存")):
+                self.assertEqual(raw(u)[2], b)
+            self.assertEqual(raw(f"/api/fs/thumb/{pa}/{enc('input/20261220/说明.txt')}")[0], 404)
+            self.assertEqual(raw(f"/api/fs/thumb/{pa}/.env")[0], 404)
+            # 最近上传：各项目合起来，新的在前；词可以是项目名
+            rec = lambda q="": [(x["project"], x["n"]) for x in self.req(f"/api/fs/recent?q={enc(q)}", remote=True)[1]["items"] if x["project"].startswith("文件")]      # noqa: E731
+            self.assertEqual(set(rec()), {("文件甲", "立面 图.png"), ("文件甲", "说明.txt"), ("文件乙", "示例园区.rar")})
+            self.assertEqual(rec()[0], ("文件乙", "示例园区.rar"))
+            self.assertEqual(rec("文件乙 园区"), [("文件乙", "示例园区.rar")])
+            f = self.req(f"/api/fs/find?pid={pa}&q={enc('终版')}")[1]["items"]
+            self.assertEqual([x["rel"] for x in f], ["成果/方案/终版.pdf"])
+            self.assertIn(pa, [x["id"] for x in self.req("/api/fs/projects")[1]["items"]])
+            # 下载核对
+            big = os.urandom(files.SEG + 5)
+            w(ra, "大.bin", big)
+            s = self.req(f"/api/fs/stat?pid={pa}&f={enc('大.bin')}")[1]
+            h = self.req(f"/api/fs/hash?pid={pa}&f={enc('大.bin')}&i=0&n=9")[1]
+            self.assertEqual((s["size"], h["h"], h["v"]), (len(big), [hashlib.sha256(x).hexdigest() for x in (big[:files.SEG], big[files.SEG:])], s["v"]))
+            self.assertEqual(self.req(f"/api/fs/stat?pid={pa}&f=.env")[0], 404)
+            self.assertEqual(self.req(f"/api/fs/hash?pid={pa}&f=x&i=-1&n=1")[0], 400)
+            # 中台自己的数据：项目根包着它时也不列、不给
+            os.makedirs(os.path.join(ra, "hub"))
+            w(ra, "hub/devices.json", b"{}")
+            with mock.patch.object(config, "HUB_HOME", Path(ra) / "hub"):
+                self.assertNotIn("hub", [x["n"] for x in files.listing(ra)["items"]])
+                self.assertIsNone(files.real(ra, "hub/devices.json"))
+                self.assertIsNone(self.hub.resolve_file(pa, "hub/devices.json"))
+            self.assertTrue(self.hub.resolve_file(pa, "大.bin"))
+            for p in ("list?pid=1", "recent", "projects", "find?q=1", "stat?f=1", "hash?f=1", "thumb/p/a.png"):
+                self.assertTrue(relay.allowed("GET", "/api/fs/" + p), p)
+            self.assertFalse(relay.allowed("GET", "/api/fs/other") or relay.allowed("POST", "/api/fs/list"))
+        finally:
+            for r in (ra, rb):
+                shutil.rmtree(r, ignore_errors=True)
 
     def test_bigup(self):
         """大文件直传：乱序、重复、断了接着传、中台重启、坏块退回、同名不覆盖、取消、过期清理、硬盘余量、白名单。"""

@@ -49,7 +49,8 @@ async function keepOpen(ks) {
   const r = new Uint8Array(await crypto.subtle.sign("HMAC", ks.mac, te.encode("hub-cache"))), keys = await deriveKeys(r); r.fill(0);
   K.mem.clear(); K.d = creds().d; K.box = boxFromKeys(keys);
 }
-async function keepWipe() { K.box = null; K.mem.clear(); await idb.run("readwrite", s => s.delete(keepRange())).catch(() => {}); }
+async function dlWipe() { try { await (await navigator.storage.getDirectory()).removeEntry("hub-dl", { recursive: true }); } catch {} }      // 没下完、刚下完的文件（xfer.js）
+async function keepWipe() { dlWipe(); K.box = null; K.mem.clear(); await idb.run("readwrite", s => s.delete(keepRange())).catch(() => {}); }
 async function keepPrune() {                     // 过期的、太多的（先删最旧的）
   const [ks, vs] = await Promise.all([idb.run("readonly", s => s.getAllKeys(keepRange())), idb.run("readonly", s => s.getAll(keepRange()))]);
   const a = ks.map((k, i) => ({ k, t: vs[i].t })).sort((x, y) => y.t - x.t), now = Date.now();
@@ -166,7 +167,7 @@ async function forget(msg) {
   localStorage.removeItem(STORE); idb.del("ks"); C.box = null; if (C.ws) C.ws.close();
   if (C.term) { try { C.term.close(); } catch {} }            // 关终端会把没发的字存下，所以先关再清
   for (const k of Object.keys(localStorage)) if (/^hub\.(term\.|quick\.draft)/.test(k)) localStorage.removeItem(k);      // 没发的、发过的终端文字，随手问草稿
-  const wiped = [keepWipe(), ...["hub-cov", "hub-pdf"].map(n => caches.delete(n).catch(() => {}))];      // 存着的内容、封面、PDF 页图一起清
+  const wiped = [keepWipe(), ...["hub-cov", "hub-pdf", "hub-fs"].map(n => caches.delete(n).catch(() => {}))];      // 存着的内容、封面、PDF 页图一起清
   if (!C.loaded) return showPair(msg);
   document.body.classList.add("gated"); showWait(msg);
   await Promise.race([Promise.all([off, ...wiped]), new Promise(r => setTimeout(r, 3000))]);
@@ -452,7 +453,7 @@ function resume() {
   status(); resendPending(); online(true);
 }
 /* 能解压才声明（iOS 16.4 起有；deflate-raw 比 gzip 晚，试一下才知道） */
-const CAPS = (() => { try { new DecompressionStream("deflate-raw"); return ["ack", "z"]; } catch { return ["ack"]; } })();
+const CAPS = (() => { try { new DecompressionStream("deflate-raw"); return ["ack", "lane", "z"]; } catch { return ["ack", "lane"]; } })();
 /* 文件、图片（带 q 的）收到多少报给 Mac：它据此控制路上排着多少，免得大文件把按键、列表堵在后面 */
 function gotBulk(n) {
   C.rb += n;
@@ -465,7 +466,7 @@ const inflate = async b => new Uint8Array(await new Response(new Blob([b]).strea
 function subLive() { if (C.sn && C.caps.includes("push")) { send({ t: "live", sub: !document.hidden, full: 1 }); C.sub = !document.hidden; } }
 async function hello() {
   C.keep = null;
-  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0; C.rb = C.rbSaid = 0; C.helloAt = Date.now(); C.ping = null;
+  C.dn = crypto.randomUUID(); C.sn = null; C.seq = 0; C.inSeq = 0; C.lane = {}; C.rb = C.rbSaid = 0; C.helloAt = Date.now(); C.ping = null;
   wsSend("S", await C.box.seal("d2m:" + creds().d, pack({ t: "hello", dn: C.dn, p: PAGE, caps: CAPS })));
 }
 /* 排着队加密、发出：加密是异步的，大请求后面紧跟的小消息会抢先发出去，Mac 看到序号倒退就把大的丢了（2026-12-16） */
@@ -528,8 +529,9 @@ async function onFrame(u) {
   if (mode !== "S" || !C.box) return;
   let h, b;
   try { [h, b] = unpack(await C.box.open("m2d:" + c.d, body)); } catch { return; }
-  if (h.dn !== C.dn || !(h.seq > C.inSeq)) return;          // 别的会话的、重放的：丢掉
-  C.inSeq = h.seq; C.mrx = Date.now();
+  if (h.dn !== C.dn || !(h.seq > (h.ln ? C.lane[h.ln] || 0 : C.inSeq))) return;          // 别的会话的、重放的：丢掉。下载的旁路连接（ln）各有各的序号
+  if (h.ln) { if (h.t !== "http") return; C.lane[h.ln] = h.seq; } else C.inSeq = h.seq;
+  C.mrx = Date.now();
   if (C.mute) { C.mute = 0; status(); }
   if (h.t === "resumed" && C.term) { if (h.attached.includes(C.term.pid)) C.term.resync(); else C.term.attach(); }      // 漏了输出的才重新接
   if (h.t === "pong" || h.t === "resumed") { if (C.ping && C.ping.n === h.n) { const ms = Date.now() - C.ping.at; gotRtt(ms); C.ping = null; dgRtt(ms); } return; }
@@ -590,6 +592,12 @@ async function onHttp(h, b) {
     const n = p.zs.reduce((a, x) => a + x.length, 0); dgReq(p, h.s, n, h.h.ct);
     const raw = await inflate(new Blob(p.zs)), r = { status: h.s, headers: httpHeaders(h.h), body: raw.buffer };
     if (p.port) p.port.postMessage(r, [r.body]); else p.res(r);
+    return;
+  }
+  if (h.cut) {                                   // Mac 那边发到一半断了：这一段作废，页面自己再要
+    clearTimeout(p.t); C.pending.delete(h.id); dgReq(p, 503, p.got || 0, p.ct);
+    const r = { status: 503, headers: { "Content-Type": "application/json" }, body: te.encode('{"error": "这一段断了"}').buffer };
+    if (!p.port) p.res(r); else if (p.started) p.port.postMessage({ fail: "这一段断了" }); else p.port.postMessage(r);
     return;
   }
   if (p.port) {                                  // 边收边播：收到一块转一块给 Service Worker

@@ -153,7 +153,8 @@ function dlStart(url) {
 document.addEventListener("click", e => {
   const btn = e.target.closest("[data-orig]"); if (!btn) return;
   e.preventDefault();
-  const u = btn.dataset.orig;
+  const u = btn.dataset.orig, m = /^\/f\/([^/]+)\/([^?]+)\?/.exec(u);
+  if (REMOTE && m && btn.tagName === "BUTTON") return hubGet({ pid: decodeURIComponent(m[1]), rel: m[2].split("/").map(decodeURIComponent).join("/") });      // 项目文件走新的下载（xfer.js）；发到设备的文件照旧
   if (DL.has(u)) return toast("已经在取了，看顶部的下载条");
   dlStart(u);
 });

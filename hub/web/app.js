@@ -293,7 +293,7 @@ async function viewProject(id, tab) {
     <div class="row"><div><h1>${esc(p.name)}</h1><div class="sub">${esc(p.root || "")}${p.kind === "project" && r.exists === false ? ` <span class="gone-tag">文件夹已不在</span>` : ""}</div></div><span class="spacer"></span>
       ${p.kind === "project" && r.exists === false ? `<button class="btn" id="rmNow">删除项目</button>` : ""}
       <label class="switch" title="会话闲置 2 小时后自动写摘要（每个会话一次）（发往 Vertex gemini-3.1-flash-lite）"><input type="checkbox" id="sumSw" ${r.summaries_on ? "checked" : ""}> 会话摘要</label>
-      ${p.kind === "project" ? `<button class="btn" id="npUpBtn" title="传到项目的 input/">上传文件</button><button class="btn primary" id="npSess">新会话</button>` : ""}
+      ${p.kind === "project" ? `<button class="btn" id="npUpBtn" title="传到项目的 input/">上传文件</button><button class="btn" id="npFiles" title="看这个项目的文件夹，选文件开新会话或下载">文件</button><button class="btn primary" id="npSess">新会话</button>` : ""}
       ${p.root && !REMOTE && r.exists !== false ? `<button class="btn" id="reveal">打开文件夹</button>` : ""}
       ${p.kind === "project" ? `<button class="btn" id="pMore">删除项目</button>` : ""}
       ${p.kind === "pending" ? `<button class="btn primary" id="confirm">收入为项目</button>` : ""}</div>
@@ -320,6 +320,7 @@ async function viewProject(id, tab) {
     catch (e) { toast("没恢复成：" + e.message); }
   });
   if ($("#npUpBtn")) $("#npUpBtn").onclick = () => npUpload(p.id, () => viewProject(id, tab));
+  if ($("#npFiles")) $("#npFiles").onclick = () => hubFiles.open({ pid: p.id, pickLabel: "带上开新会话", onPick: rs => npSession(p, hubFiles.say(rs, { pid: p.id })) });
   if ($("#reveal")) $("#reveal").onclick = () => api("/api/reveal", { path: p.root }).catch(e => toast(e.message));
   $("#sumSw").onchange = async e => {
     try { await api("/api/project/summaries", { id, on: e.target.checked }); toast(e.target.checked ? "已开启这个项目的会话摘要" : "已关闭这个项目的会话摘要"); }

@@ -11,6 +11,8 @@ const COV = "hub-cov", COV_MAX = 400;
    Mac 那边也缓存着转好的页（省重转），两边各管一件事。 */
 /* 按屏幕大小取的图片（/f/…?w=宽&v=版本）同理，和页图放一起。 */
 const PDFC = "hub-pdf", PDF_MAX = 300;
+/* 文件管理器的缩略图（/api/fs/thumb/…?v=版本，一张约 10–20KB） */
+const FST = "hub-fs", FST_MAX = 800;
 const SHELL = __SHELL__;
 /* 每个文件的哈希（打包时算好）：刚部署完的几十秒里，Cloudflare 各节点新旧文件混着给（2026-12-16 实测），光凭「都下载到了」会把新旧混存到下次部署。
    对不上就等几秒重取，还不对就不换、继续用旧的一整套，下次再试。首页（/）不核对：平台可能往 HTML 里加东西。 */
@@ -29,12 +31,13 @@ self.addEventListener("install", e => {
   e.waitUntil(caches.open(V).then(c => Promise.all(SHELL.map(u => grab(c, u)))).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V && k !== COV && k !== PDFC).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V && k !== COV && k !== PDFC && k !== FST).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 self.addEventListener("fetch", e => {
   const u = new URL(e.request.url);
   if (u.origin !== location.origin || u.pathname.startsWith("/ws/")) return;
   if ((u.pathname.startsWith("/api/cover/") || u.pathname.startsWith("/api/flow/thumb/")) && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, COV, COV_MAX, "image/jpeg"));
+  if (u.pathname.startsWith("/api/fs/thumb/") && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, FST, FST_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/f/") && (u.searchParams.get("page") || u.searchParams.get("w")) && u.searchParams.get("v") && e.request.method === "GET") return e.respondWith(cached(e, PDFC, PDF_MAX, "image/jpeg"));
   if (u.pathname.startsWith("/api/") || u.pathname.startsWith("/f/")) return e.respondWith(viaPage(e));
   if (e.request.method !== "GET") return;

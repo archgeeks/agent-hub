@@ -14,6 +14,7 @@
 ## 下一版（未发布）
 
 - 可选的 AI传送门（`portal-wechat/`）：不装不用做任何事；要装按 DEPLOY.md 第 8 步。
+- 文件管理器、下载提速：同样先重启中台，再 `hub relay deploy`（中继程序这次有改动）。
 - 大文件直传：先重启中台，再 `hub relay deploy`。只做了一半也能用：新页面配旧 Mac 退回原来的上传（100MB 以内），旧页面配新 Mac 照旧。
 - 中台多了 `web/portal.js`：用远程的要 `hub relay deploy` 一次。
 
