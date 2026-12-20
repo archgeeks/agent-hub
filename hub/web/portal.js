@@ -5,6 +5,7 @@
    同一页还有「发到我的设备」（2026-12-18 用户定）：Mac → 自己配对过的某一台设备，走自建中继的加密通道，不经聊天应用，
    只留 1 小时。两条路各一张卡片，不做切换开关（忘了拨回来还是会发错）；发到聊天应用的先放进框里看一眼，再点一次才发。 */
 let PT = null, DR = null, ptTimer = null;
+const PT_ST = { duplicate: "重复，已跳过", downloading: "大文件，正在后台下载", failed: "没下成", unsupported: "不支持的类型，原始数据已存档" };
 const PT_KIND = { text: "文字", image: "图片", file: "文件", voice: "语音", video: "视频", unsupported: "不支持", label: "标签" };
 const ptSize = n => n == null ? "" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 
@@ -38,7 +39,7 @@ function ptStatus(s) {
   const bad = portalProblem(s);
   return `<div class="card pt-st${bad ? " bad" : ""}">
     <div class="row"><span class="pt-dot${bad ? "" : " on"}"></span><b>${bad ? esc(bad) : "在线"}</b><span class="sub">${ptWindow(s)}</span></div>
-    <div class="sub">出件箱排队 ${s.outbox_pending || 0} 件 · 最近收到 ${s.last_inbound_at ? fmt(s.last_inbound_at) : "—"} · 最近发出 ${s.last_outbound_at ? fmt(s.last_outbound_at) : "—"}${s.current_batch && s.current_batch.dir ? ` · 正在收：${esc(s.current_batch.label ? "#" + s.current_batch.label : "未归类")}` : ""}</div>
+    <div class="sub">出件箱排队 ${s.outbox_pending || 0} 件 · ${s.downloads && s.downloads.n ? `正在下载 ${s.downloads.n} 个大文件 · ` : ""}最近收到 ${s.last_inbound_at ? fmt(s.last_inbound_at) : "—"} · 最近发出 ${s.last_outbound_at ? fmt(s.last_outbound_at) : "—"}${s.current_batch && s.current_batch.dir ? ` · 正在收：${esc(s.current_batch.label ? "#" + s.current_batch.label : "未归类")}` : ""}</div>
     ${bad === "登录失效，需要重新扫码" ? `<div class="sub">在终端运行 <code>wxintake.py login</code>，用手机微信扫 Mac 上弹出的二维码。</div>` : ""}
   </div>`;
 }
@@ -199,7 +200,7 @@ function ptTriage() {
 function ptItem(e, it) {
   const name = it.file || "", local = !REMOTE && name;
   const ops = local ? `${it.kind === "text" ? `<button class="btn ghost" data-copy="${esc(name)}">复制</button>` : ""}<button class="btn ghost" data-reveal="${esc(name)}">在访达中显示</button>` : "";
-  return `<li class="pt-i${it.status && it.status !== "ok" ? " bad" : ""}"><span class="pt-k">${PT_KIND[it.kind] || esc(it.kind)}</span><span class="pt-n">${esc(name || (it.status === "duplicate" ? "重复，已跳过" : it.status || ""))}</span><span class="sub">${ptSize(it.size)}</span><span class="spacer"></span>${ops}</li>`;
+  return `<li class="pt-i${it.status && !["ok", "downloading"].includes(it.status) ? " bad" : ""}"><span class="pt-k">${PT_KIND[it.kind] || esc(it.kind)}</span><span class="pt-n">${esc(name || (PT_ST[it.status] || it.status || ""))}</span><span class="sub">${ptSize(it.size)}</span><span class="spacer"></span>${ops}</li>`;
 }
 function ptEvent(e) {
   const t = `<span class="sub pt-t">${fmt(e.at, false)}</span>`;

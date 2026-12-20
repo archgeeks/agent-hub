@@ -24,7 +24,8 @@
 | 语音 | `voice_item.encode_type`（6=silk）、`playtime`、`text`（微信服务端转文字） |
 | 文件 | `file_item.file_name`、`md5`、`len` 可用于完整性校验 |
 | 引用 | `ref_msg.title` / `ref_msg.message_item` |
-| 大小 | 插件下载上限 100MB（`WEIXIN_MEDIA_MAX_BYTES`），服务端实际上限待实测 |
+| 大小 | 插件下载上限 100MB（`WEIXIN_MEDIA_MAX_BYTES`）；实测能收 470.6MB（2026-12-20），服务端上限未知 |
+| 分段下载 | CDN 支持 `Range`（206 + `Content-Range`），不需要登录凭据；链接隔约 28 小时仍有效。单条连接 0.4–0.5 MB/s 且下几分钟会被断开，4 条 1.3、8 条 1.95 MB/s |
 
 ## 本机实现选择
 

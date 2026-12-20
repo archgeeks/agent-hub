@@ -22,6 +22,7 @@
   wxintake.py done <批次号…>      清单经用户确认、写入项目文档后，标记批次已处理
   wxintake.py skip <批次号…>      忽略（测试、无关）：不再出现在任何地方，文件保留
   wxintake.py assign <批次号> --project 目录   把未归类批次归给某个项目（之后该项目 pull 时复制）
+  wxintake.py refetch <批次号>    把这批里下载失败的重新下（微信的链接隔一天仍有效，再久没试过）
   wxintake.py archive             把已处理 / 已忽略超过 30 天的批次移进 _归档/（守护进程每小时自动做）
   wxintake.py install | uninstall 装成 / 卸载开机常驻服务（launchd）
 """
@@ -29,6 +30,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import datetime as dt
 import fcntl
 import hashlib
@@ -36,6 +38,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -72,6 +75,7 @@ QR_PNG = os.path.join(STATE_DIR, "login-qr.png")
 VERIFY_CODE_FILE = os.path.join(STATE_DIR, "verify_code")
 OUTBOX_DIR = os.path.join(STATE_DIR, "outbox")
 OUTBOX_FAILED_DIR = os.path.join(STATE_DIR, "outbox-failed")
+DOWNLOAD_DIR = os.path.join(STATE_DIR, "downloads")  # 大文件后台下载：每个一份 job.json、下到哪了、密文
 LEDGER_FILE = os.path.join(INBOX, "ledger.jsonl")
 INDEX_LOCK = os.path.join(INBOX, ".index.lock")
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")  # 给中台读的公开状态，不含凭据
@@ -90,6 +94,13 @@ SECURITY = "/usr/bin/security"
 LONG_POLL_SEC = 35
 API_TIMEOUT_SEC = 15
 CDN_TIMEOUT_SEC = 120
+# 大文件（2026-12-20）：CDN 支持按段取。实测 1 条连接 0.4–0.5 MB/s、4 条 1.3、8 条 1.95；单条下几百 MB 会中途被断开。
+INLINE_MAX = int(os.environ.get("WXINTAKE_INLINE_MAX", str(8 * 1024 * 1024)))   # 这么大以内当场下，更大的放后台
+SEG = 4 * 1024 * 1024
+CDN_WORKERS = 8
+SEG_TIMEOUT_SEC = 30
+DOWNLOAD_GIVE_UP_SEC = 24 * 3600                        # 一直连不上，多久后放弃
+DISK_RESERVE = 5 * 1024 ** 3
 BATCH_IDLE_SEC = int(os.environ.get("WXINTAKE_BATCH_IDLE", "600"))
 RECEIPT_QUIET_SEC = float(os.environ.get("WXINTAKE_RECEIPT_QUIET", "4"))
 STALE_TOKEN_ERRCODE = -14
@@ -647,6 +658,13 @@ def count_items(man: dict) -> int:
                 if i["kind"] != "label" and i.get("status") != "duplicate"])
 
 
+def human(n: int | float) -> str:
+    for u, k in (("GB", 1 << 30), ("MB", 1 << 20)):
+        if n >= k:
+            return f"{n / k:.1f}{u}"
+    return f"{max(1, round((n or 0) / 1024))}KB"
+
+
 def unique_name(d: str, name: str) -> str:
     base, ext = os.path.splitext(name)
     cand, k = name, 2
@@ -698,26 +716,205 @@ def media_url(media: dict, cdn_base: str) -> str:
     return f"{cdn_base.rstrip('/')}/download?encrypted_query_param={urllib.parse.quote(q, safe='')}"
 
 
+def raw_item(raw: dict, idx: int) -> dict:
+    """清单里第 idx 条对应原始消息的哪一条：开头是光秃秃的标签行时，它不占序号（见 handle）。"""
+    items = raw.get("item_list") or []
+    head = ((items[0].get("text_item") or {}).get("text") or "").strip() if items and items[0].get("type") == ITEM_TEXT else ""
+    if is_tag(head) and not head.partition("\n")[2].strip():
+        idx += 1
+    return items[idx]
+
+
+class TooBig(Exception):
+    """超过当场下载的大小，要放后台。"""
+
+
+class Expired(Exception):
+    """CDN 明确说没有（链接过期、已删）：重试没用。"""
+
+
+class NoResume(Expired):
+    """服务端不给按段取，大文件没法这样下。"""
+
+
+def open_range(url: str, start: int, end: int):
+    """取 [start, end]。返回 (字节迭代器, 总长)；服务端不支持按段取时 start 必须是 0，给整份。"""
+    check_url(url)
+    req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=SEG_TIMEOUT_SEC)
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403, 404, 410):
+            raise Expired(f"HTTP {e.code}") from None
+        raise
+    m = re.match(r"bytes (\d+)-\d+/(\d+)", resp.headers.get("Content-Range") or "")
+    if resp.status == 206 and m and int(m.group(1)) == start:
+        total = int(m.group(2))
+    elif resp.status == 200 and start == 0:
+        total = int(resp.headers.get("Content-Length") or 0)
+    else:
+        resp.close()
+        raise NoResume("服务端不支持分段下载") if resp.status == 200 else OSError("服务端给的不是要的那一段")
+
+    def it():
+        with resp:
+            while True:
+                b = resp.read(65536)
+                if not b:
+                    return
+                yield b
+    return it(), total
+
+
 def fetch_bytes(url: str) -> bytes:
-    """单独成函数，便于测试替换。"""
-    last: Exception | None = None
-    for attempt in range(3):
+    """当场下完（INLINE_MAX 以内）；断了从断的地方接着。更大的抛 TooBig。单独成函数，便于测试替换。"""
+    buf, total, last = bytearray(), None, None
+    for attempt in range(5):
         try:
-            return http_request("GET", url, timeout=CDN_TIMEOUT_SEC)
-        except HostRefused:
+            it, total = open_range(url, len(buf), max(len(buf), INLINE_MAX - 1))
+            if total > INLINE_MAX:
+                raise TooBig(total)
+            for b in it:
+                buf += b
+            if len(buf) == total or not total:
+                return bytes(buf)
+            last = OSError("没收全")
+        except (HostRefused, TooBig):
             raise
+        except Expired as e:
+            raise RuntimeError(f"CDN 下载失败：{e}") from None
         except Exception as e:  # noqa: BLE001
             last = e
-            time.sleep(2 * (attempt + 1))
+        time.sleep(min(8, 2 * (attempt + 1)))
     raise RuntimeError(f"CDN 下载失败：{type(last).__name__}")
 
 
-def decrypt_to(cipher: bytes, key: bytes, out_path: str) -> None:
+class Download:
+    """把一个大文件的密文下到 d/cipher：分段、几条连接同时下，每段下完记进 d/got.json；断线、重启后只补缺的段。"""
+
+    def __init__(self, url: str, d: str, stop: threading.Event):
+        self.url, self.d, self.stop = url, d, stop
+        self.path, self.book = os.path.join(d, "cipher"), os.path.join(d, "got.json")
+        b = read_json(self.book, {})
+        self.total = b.get("total") or 0
+        self.done = set(b.get("done") or []) if os.path.exists(self.path) else set()
+        self.lock, self.live, self.err = threading.Lock(), {}, None      # live：正在下的段 → 已收字节
+        self.last_ok = time.time()
+
+    def n(self) -> int:
+        return -(-self.total // SEG)
+
+    def seg_len(self, i: int) -> int:
+        return min(SEG, self.total - i * SEG)
+
+    def got(self) -> int:
+        with self.lock:
+            return sum(self.seg_len(i) for i in self.done) + sum(self.live.values())
+
+    def _probe(self) -> None:
+        wait = 1
+        while not self.total:
+            try:
+                it, self.total = open_range(self.url, 0, 15)
+                it.close()
+                self.last_ok = time.time()
+                if not self.total:
+                    raise Expired("不知道文件多大")
+            except (Expired, HostRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._tired(e)
+                if self.stop.wait(wait):
+                    raise InterruptedError from None
+                wait = min(60, wait * 2)
+
+    def _tired(self, e: Exception) -> None:
+        if time.time() - self.last_ok > DOWNLOAD_GIVE_UP_SEC:
+            raise RuntimeError(f"一天都没连上（{type(e).__name__}）") from None
+
+    def _seg(self, fd: int, i: int) -> None:
+        pos, end = i * SEG, i * SEG + self.seg_len(i)
+        it, total = open_range(self.url, pos, end - 1)
+        if total != self.total:
+            raise Expired("文件大小变了")
+        for b in it:
+            if self.stop.is_set():
+                raise InterruptedError
+            b = b[:end - pos]
+            os.pwrite(fd, b, pos)
+            pos += len(b)
+            with self.lock:
+                self.live[i] = pos - i * SEG
+            if pos >= end:
+                break
+        if pos != end:
+            raise OSError("没收全")
+
+    def _worker(self, fd: int, todo: collections.deque) -> None:
+        wait = 1
+        while not self.stop.is_set() and not self.err:
+            try:
+                i = todo.popleft()
+            except IndexError:
+                return
+            try:
+                self._seg(fd, i)
+                with self.lock:
+                    self.live.pop(i, None)
+                    self.done.add(i)
+                    self.last_ok, wait = time.time(), 1
+                    atomic_json(self.book, {"total": self.total, "done": sorted(self.done)})
+            except InterruptedError:
+                return
+            except Exception as e:  # noqa: BLE001
+                with self.lock:
+                    self.live.pop(i, None)
+                todo.appendleft(i)
+                try:
+                    if isinstance(e, (Expired, HostRefused)):
+                        raise
+                    self._tired(e)
+                except Exception as fatal:  # noqa: BLE001
+                    self.err = fatal
+                    return
+                if self.stop.wait(wait):
+                    return
+                wait = min(60, wait * 2)
+
+    def run(self) -> str:
+        """下完返回密文路径；停机抛 InterruptedError；没救了抛原因。"""
+        ensure_dir(self.d)
+        self._probe()
+        free = shutil.disk_usage(self.d).free
+        left = self.total - sum(self.seg_len(i) for i in self.done)
+        if free < left + self.total + DISK_RESERVE:                  # 密文和解开的各要一份
+            raise RuntimeError(f"Mac 硬盘不够（还剩 {human(free)}，要 {human(left + self.total)}，另外留 {human(DISK_RESERVE)}）")
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            while len(self.done) < self.n():
+                todo = collections.deque(i for i in range(self.n()) if i not in self.done)
+                ts = [threading.Thread(target=self._worker, args=(fd, todo), daemon=True)
+                      for _ in range(min(CDN_WORKERS, len(todo)))]
+                [t.start() for t in ts]
+                [t.join() for t in ts]
+                if self.stop.is_set():
+                    raise InterruptedError
+                if self.err:
+                    raise self.err
+        finally:
+            os.close(fd)
+        return self.path
+
+
+def decrypt_to(cipher: bytes | str, key: bytes, out_path: str) -> None:
+    """cipher：密文本身，或密文文件的路径（大文件；解完不删它）。"""
     d = os.path.dirname(out_path)
-    tmp_in = os.path.join(d, f".dl.{os.getpid()}.enc.part")
+    mine = not isinstance(cipher, str)
+    tmp_in = os.path.join(d, f".dl.{os.getpid()}.enc.part") if mine else cipher
     tmp_out = os.path.join(d, f".{os.path.basename(out_path)}.{os.getpid()}.part")
-    with open(tmp_in, "wb") as f:
-        f.write(cipher)
+    if mine:
+        with open(tmp_in, "wb") as f:
+            f.write(cipher)
     try:
         r = subprocess.run([OPENSSL, "enc", "-d", "-aes-128-ecb", "-K", key.hex(),
                             "-in", tmp_in, "-out", tmp_out], capture_output=True)
@@ -726,7 +923,7 @@ def decrypt_to(cipher: bytes, key: bytes, out_path: str) -> None:
         os.chmod(tmp_out, 0o600)
         os.replace(tmp_out, out_path)
     finally:
-        for p in (tmp_in, tmp_out):
+        for p in ((tmp_in, tmp_out) if mine else (tmp_out,)):
             try:
                 os.unlink(p)
             except FileNotFoundError:
@@ -940,6 +1137,8 @@ class Daemon:
         self.last_send_t = 0.0
         self.started_at = iso()
         self.quota_noticed = False
+        self.dl: Download | None = None        # 正在下的大文件
+        self.dl_wake = threading.Event()
         self._load_ctx()
 
     # -- 回复凭证（24 小时窗口），存钥匙串，重启后仍可在窗口内出件
@@ -1001,6 +1200,7 @@ class Daemon:
                 "window_until": iso(dt.datetime.fromtimestamp(ca + WINDOW_SEC).astimezone())
                 if ca else None,
                 "outbox_pending": outbox_count(),
+                "downloads": self.download_status(),
                 "reply_quota_left": self.quota_left() if self.ctx_token else 0,
                 "current_batch": {"dir": cur.get("dir"), "label": cur.get("label")} if cur else None,
                 "inbox": INBOX, "skill_dir": SKILL_DIR, "ledger": LEDGER_FILE,
@@ -1204,8 +1404,8 @@ class Daemon:
                 self._flush_locked()
             p = self.pending = {"dir": man["dir"], "batch_id": man["batch_id"],
                                 "label": man["label"], "n": 0, "dup": 0,
-                                "unsupported": 0, "failed": 0, "undec": 0}
-        for k in ("n", "dup", "unsupported", "failed", "undec"):
+                                "unsupported": 0, "failed": 0, "undec": 0, "big": 0, "big_bytes": 0}
+        for k in ("n", "dup", "unsupported", "failed", "undec", "big", "big_bytes"):
             p[k] += counts.get(k, 0)
 
     def _flush_locked(self) -> None:
@@ -1228,6 +1428,8 @@ class Daemon:
             extra.append(f"{p['undec']} 个文件解不开（微信给的密钥对不上），请压缩成 zip 再发")
         if extra:
             msg += "\n⚠ " + "；".join(extra)
+        if p.get("big"):
+            msg += f"\n⬇ {p['big']} 个大文件（{human(p['big_bytes'])}）正在后台下载，下完再告诉你"
         self.send_text(msg)
 
     def flusher(self) -> None:
@@ -1355,9 +1557,14 @@ class Daemon:
                 counts["n"] += 1
                 if entry.get("reason") == "key_mismatch":
                     counts["undec"] = counts.get("undec", 0) + 1
+                elif entry["status"] == "downloading":
+                    counts["big"] = counts.get("big", 0) + 1
+                    counts["big_bytes"] = counts.get("big_bytes", 0) + (entry.get("size_declared") or 0)
                 elif entry["status"] in ("unsupported", "failed"):
                     counts[entry["status"]] += 1
             self.inbox.save_man(man)
+            if entry["status"] == "downloading":           # 清单落盘之后再排队：后台线程要靠清单找到这一条
+                self.queue_download(man["dir"], entry)
         self._pend(man, counts)
         self._remember(mid)
         self.persist()
@@ -1378,8 +1585,10 @@ class Daemon:
     def _next_seq(man: dict) -> int:
         return max([i.get("seq", 0) for i in man["items"]] + [0]) + 1
 
-    def store_item(self, man: dict, it: dict, idx: int, mid: str, raw_name: str) -> dict:
-        seq = self._next_seq(man)
+    def store_item(self, man: dict, it: dict, idx: int, mid: str, raw_name: str,
+                   cipher: str | None = None, seq: int | None = None) -> dict:
+        """cipher：后台下好的密文文件；seq：沿用原来那一条的序号。"""
+        seq = seq or self._next_seq(man)
         t = it.get("type")
         kind = KIND_NAME.get(t, "unsupported")
         bdir = os.path.join(INBOX, man["dir"])
@@ -1410,11 +1619,20 @@ class Daemon:
             sub = it.get(f"{kind}_item") or {}
             media = sub.get("media") or {}
             key = parse_aes_key(it, kind)
-            cipher = fetch_bytes(media_url(media, self.st.get("cdn_base", CDN_BASE_DEFAULT)))
             if kind == "file":
-                orig = sub.get("file_name") or f"{seq:03d}_文件.bin"
-                fname = unique_name(bdir, sanitize_name(orig, 120))
-                e["original_name"] = orig
+                e["original_name"] = sub.get("file_name") or f"{seq:03d}_文件.bin"
+            url = media_url(media, self.st.get("cdn_base", CDN_BASE_DEFAULT))
+            if cipher is None:
+                try:
+                    if int(sub.get("len") or 0) > INLINE_MAX:
+                        check_url(url)
+                        raise TooBig(int(sub["len"]))
+                    cipher = fetch_bytes(url)
+                except TooBig as big:
+                    e.update(status="downloading", size_declared=big.args[0])
+                    return e
+            if kind == "file":
+                fname = unique_name(bdir, sanitize_name(e["original_name"], 120))
             elif kind == "image":
                 fname = f"{seq:03d}_图片"
             elif kind == "voice":
@@ -1428,6 +1646,8 @@ class Daemon:
             out = os.path.join(bdir, fname)
             if key:
                 decrypt_to(cipher, key, out)
+            elif isinstance(cipher, str):
+                shutil.copyfile(cipher, out)
             else:
                 atomic_write(out, cipher)
             if kind == "image":
@@ -1475,12 +1695,120 @@ class Daemon:
                 return e
         return e
 
+    # -- 大文件后台下载
+    def queue_download(self, batch_dir: str, e: dict) -> None:
+        d = os.path.join(DOWNLOAD_DIR, f"{e['message_id']}-{e['item_index']}")
+        ensure_dir(d)
+        atomic_json(os.path.join(d, "job.json"), {
+            "dir": batch_dir, "seq": e["seq"], "raw": e["raw"], "message_id": e["message_id"],
+            "item_index": e["item_index"], "size": e.get("size_declared"), "queued_at": iso()})
+        self.dl_wake.set()
+
+    def download_jobs(self) -> list[tuple[str, dict]]:
+        try:
+            ds = [os.path.join(DOWNLOAD_DIR, x) for x in os.listdir(DOWNLOAD_DIR)]
+        except FileNotFoundError:
+            return []
+        js = [(d, read_json(os.path.join(d, "job.json"), None)) for d in ds]
+        return sorted([x for x in js if x[1]], key=lambda x: x[1]["queued_at"])
+
+    def download_status(self) -> dict:
+        """给中台看的：几个在下、下了多少（不含文件名）。"""
+        js, cur = self.download_jobs(), self.dl
+        return {"n": len(js), "got": cur.got() if cur else 0, "total": cur.total if cur else 0}
+
+    def download_loop(self) -> None:
+        while not self.stop.is_set():
+            js = self.download_jobs()
+            if not js:
+                self.dl_wake.wait(5)                       # refetch 是另一个进程投的单，所以也定时看一眼
+                self.dl_wake.clear()
+                continue
+            d, job = js[0]
+            try:
+                self.download_one(d, job)
+            except InterruptedError:
+                return
+            except Exception as ex:  # noqa: BLE001
+                log("ERROR", f"download job error {type(ex).__name__}: {ex}"[:200])
+                self.stop.wait(30)
+
+    def download_one(self, d: str, job: dict) -> None:
+        """下一个大文件，收尾时改清单里那一条、发微信。失败也给结论。"""
+        with self.lock:
+            man = self.inbox.load_man(job["dir"])
+            old = next((x for x in (man or {}).get("items", []) if x.get("seq") == job["seq"]
+                        and x.get("message_id") == job["message_id"]), None)
+            if not old or old.get("status") not in ("downloading", "failed"):
+                shutil.rmtree(d, ignore_errors=True)       # 已经有结果了，或批次不在了
+                return
+            if old["status"] == "failed":                  # refetch
+                old["status"] = "downloading"
+                for k in ("error", "reason"):
+                    old.pop(k, None)
+                self.inbox.save_man(man)
+        raw = read_json(os.path.join(INBOX, job["dir"], job["raw"]), {})
+        t0, e = time.time(), None
+        try:
+            it = raw_item(raw, job["item_index"])
+            kind = KIND_NAME[it["type"]]
+            url = media_url((it.get(f"{kind}_item") or {}).get("media") or {}, self.st.get("cdn_base", CDN_BASE_DEFAULT))
+            self.dl = Download(url, d, self.stop)
+            had = self.dl.got()
+            log("INFO", f"download start mid={job['message_id']} had={had}")
+            cipher = self.dl.run()
+            with self.lock:                                 # 收尾和收消息轮流改清单
+                man = self.inbox.load_man(job["dir"])
+                e = self.store_item(man, it, job["item_index"], job["message_id"], job["raw"], cipher, job["seq"])
+        except InterruptedError:
+            raise
+        except Exception as ex:  # noqa: BLE001
+            why = "链接过期了，请在微信里重新发一次" if isinstance(ex, Expired) and not isinstance(ex, NoResume) else str(ex) or type(ex).__name__
+            e = {**old, "status": "failed", "error": f"大文件下载失败：{why}"[:300]}
+        finally:
+            size, self.dl = (self.dl.total if self.dl else 0) or job.get("size") or 0, None
+        with self.lock:
+            man = self.inbox.load_man(job["dir"])
+            e["received_at"] = old["received_at"]
+            if e["status"] == "ok":
+                e["downloaded_at"] = iso()
+            man["items"] = [e if x.get("seq") == job["seq"] and x.get("message_id") == job["message_id"] else x
+                            for x in man["items"]]
+            self.inbox.save_man(man)
+            shutil.rmtree(d, ignore_errors=True)
+            self.persist()
+        ledger_append({"dir": "in", "batch": man["batch_id"], "batch_dir": man["dir"], "label": man["label"],
+                       "message_id": job["message_id"], "late": True,
+                       "items": [{k: e.get(k) for k in ("seq", "kind", "status", "file", "size", "sha256")}]})
+        sec = time.time() - t0
+        log("INFO" if e["status"] != "failed" else "ERROR",
+            f"download end mid={job['message_id']} status={e['status']} size={size} sec={sec:.0f}")
+        name = e.get("original_name") or {"video": "视频", "image": "图片"}.get(e["kind"], "文件")
+        where = f"{man['batch_id']} " + (f"#{man['label']}" if man["label"] else "未归类")
+        if e["status"] == "ok":
+            warn = "\n⚠ 和微信登记的 md5 对不上，用之前先打开看看" if e.get("md5_match") is False or e.get("len_match") is False else ""
+            msg = f"⬇ 下载完成：{name}（{human(e['size'])}）→ {where}{warn}"
+        elif e["status"] == "duplicate":
+            msg = f"⬇ {name} 和这批里已有的一样，没有另存 → {where}"
+        elif e.get("reason") == "key_mismatch":
+            msg = f"⚠ {name} 解不开（微信给的密钥对不上），请压缩成 zip 再发"
+        else:
+            msg = f"⚠ {name} 没下成：{e.get('error', '').split('：', 1)[-1]}"
+        self.send_text(msg)
+
     def status_line(self) -> str:
         st = self.st
         cur = st.get("current_batch")
         curs = f"当前批次 {cur['dir']}" if cur else "无进行中批次"
         return (f"收件箱在线 v{VERSION}｜最近轮询 {st.get('last_poll_ok_at', '-')}｜"
-                f"最近收到 {st.get('last_inbound_at', '-')}｜{curs}")
+                f"最近收到 {st.get('last_inbound_at', '-')}｜{curs}" + self._dl_line())
+
+    def _dl_line(self) -> str:
+        s = self.download_status()
+        if not s["n"]:
+            return ""
+        pct = f"，当前 {s['got'] * 100 // s['total']}%（{human(s['got'])}/{human(s['total'])}）" if s["total"] else ""
+        return f"｜正在下载 {s['n']} 个大文件{pct}"
 
     # -- 主循环
     def wait_relogin(self, stale_tok: str) -> None:
@@ -1500,6 +1828,7 @@ class Daemon:
         threading.Thread(target=self.flusher, daemon=True).start()
         threading.Thread(target=self.outbox_loop, args=("small",), daemon=True).start()
         threading.Thread(target=self.outbox_loop, args=("big",), daemon=True).start()
+        threading.Thread(target=self.download_loop, daemon=True).start()
         try:
             self.token = self.load_token()
             if self.token:
@@ -1714,9 +2043,11 @@ def cmd_pull(args) -> int:
         src_dir = os.path.join(INBOX, b["dir"])
         dst_dir = os.path.join(root, "input", "wechat", b["dir"])
         os.makedirs(dst_dir, exist_ok=True)
-        copied, skipped, conflicts, failed = [], [], [], []
+        copied, skipped, conflicts, failed, coming = [], [], [], [], []
         for it in man["items"]:
             if it.get("status") != "ok" or not it.get("file"):
+                if it.get("status") == "downloading":
+                    coming.append({"seq": it["seq"], "name": it.get("original_name"), "size": it.get("size_declared")})
                 if it.get("status") in ("failed", "unsupported"):
                     failed.append({"seq": it["seq"], "kind": it["kind"], "error": it.get("error")})
                 continue
@@ -1746,6 +2077,7 @@ def cmd_pull(args) -> int:
             "batch_id": man["batch_id"], "label": man["label"], "status": man["status"],
             "opened_at": man["opened_at"], "dest": dst_dir, "copied": copied,
             "already_there": skipped, "conflicts": conflicts, "failed_or_unsupported": failed,
+            **({"still_downloading": coming, "note": "还有大文件在下载，下完再 pull 一次"} if coming else {}),
             "texts": texts, "voices": voices, "known_losses": man.get("known_losses")})
         ledger_append({"dir": "pull", "batch": man["batch_id"], "project": root,
                        "copied": len(copied), "conflicts": len(conflicts)})
@@ -1782,6 +2114,28 @@ def _mark(args, fields: dict, verb: str) -> int:
         atomic_json(batch_index_path(), idx)
     ledger_append({"dir": verb, "batches": args})
     return n
+
+
+def cmd_refetch(args) -> int:
+    """把批次里下载失败的重新排进后台下载（密钥对不上的不算：重下也解不开）。"""
+    if len(args) != 1:
+        print("用法：wxintake.py refetch <批次号>", file=sys.stderr)
+        return 2
+    n = 0
+    for r in Inbox({})._index()["batches"]:
+        if args[0] not in (r["batch_id"], r["dir"]):
+            continue
+        for e in (Inbox({}).load_man(r["dir"]) or {}).get("items", []):
+            if e.get("status") != "failed" or "下载失败" not in (e.get("error") or "") or e.get("item_index") is None:
+                continue
+            d = os.path.join(DOWNLOAD_DIR, f"{e['message_id']}-{e['item_index']}")
+            ensure_dir(d)
+            atomic_json(os.path.join(d, "job.json"), {
+                "dir": r["dir"], "seq": e["seq"], "raw": e["raw"], "message_id": e["message_id"],
+                "item_index": e["item_index"], "size": e.get("size_declared"), "queued_at": iso()})
+            n += 1
+    print(f"已排进后台下载 {n} 个，下完微信会告诉你" if n else "这批没有能重新下的")
+    return 0 if n else 1
 
 
 def cmd_skip(args) -> int:
@@ -1861,6 +2215,12 @@ def cmd_done(args) -> int:
     if not args:
         print("用法：wxintake.py done <批次号…>", file=sys.stderr)
         return 2
+    for r in Inbox({})._index()["batches"]:
+        if r["batch_id"] in args or r["dir"] in args:
+            n = sum(i.get("status") == "downloading" for i in (Inbox({}).load_man(r["dir"]) or {}).get("items", []))
+            if n:
+                print(f"批次 {r['batch_id']} 还有 {n} 个大文件在下载，下完再 pull、再标记。", file=sys.stderr)
+                return 1
     n = 0
     with index_lock():
         idx = Inbox({})._index()
@@ -1921,7 +2281,7 @@ def cmd_uninstall(args) -> int:
 
 def main(argv: list[str]) -> int:
     cmds = {"login": cmd_login, "run": cmd_run, "status": cmd_status, "logout": cmd_logout,
-            "send": cmd_send, "pull": cmd_pull, "done": cmd_done, "skip": cmd_skip,
+            "send": cmd_send, "pull": cmd_pull, "done": cmd_done, "skip": cmd_skip, "refetch": cmd_refetch,
             "assign": cmd_assign, "archive": cmd_archive,
             "install": cmd_install, "uninstall": cmd_uninstall}
     if len(argv) < 2 or argv[1] not in cmds:

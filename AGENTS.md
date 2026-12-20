@@ -14,7 +14,7 @@
 
 ## 约定
 - 代码在 `hub/`（可直接作为技能装到 `~/.agents/skills/studio-hub`）；中继在 `hub/relay/`；架构与代码地图见 `hub/references/架构.md`。
-- AI传送门在 `portal-wechat/`（可作为技能装到 `~/.agents/skills/wechat-intake`），独立于中台：自己持有凭据、自己收发；中台只读它的公开状态文件、经它声明的 `send_cmd` 投发送单。改前改后跑 `python3 -I portal-wechat/tests/test_offline.py`。作者本机的需求与实测记录在 `docs/private/portal-wechat/`。
+- AI传送门在 `portal-wechat/`（可作为技能装到 `~/.agents/skills/wechat-intake`），独立于中台：自己持有凭据、自己收发；中台只读它的公开状态文件、经它声明的 `send_cmd` 投发送单。改前改后跑 `python3 -I portal-wechat/tests/test_offline.py` 和 `test_download.py`。作者本机的需求与实测记录在 `docs/private/portal-wechat/`。
 - 改前改后跑 `python3 hub/tests/test_hub.py`；动了远程，按架构文档在本机用 wrangler dev + 假数据整链路测。
 - 示例、测试数据一律用编造的名字和 `hub.example.com`，不出现任何真实项目、人名、域名。
 - 提交前钩子跑 `tools/privacy_scan.py`（读仓库外的禁用词清单，`tools/install_hooks.sh` 安装）；有命中就不提交。

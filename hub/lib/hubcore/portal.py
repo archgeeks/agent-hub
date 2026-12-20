@@ -89,7 +89,7 @@ def snapshot():
     if not s:
         return {"installed": False}
     keep = ("name", "version", "online", "login_state", "credential_state", "window_open", "window_until", "reply_quota_left",
-            "outbox_pending", "last_inbound_at", "last_outbound_at", "last_poll_ok_at", "current_batch")
+            "outbox_pending", "downloads", "last_inbound_at", "last_outbound_at", "last_poll_ok_at", "current_batch")
     st = {k: s.get(k) for k in keep}
     events = []
     for e in reversed(_ledger(s)):
