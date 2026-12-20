@@ -1563,6 +1563,8 @@ def files(mac):
             hit = lambda sel: b.js(f"(() => {{ const x = {sel}; if (!x) return 'none'; const r = x.getBoundingClientRect(), e = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return !!e && (x.contains(e) || e.contains(x)) && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1; }})()")      # noqa: E731
             see = lambda expr, what, t=15: (_ for _ in ()).throw(AssertionError(f"{tag}：{what} {b.js(names)} {b.js('(document.querySelector(`.fm-none`)||{}).innerText')}")) if not b.until(expr, t) else None      # noqa: E731
             try:
+                if size[0] < 500:                        # 手机没有鼠标悬停：走触屏那套样式
+                    b.cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})      # setEmulatedMedia 改不了 hover
                 login_page(b, mac)
                 b.js("LIVE.data = { agents: [{ pid: 501, remote: true, agent: 'codex', project: '示例项目甲', project_id: 'p1', cwd: %s }] }; rcOpen(501); 1" % json.dumps(str(A)))
                 see("!!document.querySelector('#ttxt')", "终端没打开")
@@ -1572,11 +1574,35 @@ def files(mac):
                 b.shot(shots / f"fm-menu-{size[0]}.png")
                 b.js("document.querySelector('.upl-menu [data-a=mac]').click(); 1")
                 see(f"{names}.includes('input') && {names}.includes('成果')", "没列出文件夹")
+                time.sleep(0.3)
+                b.shot(shots / f"fm-top-{size[0]}.png")
                 b.js(on("成果") + ".click(); 1")
                 see(f"{names}.includes('效果图')", "没进文件夹")
                 b.js(on("效果图") + ".click(); 1")
                 see("document.querySelectorAll('.fm-t img.in').length === 4", "缩略图没出来")
                 r["面包屑"] = b.js("document.querySelector('.fm-crumb').innerText.replace(/\\s+/g, ' ')")
+                # 顶上的 后退 / 前进 / 上一层
+                nav = lambda k: b.js(f"document.querySelector('[data-nav={k}]').click(); 1")      # noqa: E731
+                able = lambda: b.js("[...document.querySelectorAll('.fm-nav button')].map(x => !x.disabled)")      # noqa: E731
+                r["导航"] = [able(), hit("document.querySelector('[data-nav=up]')")]
+                nav("up")
+                see(f"{names}.includes('效果图') && !{names}.includes('input')", "上一层没到")
+                nav("back")
+                see(f"{names}.includes('立面方案1.png')", "后退没回到效果图")
+                nav("back")
+                see(f"{names}.includes('效果图') && !{names}.includes('input')", "第二次后退没到成果")
+                r["导航"].append(able())
+                nav("fwd")
+                see(f"{names}.includes('立面方案1.png')", "前进没回到效果图")
+                b.js("history.back(); 1")
+                see(f"{names}.includes('效果图')", "系统返回没退一层")
+                b.js(on("效果图") + ".click(); 1")
+                see(f"{names}.includes('立面方案1.png')", "没再进去")
+                r["导航"].append(able())
+                r["名字居中"] = b.js("[...document.querySelectorAll('.fm-n, .fm-s')].every(x => getComputedStyle(x).textAlign === 'center')")
+                time.sleep(0.3)
+                # 选择圆圈：画得小，但圆圈外面一点也点得中
+                r["圆圈"] = b.js("(() => { const c = document.querySelector('.fm-c .fm-ck'), r = c.getBoundingClientRect(), e = document.elementFromPoint(r.right + 5, r.bottom + 4); return [Math.round(r.width), c.contains(e)]; })()")
                 for n in ("立面方案1", "立面方案3"):
                     b.js(on(n) + ".click(); 1")
                 r["按钮点得到"] = [hit("document.querySelector('.fm-ok')"), hit("document.querySelector('.fm-down')"), hit("document.querySelector('.fm-x')")]
@@ -1635,7 +1661,7 @@ def files(mac):
                 see(f"{names}.includes('input')", "弹窗里没打开")
                 r["在弹窗之上"] = hit("document.querySelector('.fm-x')")
                 info[tag] = r
-                ok = (ok and all(x is True for x in r["按钮点得到"]) and r["菜单"][1] is True and r["菜单对齐"] and r["放大在最上层"] is True and r["关了放大还在原处"] == 1 and r["选中的还在"].startswith("已选 2 个")
+                ok = (ok and all(x is True for x in r["按钮点得到"]) and r["菜单"][1] is True and r["菜单对齐"] and r["名字居中"] and r["圆圈"] == [18 if size[0] < 500 else 16, True] and r["导航"] == [[True, False, True], True, [True, True, True], [True, False, True]] and r["放大在最上层"] is True and r["关了放大还在原处"] == 1 and r["选中的还在"].startswith("已选 2 个")
                       and r["写进去的"].splitlines() == ["请看 成果/效果图/ 里的文件：立面方案1.png、立面方案3.png", "请看 成果/ 里的文件夹：效果图/"] and r["终端还在"]
                       and r["跨项目"] == f"请看 {B}/input/20261219/ 里的文件：示例园区资料.rar" and r["PDF 缩略图"] and r["在弹窗之上"] is True and "AGENTS.md" in r["新会话"])
             finally:

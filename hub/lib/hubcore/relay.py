@@ -516,6 +516,7 @@ class Lane:
 
     def __init__(self, no, ws):
         self.no, self.ws, self.lock, self.busy, self.used, self.alive = no, ws, threading.Lock(), 0, time.time(), True
+        self.born = time.time()
         self.recent = collections.deque(maxlen=64)      # 最近经它发的请求 (会话, 编号, 状态, 头)：断了要告诉页面重来
 
     def close(self):
@@ -587,8 +588,10 @@ class Lanes:
         try:
             while True:
                 x.ws.recv()                              # 只有心跳的回应；断了、太久没动静会抛异常
-        except Exception:
-            x.alive = False
+        except Exception as e:
+            idle, x.alive = not x.alive, False              # 闲了自己关的：alive 已经是假
+            if not idle:
+                _log(f"lane {x.no} down {type(e).__name__}: {e} lived={int(time.time() - x.born)}s"[:160])
             x.ws.close()
             self.on_dead(x)
 
@@ -1414,6 +1417,9 @@ class Relay:
                 if path.startswith("/api/fs/stat?") and not self.transport:
                     self.lanes.warm()
                 status, ct, data = self.api(method, path, body or None)
+                if path.startswith("/api/fs/hash?") and "&i=0&" in path:         # 下完了来核对：和「file orig」对着看就知道用了多久
+                    m = re.search(rb'"v": "\d+-(\d+)"', data or b"")
+                    _log(f"file check via=relay:{name} {status} 共 {int(m[1]) / 1048576 if m else 0:.1f}MB")
                 hdrs = {"ct": ct}
                 if path == "/api/files" and status == 200:
                     data = b'{"base": "/f/"}'           # 远程：项目文件也走加密通道

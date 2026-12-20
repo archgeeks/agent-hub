@@ -1589,6 +1589,96 @@ def fixture_png(w, h):
     return b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ck(b"IDAT", zlib.compress(rows)) + ck(b"IEND", b"")
 
 
+class TlsDuplex(unittest.TestCase):
+    """一条 TLS 连接上一边大量发、一边收：不冒假错误、两个方向一个字节不差（2026-12-20：原来 12 秒冒 86 次 BlockingIOError）。"""
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/openssl"), "要 openssl 造临时证书")
+    def test_both_ways(self):
+        import hashlib
+        import socket
+        import ssl
+        import subprocess
+        from unittest import mock
+        from hubcore import wsclient
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", td + "/k", "-out", td + "/c", "-days", "2", "-subj", "/CN=localhost"],
+                           check=True, capture_output=True)
+            sc = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            sc.load_cert_chain(td + "/c", td + "/k")
+        cc = ssl.create_default_context()
+        cc.check_hostname, cc.verify_mode = False, ssl.CERT_NONE
+        ls = socket.create_server(("127.0.0.1", 0))
+        errs, res = [], {}
+        chunk = os.urandom(65536)
+        N, M = 1500, 20000                                  # 客户端发 N 块大的，服务端发 M 条小的
+
+        def serve():
+            x = None
+            try:
+                c, _ = ls.accept()
+                x = wsclient.WS.__new__(wsclient.WS)         # 服务端也借它的收发：两头都同时读写
+                s = sc.wrap_socket(c, server_side=True)
+                x.sock, x.buf, x.io, x.timeout, x.tx_at = s, bytearray(), threading.Lock(), 20, 0
+                s.settimeout(0)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += x._rx(4096)
+                key = [l.split(b": ")[1] for l in head.split(b"\r\n") if l.startswith(b"Sec-WebSocket-Key")][0]
+                import base64
+                acc = base64.b64encode(hashlib.sha1(key + wsclient.GUID.encode()).digest())
+                x._tx(b"HTTP/1.1 101 x\r\nSec-WebSocket-Accept: " + acc + b"\r\n\r\n")
+
+                def tx():
+                    try:
+                        for i in range(M):
+                            x._tx(b"\x82\x04" + i.to_bytes(4, "big"))
+                    except Exception as e:
+                        errs.append(("服务端发", repr(e)))
+                t = threading.Thread(target=tx)
+                t.start()
+                h, n = hashlib.sha256(), 0
+                while n < N * len(chunk):
+                    b1, b2 = x._exact(2)
+                    ln = int.from_bytes(x._exact(8), "big") if b2 & 127 == 127 else 0
+                    mask = x._exact(4)
+                    d = wsclient._mask(x._exact(ln), mask)
+                    h.update(d)
+                    n += len(d)
+                t.join()
+                res["up"], res["keep"] = h.hexdigest(), x            # 留着连接不关：后面要测「没数据」时的超时
+            except Exception as e:
+                errs.append(("服务端", repr(e)))
+        st = threading.Thread(target=serve)
+        st.start()
+        with mock.patch.object(wsclient.ssl, "create_default_context", lambda: cc):
+            w = wsclient.WS(f"wss://127.0.0.1:{ls.getsockname()[1]}/x", timeout=20)
+
+        def up():
+            try:
+                for _ in range(N):
+                    w.send(chunk)
+            except Exception as e:
+                errs.append(("发", repr(e)))
+        t = threading.Thread(target=up)
+        t.start()
+        got = []
+        try:
+            while len(got) < M:
+                got.append(int.from_bytes(w.recv()[1], "big"))
+        except Exception as e:
+            errs.append(("收", repr(e)))
+        t.join(60)
+        st.join(60)
+        self.assertEqual(errs, [])
+        self.assertEqual(got, list(range(M)))
+        self.assertEqual(res.get("up"), hashlib.sha256(chunk * N).hexdigest())
+        w.settimeout(0.3)                                    # 没数据时照旧按时报超时
+        with self.assertRaises(socket.timeout):
+            w._rx(1)
+        w.close()
+        ls.close()
+
+
 class Lanes(unittest.TestCase):
     """下载的旁路连接：各自递增序号；断了发 cut；开不成就退回主连接、过一阵才再试；闲了关。"""
 

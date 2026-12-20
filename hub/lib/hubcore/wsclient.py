@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import os
+import select
 import socket
 import ssl
 import struct
@@ -38,6 +39,11 @@ class WS:
         if secure:
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
         self.sock, self.buf, self.wlock = sock, bytearray(), threading.Lock()
+        # 一个线程收、别的线程发，用的是同一条 TLS 连接。OpenSSL 的一条连接不能同时读写：会踩乱彼此的状态，冒出假的
+        # BlockingIOError（2026-12-20 复现：4 条连接 12 秒 86 次；12-07 起线上 15 次「断线」是它，传大文件时最容易中）。
+        # 所以：套接字不阻塞，每次读写都拿着 io 锁，等数据时不拿锁。
+        self.io, self.timeout = threading.Lock(), timeout
+        sock.settimeout(0)
         self.tx_at = 0                              # 大块内容最近一次还在往外走的时间
         key = base64.b64encode(os.urandom(16)).decode()
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
@@ -45,9 +51,9 @@ class WS:
         lines = [f"GET {path} HTTP/1.1", f"Host: {host}", "Upgrade: websocket", "Connection: Upgrade",
                  f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", "User-Agent: AgentHub-Mac/1"]
         lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
-        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        self._tx(("\r\n".join(lines) + "\r\n\r\n").encode())
         while b"\r\n\r\n" not in self.buf:
-            chunk = sock.recv(4096)
+            chunk = self._rx(4096)
             if not chunk or len(self.buf) > 65536:
                 raise Closed("握手时断开")
             self.buf += chunk
@@ -65,14 +71,44 @@ class WS:
             raise Closed("握手校验失败")
 
     def settimeout(self, t):
-        self.sock.settimeout(t)
+        self.timeout = t
+
+    def _io(self, op, write):
+        """做一次读 / 写；现在做不了就等（不拿锁），最多等 timeout 秒。"""
+        end = None if self.timeout is None else time.monotonic() + self.timeout
+        while True:
+            with self.io:
+                try:
+                    return op()
+                except ssl.SSLWantReadError:
+                    r, w = [self.sock], []
+                except ssl.SSLWantWriteError:
+                    r, w = [], [self.sock]
+                except (BlockingIOError, InterruptedError):
+                    r, w = ([], [self.sock]) if write else ([self.sock], [])
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                raise socket.timeout("timed out")
+            try:
+                # 最多等 1 秒就再试一次：要等的那点数据可能刚好被另一个方向的操作顺手读进了 TLS 缓冲，套接字上就看不到了
+                select.select(r, w, [], 1.0 if left is None else min(1.0, left))
+            except ValueError:                          # 套接字已经关了（编号 -1）
+                raise Closed("连接关了") from None
+
+    def _rx(self, n):
+        return self._io(lambda: self.sock.recv(n), False)
+
+    def _tx(self, data):
+        mv = memoryview(data)
+        while mv:
+            mv = mv[self._io(lambda: self.sock.send(mv), True):]
 
     def _exact(self, n):
         while len(self.buf) < n:
             try:
-                chunk = self.sock.recv(max(65536, n - len(self.buf)))
+                chunk = self._rx(max(65536, n - len(self.buf)))
             except socket.timeout:
-                t = self.sock.gettimeout()
+                t = self.timeout
                 if t and time.time() - self.tx_at < t:      # 正在发大块内容、还在走：对方的 pong 排在后面，不算断
                     continue
                 raise
@@ -100,9 +136,9 @@ class WS:
         with self.wlock:
             try:
                 if len(out) <= 65536:
-                    return self.sock.sendall(out)
+                    return self._tx(out)
                 for o in range(0, len(out), 65536):
-                    self.sock.sendall(out[o:o + 65536])
+                    self._tx(out[o:o + 65536])
                     self.tx_at = time.time()
             except OSError:                         # 一帧只发出去一半，后面的全会错位：这条连接不能再用，断开让读线程去重连
                 try:
