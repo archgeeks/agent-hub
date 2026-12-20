@@ -702,7 +702,7 @@ def make_handler(hub, port, file_port=None):
         def _stream(self, pid, q):
             """本机中台页面的网页终端（彩色、实时）：接上 hub run 包装，输出按 Server-Sent Events 推给页面。
             输入、改大小走 POST /api/live/term（要 X-Hub）。只在本机：远程走加密通道，不在远程白名单里。"""
-            run = hub.live.runs.get(pid)
+            run = hub.live.run_of(pid)
             if not run:
                 return self._send(404, {"error": "这个终端不是经 hub run 启动的，或已经关了"})
             self.send_response(200)

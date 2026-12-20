@@ -1198,8 +1198,9 @@ class Relay:
                 self._push_live(sess, force=True)
                 self._missed(sess)
         elif t == "attach":
-            run = self.live.runs.get(pid) if isinstance(pid, int) else None
+            run = self.live.run_of(pid)
             if not run:
+                _log(f"attach via=relay:{name} pid={pid} 不在可遥控的名单里")
                 return self.send(sess, {"t": "error", "pid": pid, "msg": "这个终端不是经 hub run 启动的，或已经关了"})
             if (run.get("proto") or 1) < remote.PROTO:      # 网页终端上线前启动的旧包装：退回快照
                 return self.send(sess, {"t": "old", "pid": pid})

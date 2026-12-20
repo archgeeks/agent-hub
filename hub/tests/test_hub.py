@@ -2547,6 +2547,31 @@ class LiveAgents(unittest.TestCase):
         e = self.go()
         self.assertEqual((e["state"], e["bg"]), ("done", False))
 
+    def test_6f_remote_works_while_checking_agy(self):
+        """中台核实 agy 在不在转要停半秒：这期间点开终端、发送都照常（2026-12-20 用户报：常出现「不是经 hub run 启动的」，再试一次又好）。
+        中台刚重启、第一轮还没跑完时也一样。"""
+        self.sys.wraps = [{"inner": "ttys003", "outer": "ttys013", "pid": 9, "sock": "/agy", "agent": "agy"},
+                          {"inner": "ttys002", "outer": "ttys012", "pid": 8, "sock": "/codex", "agent": "codex"}]
+        seen = []
+
+        def busy(tty):                                                    # 正停下来看终端的当口
+            seen.append((sorted(self.L.runs), self.L.send(300, text="继续").get("ok"), self.L.send(200, keys=["esc"]).get("ok")))
+            return True
+        try:
+            self.sys.ps.sort(key=lambda p: p["pid"] != 300)               # agy 排最前：出问题的是排在它后面、还没轮到的终端
+            self.agy("PreInvocation", "g7"); self.st()
+            self.sys.tty_busy = busy
+            for _ in range(3):
+                self.go()
+            self.assertEqual(seen, [([200, 300], True, True)] * 3)
+            del self.sys.tty_busy
+            fresh = self.live_mod.Live(system=self.sys, clock=lambda: self.t[0])
+            self.assertEqual((fresh.runs, fresh.run_of(300)["sock"], fresh.send(300, text="继续")["ok"]), ({}, "/agy", True))
+            self.assertIsNone(fresh.run_of(101))                          # 没经包装启动的：照实说不能遥控
+            self.assertFalse(fresh.send(101, text="x")["ok"] or fresh.send(99999, text="x")["ok"] or fresh.send(None, text="x")["ok"])
+        finally:
+            self.sys.wraps = ()
+
     def test_6c_agy_uses_inner_tty_when_wrapped(self):
         """经 hub run 启动：看 agy 自己的内层 pty 转不转，不看外层 Terminal 标签；读屏幕才问外层。"""
         self.sys.wraps = [{"inner": "ttys003", "outer": "ttys013", "pid": 9, "sock": "/x"}]

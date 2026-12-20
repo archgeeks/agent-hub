@@ -668,14 +668,13 @@ class Live:
             wraps = {r.get("inner"): r for r in getattr(self.sys, "runs", lambda: [])() if r.get("inner")}
         except Exception:
             wraps = {}
-        self.runs = {}
-        rows = []
+        runs, rows = {}, []          # runs 先在旁边凑齐再一次换上：这一轮要停下来看终端、问屏幕，先清空的话这段时间里所有终端都「不能遥控」（2026-12-20 用户报）
         for pid, p in live.items():
             agent = COMM[p["comm"]]
             run = wraps.get(p["tty"])
             own_tty = p["tty"]          # agent 自己的终端（经 hub run 时是包装开的内层 pty）
             if run:
-                self.runs[pid] = run
+                runs[pid] = run
                 p = dict(p, tty=run.get("outer") or p["tty"])
             probe = None
             if agent == "antigravity":
@@ -701,6 +700,7 @@ class Live:
                     meta = dict(meta, key=None, title=None)
             rows.append({"pid": pid, "tty": p["tty"], "agent": agent, "cwd": cwd, "info": info, "meta": meta,
                          "first": pid not in self.prev})
+        self.runs = runs
         # 需要知道「你正看着哪个标签」时才问 Terminal：有「等你」，或有还没看过的「完成」
         need = any(r["info"].get("raw") == "waiting"
                    or (r["info"].get("turn_end") or 0) > self.seen.get(r["pid"], 0) for r in rows)
@@ -913,6 +913,17 @@ class Live:
     def _entry(self, pid):
         return next((x for x in self.entries if x["pid"] == pid), None)
 
+    def run_of(self, pid):
+        """这个 agent 的 hub run 登记；不可遥控返回 None。上一轮名单里没有就当场查一次：刚开的终端、中台刚重启还没跑完第一轮。"""
+        run = self.runs.get(pid) if isinstance(pid, int) else None
+        if run or not isinstance(pid, int):
+            return run
+        try:
+            tty = next((p["tty"] for p in self.sys.procs() if p["pid"] == pid and p["comm"] in COMM), None)
+            return next((r for r in self.sys.runs() if tty and r.get("inner") == tty), None)
+        except Exception:
+            return None
+
     def screen(self, pid):
         """那个终端此刻的屏幕文字（只给中台页面看，不入库、不记日志）。"""
         e = self._entry(pid)
@@ -930,9 +941,10 @@ class Live:
 
     def send(self, pid, keys=None, text=None, submit=False, via="web"):
         """把用户亲手点的按键 / 输入的文字送进那个终端（经 hub run 包装）。日志只记按键名和字数，不记内容。"""
-        e, run = self._entry(pid), self.runs.get(pid)
-        if not e or not run:
-            return {"ok": False, "error": "这个终端不是经 hub run 启动的，不能遥控"}
+        run = self.run_of(pid)
+        if not run:
+            _log(f"send via={via} pid={pid} ok=False 不在可遥控的名单里", "remote.log")
+            return {"ok": False, "error": "这个终端不是经 hub run 启动的，或已经关了"}
         if keys:
             if not isinstance(keys, list) or len(keys) > remote.KEYS_MAX or any(k not in remote.KEYS for k in keys):
                 return {"ok": False, "error": "不认识的按键"}
@@ -947,7 +959,7 @@ class Live:
             res = self.sys.send(run["sock"], req)
         except Exception as ex:
             res = {"ok": False, "error": f"送不进去（{type(ex).__name__}），终端可能刚关了"}
-        _log(f"send via={via} pid={pid} agent={e['agent']} {what} ok={res.get('ok')}", "remote.log")
+        _log(f"send via={via} pid={pid} agent={run.get('agent')} {what} ok={res.get('ok')}", "remote.log")
         if res.get("ok"):
             self.seen[pid] = max(self.seen.get(pid, 0), self.clock())     # 你在操作它：之前的「完成」算看过
             self.wake.set()
@@ -957,7 +969,7 @@ class Live:
         """关闭会话（2026-12-07 用户定）：像在终端里连按两下 Ctrl+C 让 CLI 退出，再关掉它的 Terminal 标签。
         经 hub run 的从包装送 Ctrl+C；其他的给进程发中断信号（等同 Ctrl+C）。用户观察 3 秒内就退出：等 5 秒，
         中途没退再按一次；还没退发结束信号（各家 CLI 收到会照常保存会话再退出）再等 3 秒；仍没退就报告，不强杀。"""
-        e, run = self._entry(pid), self.runs.get(pid)
+        e, run = self._entry(pid), self.run_of(pid)
         if not e:
             return {"ok": False, "error": "这个 agent 已经不在了"}
 

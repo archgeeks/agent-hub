@@ -107,6 +107,9 @@ class FakeLive:
     def mark_seen(self, pid):
         pass
 
+    def run_of(self, pid):
+        return self.runs.get(pid)
+
 
 class FakeHub:
     """假的中台接口：两个编造的项目、一个在线 agent；测试里改 names / title 就相当于 Mac 上有了新内容。"""
