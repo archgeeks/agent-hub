@@ -763,6 +763,7 @@ button.fb-i { cursor: zoom-in; } button.fb-i:hover, button.fb-i:focus-visible { 
 .pt-send, .dr-in { grid-template-columns: minmax(0, 1fr); }
 .ptOwn { border-left: 4px solid var(--accent); }
 .ptWx { border-left: 4px solid #07a35a; }
+.pt-hold { border-color: #d99a1c; border-style: dashed; white-space: normal; text-align: left; }
 .pt-wxgo { background: #07a35a; border-color: #07a35a; color: #fff; }
 .pt-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .pt-chips:empty { display: none; }

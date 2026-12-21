@@ -3,6 +3,7 @@
 运行：python3 tests/test_hub.py
 """
 import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -3059,6 +3060,50 @@ class Portal(unittest.TestCase):
         self.assertEqual(got, [str((root / "out" / "a.png").resolve())])
         got = self.P.item_paths(str(root), {"kind": "folder", "path": "out", "files": ["out"]})
         self.assertEqual([os.path.basename(x) for x in got], ["a.png"])
+
+    def test_4b_page_goes_with_its_assets(self):
+        """网页成果：用到旁边素材的打成一个 zip，单文件的原样；没用到的邻居、隐藏文件、项目外的不带。"""
+        import zipfile
+        from hubcore import files, pack
+        old, pack.ROOT = pack.ROOT, self.dir / "packs"
+        try:
+            root = self.dir / "proj"; d = root / "课件"; (d / "img").mkdir(parents=True); (d / "js").mkdir()
+            (self.dir / "secret.txt").write_text("s"); (root / "共用.css").write_text("body{background:url(课件/img/bg.png)}")
+            (d / "index.html").write_text("""<link href="../共用.css?v=2"><script src='js/a.js'></script><img src="img/%E4%B8%80.png">
+              <a href="../../secret.txt">x</a><a href="https://hub.example.com/z.png">y</a>""", encoding="utf-8")
+            (d / "js" / "a.js").write_text("const f = i => `img/${i}.png`; load('data.json')")
+            for n in ("img/一.png", "img/2.png", "img/bg.png", "img/.藏", "data.json", "别的成果.pdf"):
+                (d / n).write_bytes(b"1")
+            f = pack.bundle(str(root), "课件/index.html")
+            self.assertEqual(os.path.basename(f), "课件.zip")
+            with zipfile.ZipFile(f) as z:
+                got = sorted(z.namelist())
+            self.assertEqual(got, sorted(["课件/共用.css"] + ["课件/课件/" + x for x in ("index.html", "js/a.js", "data.json", "img/一.png", "img/2.png", "img/bg.png")]))
+            self.assertEqual(self.P.item_paths(str(root), {"kind": "html", "files": ["课件/index.html"]}), [f])
+            st = files.stat(str(root), "课件/index.html", True)
+            self.assertEqual((st["name"], st["size"]), ("课件.zip", os.path.getsize(f)))
+            self.assertEqual(files.hashes(str(root), "课件/index.html", 0, 9, True)["h"], [hashlib.sha256(Path(f).read_bytes()).hexdigest()])
+            one = root / "工具.html"; one.write_text("<p>自己就够</p><img src='data:image/png;base64,AAAA'>", encoding="utf-8")
+            self.assertEqual(pack.bundle(str(root), "工具.html"), str(one.resolve()))
+            self.assertIsNone(pack.bundle(str(root), "../secret.html"))
+            pack._memo.clear(); cap, pack.MAX_BYTES = pack.MAX_BYTES, 1
+            try:
+                with self.assertRaises(RuntimeError):
+                    pack.bundle(str(root), "课件/index.html")
+            finally:
+                pack.MAX_BYTES = cap
+        finally:
+            pack.ROOT = old; pack._memo.clear()
+
+    def test_4c_held(self):
+        """发不动的时候照实说：窗口关了、条数用完、只够发一部分。传送门自己留 1 条。"""
+        h = lambda left, need, win=True: self.P.held({"window_open": win, "reply_quota_left": left}, need)      # noqa: E731
+        self.assertEqual([h(10, 2), h(3, 2), h(2, 2), h(1, 2), h(0, 1), h(2, 1)], ["", "", "quota", "quota", "quota", ""])
+        self.assertEqual((h(5, 9), h(9, 2, False), h(None, 2)), ("part", "window", ""))
+        f = self.dir / "x.pdf"; f.write_bytes(b"%PDF")
+        self.assertEqual(self.P.send([str(f)])["held"], "")
+        s = json.loads(self.status.read_text()); s["reply_quota_left"] = 1; self.status.write_text(json.dumps(s))
+        self.assertEqual(self.P.send([str(f)])["held"], "quota")
 
     def test_5_text_only_inside_inbox(self):
         self.assertEqual(self.P.text_of("2027-01-15_0900_示例", "001_文字.md"), "甲方说红线退 3 米\n")

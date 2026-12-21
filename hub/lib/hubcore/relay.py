@@ -1478,7 +1478,8 @@ class Relay:
         raw, _, qs = path[3:].partition("?")
         pid, _, rel = raw.partition("/")
         q = urllib.parse.parse_qs(qs)
-        f = self.resolve(pid, urllib.parse.unquote(rel)) if self.resolve else None
+        pack = {"pack": True} if q.get("pack") and q.get("orig") else {}         # 网页成果取原件：连同素材的 zip
+        f = self.resolve(pid, urllib.parse.unquote(rel), **pack) if self.resolve else None
         if not f or not os.path.isfile(f):
             return 404, {"ct": "application/json"}, b'{"error": "not found"}'
         size, kind = os.path.getsize(f), hitems.kind_of(f)

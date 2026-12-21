@@ -23,6 +23,7 @@ from . import flowboard
 from . import bigup as hbigup
 from . import files as hfiles
 from . import drop as hdrop
+from . import pack as hpack
 from . import portal as hportal
 from . import htmlshot
 from . import usage as husage
@@ -165,8 +166,9 @@ class Hub:
             pass
         return {"ok": True, "id": m["id"], "pushed": bool(rid), "online": to in self.relay.online}
 
-    def resolve_file(self, pid, rel):
-        """项目里的文件 → 本机路径；规则同 8766 文件服务：只给正式项目和随手问，不出项目根，不碰受保护位置。"""
+    def resolve_file(self, pid, rel, pack=False):
+        """pack = 网页成果连同素材打成的 zip（pack.py；单文件网页就是它自己）。
+        项目里的文件 → 本机路径；规则同 8766 文件服务：只给正式项目和随手问，不出项目根，不碰受保护位置。"""
         with self.lock:
             p = self.db.execute("select root, kind from projects where id=?", (pid,)).fetchone()
         if not p or p["kind"] not in ("project", "quick") or not p["root"] or hp.is_protected(p["root"]):
@@ -175,7 +177,9 @@ class Hub:
         f = os.path.realpath(os.path.join(root, rel or "index.html"))
         if hfiles.private(f):                        # ~/.agents 本身是项目：里面中台的数据（设备钥匙、通行码）不能经远程取走
             return None
-        return f if f.startswith(root + "/") and os.path.isfile(f) else None
+        if not f.startswith(root + "/") or not os.path.isfile(f):
+            return None
+        return hpack.bundle(root, rel) if pack else f
 
     def scan(self, full=False):
         with self.lock:

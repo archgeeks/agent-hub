@@ -419,5 +419,46 @@ rest = shipped[before:]
 check(not os.path.isdir(jd) and all(i["type"] != 1 or "配额测试" not in i["text_item"]["text"] for i in rest)
       and len([i for i in rest if i["type"] in (2, 4)]) == 4, "续发只发剩下 4 个文件，不重复说明行")
 
+# 13 断网不判失败：留在出件箱隔一会儿再传，恢复后发出；对方明确拒绝的照旧 3 次就停
+import urllib.error as _ue
+real_upload = W.upload_media
+def only_job():
+    return [os.path.join(W.OUTBOX_DIR, n) for n in os.listdir(W.OUTBOX_DIR) if not n.startswith(".")][0]
+def job_of(j):
+    return json.load(open(os.path.join(j, "job.json")))
+page = os.path.join(TMP, "工具.html"); open(page, "w").write("<p>x</p>")
+def net_down(*a, **k):
+    raise _ue.URLError("EOF occurred in violation of protocol")
+d.st["ctx_used"], d.st["ctx_at"] = 0, __import__("time").time() - 60
+W.cmd_send([page, "--note", "断网测试"]); jd = only_job(); shipped.clear()
+W.upload_media = net_down
+for _ in range(5):
+    d.process_job(jd)
+jj = job_of(jd)
+check(os.path.isdir(jd) and jj["retry"]["n"] == 5 and "工具.html" not in jj["progress"]["files"], "断网 5 轮仍留在出件箱，没判失败")
+check(len(shipped) == 1, "断网重试不重复发说明行")
+check(W.retry_waiting(jd, d.st["ctx_at"]) and not W.retry_waiting(jd, __import__("time").time() + 1), "没到时间先等着；用户一开口马上再试")
+check(W.outbox_retrying() == 1, "状态里能看到有 1 件在等网络")
+W.upload_media = real_upload
+d.process_job(jd)
+check(not os.path.isdir(jd) and shipped[-1]["type"] == 4, "网络恢复后自动发出")
+W.cmd_send([page]); jd = only_job(); W.upload_media = net_down
+for _ in range(W.RETRY_ROUNDS):
+    d.process_job(jd)
+check(not os.path.isdir(jd) and "网络一直不通" in shipped[-1]["text_item"]["text"], "试满轮数才放弃，并说明原因")
+def refuse(*a, **k):
+    raise RuntimeError("CDN 拒绝上传 403")
+W.cmd_send([page]); jd = only_job(); W.upload_media = refuse
+for _ in range(3):
+    d.process_job(jd)
+check(not os.path.isdir(jd), "对方拒绝的 3 次就停，不一直试")
+W.upload_media = real_upload
+W.cmd_send(["--text", "一段话"]); jd = only_job(); d.send_item = lambda it: (False, "net")
+d.process_job(jd)
+check(os.path.isdir(jd) and not job_of(jd)["progress"]["text"], "断网时文字也不丢（原来会当成已发出）")
+d.send_item = fake_send
+d.process_job(jd)
+check(not os.path.isdir(jd) and shipped[-1]["text_item"]["text"] == "一段话", "恢复后文字补发")
+
 print(f"\n{'全部通过' if not fails else f'{len(fails)} 项失败'}  (测试目录 {TMP})")
 sys.exit(1 if fails else 0)

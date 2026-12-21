@@ -10,8 +10,10 @@ const PT_KIND = { text: "文字", image: "图片", file: "文件", voice: "语�
 const ptSize = n => n == null ? "" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 
 async function portalLoad() {
-  const [p, d] = await Promise.all([api("/api/portal").catch(() => ({ installed: false })), api("/api/drop").catch(() => DR || { on: false, items: [] })]);
+  // 没取到（断网、刚连上）不等于没装：留着上次的；从没取到过就记 unknown，成果页会再取（原来当成没装，「发到微信」按钮就没了，2026-12-21）
+  const [p, d] = await Promise.all([api("/api/portal").catch(() => PT || { installed: false, unknown: true }), api("/api/drop").catch(() => DR || { on: false, items: [] })]);
   PT = p; DR = d;
+  portalItemSync();
   return PT;
 }
 function portalProblem(s) {
@@ -30,8 +32,20 @@ function portalSide(cur) {
     : n ? `<span class="lv-b" title="出件箱排队 ${n} 件">${n}</span>` : "";
   return `<a href="#/portal" class="${cur === "portal" ? "on" : ""}">${typeof sideIco === "function" ? sideIco("portal") : ""}<span class="nm">${esc(PT.name || "传送门")}</span>${b}</a>`;
 }
+/* 现在发 need 条消息会不会卡着等用户开口（规则同 portal.py 的 held）：window 窗口关了 / quota 这一轮条数用完 / "" 马上发。
+   传送门留 1 条给「还没发完」的提示，所以剩 1 条就已经发不动了。 */
+function ptHold(need) {
+  const s = (PT && PT.status) || {};
+  if (!s.window_open) return "window";
+  return s.reply_quota_left != null && s.reply_quota_left - 1 < need ? "quota" : "";
+}
+const ptNudge = () => `在手机${PT.channel}里给「${PT.name}」随便发个字`;
+function ptSentMsg(r) {
+  const h = r.held !== undefined ? r.held : r.window_open === false ? "window" : "";
+  return h === "part" ? `已投递：这一轮剩的条数不够，没发完的等你${ptNudge()}后接着发` : h ? `已排队：${ptNudge()}，就自动发出` : `已投递到${PT.channel}，几秒后到手机`;
+}
 function ptWindow(s) {
-  if (s.window_open && s.reply_quota_left === 0) return `这一轮回复条数用完了（每次最多回 10 条）：在手机上给${esc(PT.name)}随便发个字就接着发`;
+  if (s.window_open && s.reply_quota_left != null && s.reply_quota_left <= 1) return `这一轮回复条数用完了（每次最多回 10 条）：在手机上给${esc(PT.name)}随便发个字就接着发`;
   if (s.window_open) return `回复窗口开着，到 ${fmt(s.window_until)}${s.reply_quota_left != null ? `，这一轮还能回 ${s.reply_quota_left} 条` : ""}`;
   return `回复窗口已关：发出的东西会排队，在手机上给${esc(PT.name)}随便发个字就补发`;
 }
@@ -39,7 +53,7 @@ function ptStatus(s) {
   const bad = portalProblem(s);
   return `<div class="card pt-st${bad ? " bad" : ""}">
     <div class="row"><span class="pt-dot${bad ? "" : " on"}"></span><b>${bad ? esc(bad) : "在线"}</b><span class="sub">${ptWindow(s)}</span></div>
-    <div class="sub">出件箱排队 ${s.outbox_pending || 0} 件 · ${s.downloads && s.downloads.n ? `正在下载 ${s.downloads.n} 个大文件 · ` : ""}最近收到 ${s.last_inbound_at ? fmt(s.last_inbound_at) : "—"} · 最近发出 ${s.last_outbound_at ? fmt(s.last_outbound_at) : "—"}${s.current_batch && s.current_batch.dir ? ` · 正在收：${esc(s.current_batch.label ? "#" + s.current_batch.label : "未归类")}` : ""}</div>
+    <div class="sub">出件箱排队 ${s.outbox_pending || 0} 件${s.outbox_retrying ? `（${s.outbox_retrying} 件因为断网没传上去，会自动再试）` : ""} · ${s.downloads && s.downloads.n ? `正在下载 ${s.downloads.n} 个大文件 · ` : ""}最近收到 ${s.last_inbound_at ? fmt(s.last_inbound_at) : "—"} · 最近发出 ${s.last_outbound_at ? fmt(s.last_outbound_at) : "—"}${s.current_batch && s.current_batch.dir ? ` · 正在收：${esc(s.current_batch.label ? "#" + s.current_batch.label : "未归类")}` : ""}</div>
     ${bad === "登录失效，需要重新扫码" ? `<div class="sub">在终端运行 <code>wxintake.py login</code>，用手机微信扫 Mac 上弹出的二维码。</div>` : ""}
   </div>`;
 }
@@ -130,13 +144,13 @@ async function drSend({ text, files, prog }) {
   return { text: "", files: [] };
 }
 async function wxSend({ text, files, prog }) {
-  let queued = false; const left = [];
-  if (text.trim()) queued = (await api("/api/portal/send", { text })).window_open === false;
+  let last = null; const left = [];
+  if (text.trim()) last = await api("/api/portal/send", { text });
   for (const f of files) {
-    try { queued = (await ptPut("/api/portal/upload", f, "", prog)).window_open === false || queued; }
+    try { last = await ptPut("/api/portal/upload", f, "", prog); }
     catch (e) { left.push(f); toast(`${f.name} 没发出去：${e.message}`); }
   }
-  if (!left.length) toast(queued ? "已排队：回复窗口关着，在手机上随便发个字就补发" : `已投递到${PT.channel}，几秒后到手机`);
+  if (!left.length && last) toast(ptSentMsg(last), 4000);
   return { text: "", files: left };
 }
 const drName = d => ((DR.devices || []).find(x => x.d === d) || {}).name || "已撤销的设备";
@@ -315,19 +329,35 @@ async function viewPortal() {
   await draw();
 }
 
-/* 成果页的「发到传送门」按钮（本机和手机都有） */
-function portalItemBtn() {
-  return PT && PT.installed ? `<button class="btn" id="toPortal" title="经${esc(PT.channel)}服务器发到「${esc(PT.name)}」">发到${esc(PT.channel)}</button>` : "";
+/* 成果页的「发到微信」按钮（本机和手机都有）。发不动的时候（条数用完、窗口关了）按钮改成提示去续聊（2026-12-21 用户定）；
+   这时点它也行：先排队，用户在微信里一开口就自动发出。状态一变（portalLoad）按钮跟着变。 */
+const ptWait = new Set();                      // 已经排上队、等用户开口的成果
+let ptSending = false, ptItemTimer = null;
+function portalItemBtn(id) {
+  if (!PT || !PT.installed) return "";
+  const h = ptHold(2), to = esc(PT.name);      // 一个成果至少两条：说明行 + 文件
+  if (!h) return `<button class="btn" id="toPortal" title="经${esc(PT.channel)}服务器发到「${to}」">发到${esc(PT.channel)}</button>`;
+  if (ptWait.has(id)) return `<button class="btn pt-hold" id="toPortal" disabled>已排队：给「${to}」发个字就发出</button>`;
+  return `<button class="btn pt-hold" id="toPortal" title="点一下先排队，你在手机${esc(PT.channel)}里发个字后自动发出">${h === "quota" ? `${esc(PT.channel)}条数用完` : `${esc(PT.channel)}窗口已关`}：给「${to}」发个字续聊</button>`;
 }
-function portalItemWire(pid, iid) {
+function portalItemSync() {
+  clearTimeout(ptItemTimer);
+  const el = $("#ptSlot"); if (!el || ptSending) return;
+  const { pid, iid } = el.dataset, id = pid + "/" + iid;
+  if (PT && PT.installed && !ptHold(2)) ptWait.clear();
+  const html = portalItemBtn(id);
+  if (el.dataset.h !== html) { el.innerHTML = html; el.dataset.h = html; }
+  // 等用户去微信发字、或还没取到状态：勤问着点，好了马上变回来
+  if (!PT || PT.unknown || PT.installed && ptHold(2)) ptItemTimer = setTimeout(() => document.hidden ? portalItemSync() : portalLoad(), REMOTE ? 10000 : 5000);
   const b = $("#toPortal"); if (!b) return;
   b.onclick = async () => {
-    b.disabled = true;
-    try { const r = await api("/api/portal/send-item", { pid, iid }); toast(r.window_open === false ? "已排队：回复窗口关着，在手机上随便发个字就补发" : "已投递，几秒后到手机"); }
+    b.disabled = ptSending = true;
+    try { const r = await api("/api/portal/send-item", { pid, iid }); if (r.held === "window" || r.held === "quota") ptWait.add(id); toast(ptSentMsg(r), 4000); }
     catch (e) { toast("没发出去：" + e.message); }
-    b.disabled = false;
+    ptSending = false; el.dataset.h = ""; portalLoad();
   };
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden && $("#ptSlot") && PT && PT.installed && ptHold(2)) portalLoad(); });      // 从微信切回来
 // api() 在 app.js 里、本文件先加载；远程网页的脚本是登录后逐个动态加载的，所以等 api 出现再取
 (function portalBoot() {
   if (typeof api !== "function") return setTimeout(portalBoot, 50);

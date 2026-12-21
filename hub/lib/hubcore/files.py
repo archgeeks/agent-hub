@@ -146,17 +146,25 @@ def find(root, q):
     return {"items": out[:FIND_MAX], "more": max(0, len(out) - FIND_MAX)}
 
 
-def stat(root, rel):
-    p = real(root, rel)
+def _target(root, rel, pack=False):
+    """要下载的那个文件；pack = 网页连同它用到的素材（pack.py）。"""
+    if pack:
+        from . import pack as hpack
+        return hpack.bundle(root, rel)
+    return real(root, rel)
+
+
+def stat(root, rel, pack=False):
+    p = _target(root, rel, pack)
     if not p or not os.path.isfile(p):
         return None
     st = os.stat(p)
     return {"name": os.path.basename(p), "size": st.st_size, "v": f"{st.st_mtime_ns}-{st.st_size}", "seg": SEG}
 
 
-def hashes(root, rel, start, n):
+def hashes(root, rel, start, n, pack=False):
     """第 start 段起 n 段的 SHA-256（每段 SEG）：下载完核对用。一次最多 256 段（1GB）。"""
-    p = real(root, rel)
+    p = _target(root, rel, pack)
     if not p or not os.path.isfile(p):
         return None
     out = []
@@ -167,7 +175,7 @@ def hashes(root, rel, start, n):
             if not b:
                 break
             out.append(hashlib.sha256(b).hexdigest())
-    return {"h": out, "v": stat(root, rel)["v"]}
+    return {"h": out, "v": stat(root, rel, pack)["v"]}
 
 
 def thumb(path, px=360):
@@ -235,12 +243,16 @@ def api(db_query, path, q, resolve_root):
         return (200, {**r, "root": root}) if r else (404, {"error": "文件夹不在了"})
     if op == "find":
         return 200, {**find(root, q.get("q", "")), "root": root}
+    pack = q.get("pack") == "1"
     if op == "stat":
-        r = stat(root, rel)
+        try:
+            r = stat(root, rel, pack)
+        except RuntimeError as e:                   # 打包太大
+            return 400, {"error": str(e)}
     elif op == "hash":
         if not re.fullmatch(r"\d{1,7}", q.get("i", "")) or not re.fullmatch(r"\d{1,4}", q.get("n", "")):
             return 400, {"error": "参数不对"}
-        r = hashes(root, rel, int(q["i"]), int(q["n"]))
+        r = hashes(root, rel, int(q["i"]), int(q["n"]), pack)
     else:
         return 404, {"error": "not found"}
     return (200, r) if r else (404, {"error": "文件不在了"})

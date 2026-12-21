@@ -168,6 +168,7 @@
         st.innerHTML = `<span>取到了，${done}</span><button class="btn primary dlj-save">保存</button>`;       // 手机的分享面板要「手指刚点过」，给按钮
         st.querySelector(".dlj-save").onclick = async () => { if (await origSave(f) && !(DL_IOS && DL_STANDALONE)) toast("已保存到下载"); };
       },
+      name(n) { name.textContent = name.title = n; },
       bad(m) { el.classList.remove("retry"); el.classList.add("bad"); st.textContent = (j.down ? "没下成：" : "没传成：") + m; el.querySelector(".dlj-x").title = "收起"; },
       gone,
     };
@@ -232,10 +233,11 @@
       return out;
     } catch (e) { j.got -= got; throw e.status === undefined ? err("断了", 0) : e; } finally { clearTimeout(t); j.acs.delete(ac); }
   }
-  async function pull(j, { pid, rel }) {
-    const q = `pid=${encodeURIComponent(pid)}&f=${encodeURIComponent(rel)}`, st = await keep(j, () => getJson("/api/fs/stat?" + q));
+  async function pull(j, { pid, rel, pack }) {        // pack：网页成果，Mac 连同用到的素材打成 zip（单文件网页就是它自己）
+    const q = `pid=${encodeURIComponent(pid)}&f=${encodeURIComponent(rel)}${pack ? "&pack=1" : ""}`, st = await keep(j, () => getJson("/api/fs/stat?" + q));
     if (j.over) throw err("已取消", -1);
-    const size = j.size = st.size, SEG = st.seg, n = Math.ceil(size / SEG), root = await dlRoot(), url = `/f/${encodeURIComponent(pid)}/${rel.split("/").map(encodeURIComponent).join("/")}?orig=1`;
+    if (pack) j.rename(st.name);
+    const size = j.size = st.size, SEG = st.seg, n = Math.ceil(size / SEG), root = await dlRoot(), url = `/f/${encodeURIComponent(pid)}/${rel.split("/").map(encodeURIComponent).join("/")}?orig=1${pack ? "&pack=1" : ""}`;
     if (!root && size > MEM_MAX) throw err(`这个浏览器一次最多下 ${MEM_MAX / 1048576}MB`, 400);
     const id = (await sha(te.encode(`${pid}\n${rel}\n${st.v}`))).slice(0, 24), mem = [], hs = [];
     let dir = null;
@@ -293,10 +295,11 @@
     if (dir) await put(dir, "at", JSON.stringify([Date.now(), 1]));
     return { file: new File(parts, st.name, { type: "application/octet-stream" }), size, rel };
   }
-  window.hubGet = ({ pid, rel, name, size }) => {
-    const id = pid + "/" + rel; if ([...gets].some(x => x.id === id)) { toast("已经在下了，看顶部的进度"); return null; }
+  window.hubGet = ({ pid, rel, name, size, pack }) => {
+    const id = pid + "/" + rel + (pack ? "?pack" : ""); if ([...gets].some(x => x.id === id)) { toast("已经在下了，看顶部的进度"); return null; }
     const j = { id, down: true, file: { name: name || rel.split("/").pop(), size: size || 0 }, size: size || 0, phase: "start", got: 0, marks: [], wait: "", over: false, resumed: 0, acs: new Set(), wake() {} };
     const row = rowFor(j); let told = 0, tt = 0;
+    j.rename = n => { j.file.name = n; row.name(n); };
     const paint = () => { told = now(); if (!j.over) { j.file.size = j.size; row.tell(); } };
     j.tell = () => { clearTimeout(tt); if (now() - told > 200) paint(); else tt = setTimeout(paint, 200); };
     const tick = setInterval(() => j.tell(), 1000), stop = () => { for (const a of j.acs) a.abort(); };
@@ -304,7 +307,7 @@
     j.cancel = () => { j.fail(err("已取消", -1)); if (j.dirs) setTimeout(() => j.dirs[0].removeEntry(j.dirs[1], { recursive: true }).catch(() => {}), 500); };
     gets.add(j); guard(); j.tell();
     const before = getQ; let t0 = 0;
-    j.done = (async () => { await before; if (j.over) throw err("已取消", -1); j.queued = false; t0 = now(); return pull(j, { pid, rel }); })().then(async r => {
+    j.done = (async () => { await before; if (j.over) throw err("已取消", -1); j.queued = false; t0 = now(); return pull(j, { pid, rel, pack }); })().then(async r => {
       j.over = true; row.got(r.file, (now() - t0) / 1000);
       if (j.dirs) setTimeout(() => j.dirs[0].removeEntry(j.dirs[1], { recursive: true }).catch(() => {}), DL_AFTER);
       return r;

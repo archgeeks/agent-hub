@@ -116,6 +116,7 @@ class FakeHub:
     def __init__(self):
         self.names, self.title, self.status, self.hits, self.slow = {"p1": "示例项目甲", "p2": "示例项目乙"}, "会话标题一", "状态一", [], 0
         self.item = None
+        self.portal, self.sent = {"installed": False}, 0      # 传送门状态；"fail" = 取不到
         self.posts, self.post_delay, self.t0 = 0, 0, time.time()
         self.fs = {}                          # 文件管理器：项目编号 → 文件夹
         self.up_root, self.old_up, self.up_log = None, False, []        # 大文件直传：收到哪个文件夹；old_up = 装成没有直传接口的旧 Mac
@@ -155,7 +156,13 @@ class FakeHub:
         elif path.startswith("/api/item/"):
             j = {"item": self.item, "project": {"id": "p1", "name": self.names["p1"]}, "notes": [], "history": []}
         elif path == "/api/portal":
-            j = {"installed": False}
+            if self.portal == "fail":
+                return 502, "application/json", b'{"error": "x"}'
+            j = self.portal
+        elif path == "/api/portal/send-item":
+            from hubcore import portal as hportal
+            self.sent += 1
+            j = {"ok": True, "held": hportal.held(self.portal["status"], 2), "window_open": self.portal["status"]["window_open"]}
         return 200, "application/json", json.dumps(j, ensure_ascii=False).encode()
 
 
@@ -1796,6 +1803,79 @@ def download(mac):
     return ok, info
 
 
+def page(mac):
+    """网页成果：取原件（带素材的给 zip、单文件的给 html）；「发到微信」按钮：状态没取到会补上、条数用完改成提示续聊、点了排队、用户开口后变回来。"""
+    import zipfile
+    from hubcore import pack
+    b, info, shots = Browser(size=(390, 780)), {}, Path(os.environ.get("CHAIN_SHOTS", TMP))
+    A, _ = _fs_begin(mac)
+    (A / "课件" / "img").mkdir(parents=True, exist_ok=True)
+    (A / "课件/index.html").write_text("<h1>示例课件</h1><img src='img/图一.png'>", encoding="utf-8")
+    (A / "课件/img/图一.png").write_bytes(_png(900, 700, (90, 140, 190)))
+    (A / "课件/不相干.pdf").write_bytes(b"%PDF")
+    (A / "小工具.html").write_text("<h1>单文件</h1>" + "x" * 700000, encoding="utf-8")
+    mac.R.resolve = lambda pid, rel, pack=False: (_bundle(mac.hub.fs[pid], rel) if pack else hfiles.real(mac.hub.fs[pid], rel))
+    _bundle = pack.bundle
+    st = lambda left, win=True: {"installed": True, "name": "AI 传送门", "channel": "微信", "events": [], "triage": [],      # noqa: E731
+                                 "status": {"online": True, "login_state": "ok", "credential_state": "ok", "window_open": win, "reply_quota_left": left}}
+    btn = "(document.querySelector('#toPortal') || {}).innerText || ''"
+    item = lambda rel, i: {"id": i, "kind": "html", "title": "示例网页成果", "path": rel, "files": [rel], "status": None, "source": "Claude", "created": "2026-01-02T03:04:05Z"}      # noqa: E731
+
+    def get(tag):
+        b.js("window.SAVED = null; document.querySelector('#main [data-orig]').click(); 1")
+        assert b.until("(document.querySelector('.upj.ok, .upj.bad') || {}).innerText", 40), f"{tag}：没下完"
+        info[tag + " 下载条"] = b.js("document.querySelector('.upj').innerText")
+        b.js("(document.querySelector('.dlj-save') || {click() {}}).click(); 1")
+        assert b.until("!!window.SAVED", 10), f"{tag}：没保存 {info}"
+        r = b.js("(async () => ({ n: SAVED.name, sha: [...new Uint8Array(await crypto.subtle.digest('SHA-256', await SAVED.arrayBuffer()))].map(x => x.toString(16).padStart(2, '0')).join('') }))()")
+        b.js("document.querySelectorAll('.upj .dlj-x').forEach(x => x.click()); 1")
+        return r
+    try:
+        mac.hub.portal = "fail"
+        login_page(b, mac)
+        b.js(SAVE)
+        mac.hub.item = item("课件/index.html", "i1")
+        b.js("location.hash = '#/i/p1/i1'; 1")
+        assert b.until("!!document.querySelector('#main [data-orig]')", 20), "网页成果没有取原件"
+        info["状态没取到时的按钮"] = b.js(btn)
+        mac.hub.portal = st(9)
+        assert b.until(f"({btn}) === '发到微信'", 20), "状态取到后按钮没补上：" + str(b.js(btn))
+        z = get("带素材")
+        f = pack.bundle(str(A), "课件/index.html")
+        info["zip"] = [z["n"], z["sha"] == hashlib.sha256(Path(f).read_bytes()).hexdigest(), sorted(zipfile.ZipFile(f).namelist())]
+        mac.hub.portal = "fail"
+        b.js("portalLoad(); 1")
+        time.sleep(1)
+        info["取过又断了"] = b.js(btn)
+        mac.hub.portal = st(1)
+        b.js("portalLoad(); 1")
+        assert b.until(f"({btn}).includes('续聊')", 10), "条数用完按钮没变"
+        info["条数用完"] = b.js(btn)
+        b.shot(shots / "page-quota-phone.png")
+        b.js("document.querySelector('#toPortal').click(); 1")
+        assert b.until(f"({btn}).includes('已排队')", 10), "点了没排队"
+        info["点了以后"] = [b.js(btn), b.js("document.querySelector('#toast').textContent"), mac.hub.sent]
+        b.shot(shots / "page-queued-phone.png")
+        mac.hub.portal = st(10)
+        assert b.until(f"({btn}) === '发到微信'", 25), "用户开口后没变回来"
+        mac.hub.portal = st(8, False)
+        b.js("portalLoad(); 1")
+        assert b.until(f"({btn}).includes('窗口已关')", 10), "窗口关了按钮没变"
+        info["窗口关了"] = b.js(btn)
+        info["横向溢出"] = b.js("document.documentElement.scrollWidth - innerWidth")
+        mac.hub.item = item("小工具.html", "i2")
+        b.js("location.hash = '#/i/p1/i2'; 1")
+        assert b.until("(document.querySelector('#main [data-orig]') || { dataset: {} }).dataset.orig?.includes('.html') && document.querySelector('#main').innerText.includes('小工具')", 20), "第二个成果没打开"
+        one = get("单文件")
+        info["单文件"] = [one["n"], one["sha"] == hashlib.sha256((A / "小工具.html").read_bytes()).hexdigest()]
+    finally:
+        mac.hub.fs, mac.R.resolve, mac.hub.item, mac.hub.portal = {}, None, None, {"installed": False}
+        b.close()
+    ok = (info["状态没取到时的按钮"] == "" and info["取过又断了"] == "发到微信" and info["zip"] == ["课件.zip", True, ["课件/img/图一.png", "课件/index.html"]]
+          and info["单文件"] == ["小工具.html", True] and info["点了以后"][2] == 1 and "自动发出" in info["点了以后"][1] and info["横向溢出"] <= 0)
+    return ok, info
+
+
 def downspeed(mac):
     """下载速度：照 2026-12-19 实测（Mac 上行 1 条约 0.4 MB/s，合起来约 1 MB/s，往返约 0.36 秒），和原来一块等一块比；同时问 Mac 要多久。单独跑。"""
     b, info = Browser(size=(1280, 800)), {}
@@ -1876,7 +1956,7 @@ def upui(mac):
     return ok and len(info["手机"]["项目页"][1]) == 6, info
 
 
-SCENARIOS = {"files": files, "download": download, "downspeed": downspeed, "upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
+SCENARIOS = {"page": page, "files": files, "download": download, "downspeed": downspeed, "upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
 
 
 def main():

@@ -14,6 +14,7 @@ import subprocess
 import time
 
 from . import config
+from . import pack
 
 STATUS = os.environ.get("HUB_PORTAL_STATUS") or os.path.expanduser(
     "~/Library/Application Support/WeChatIntake/status.json")
@@ -89,7 +90,7 @@ def snapshot():
     if not s:
         return {"installed": False}
     keep = ("name", "version", "online", "login_state", "credential_state", "window_open", "window_until", "reply_quota_left",
-            "outbox_pending", "downloads", "last_inbound_at", "last_outbound_at", "last_poll_ok_at", "current_batch")
+            "outbox_pending", "outbox_retrying", "downloads", "last_inbound_at", "last_outbound_at", "last_poll_ok_at", "current_batch")
     st = {k: s.get(k) for k in keep}
     events = []
     for e in reversed(_ledger(s)):
@@ -176,6 +177,17 @@ def _send_cmd(s):
     return cmd
 
 
+def held(s, need):
+    """这次发送会不会卡着等用户开口：window = 24 小时窗口关了；quota = 这一轮条数用完；part = 只够发一部分；"" = 马上发。
+    传送门留 1 条配额给「还没发完」的提示，所以能用的是剩余数减 1。"""
+    if not s.get("window_open"):
+        return "window"
+    left = s.get("reply_quota_left")
+    if left is None or left - 1 >= need:
+        return ""
+    return "part" if left - 1 >= min(need, 2) else "quota"
+
+
 def send(paths=(), text="", note="", project="", agent="中台"):
     """投一张发送单。只在用户亲手点发送时调用。"""
     s = status()
@@ -196,12 +208,18 @@ def send(paths=(), text="", note="", project="", agent="中台"):
     r = subprocess.run(args, capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout or "投递失败").strip()[:300])
-    return {"ok": True, "msg": (r.stdout or "").strip()[:300], "window_open": bool(s.get("window_open"))}
+    return {"ok": True, "msg": (r.stdout or "").strip()[:300], "window_open": bool(s.get("window_open")),
+            "held": held(s, len(paths) + 1 if paths else 1)}
 
 
 def item_paths(root, it):
-    """成果 → 要发的文件：单文件、图集里的图、文件夹里的文件（最多 MAX_FILES 个，不出项目根）。"""
+    """成果 → 要发的文件：单文件、图集里的图、文件夹里的文件（最多 MAX_FILES 个，不出项目根）；
+    网页要用到旁边素材的，连同素材发一个 zip。"""
     root = os.path.realpath(root)
+    if it.get("kind") == "html" and it.get("files"):
+        f = pack.bundle(root, it["files"][0])
+        if f:
+            return [f]
     rels = list(it.get("files") or [])
     if it.get("kind") == "folder" and it.get("path"):
         d = os.path.realpath(os.path.join(root, it["path"]))

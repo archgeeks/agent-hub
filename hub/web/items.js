@@ -25,7 +25,7 @@ const REMOTE = !!window.HUB_REMOTE;
    要交互：成果页「发到AI传送门」，在微信里打开（微信浏览器和中台隔开）。 */
 const hsUrl = (pid, rel, m) => `/api/htmlshot/${enc(pid)}?rel=${enc(rel)}&m=${m}`;
 const remoteHtml = (pid, rel) => `<div class="panel hshot" data-pid="${esc(pid)}" data-rel="${esc(rel)}">
-  <div class="row"><span class="sub">Mac 渲染的整页截图，网页里的交互用不了（要交互就发到微信里打开）；第一次截要几秒。</span><span class="spacer"></span>
+  <div class="row"><span class="sub">Mac 渲染的整页截图，网页里的交互用不了（要交互就取原件，或发到微信里打开）；第一次截要几秒。</span><span class="spacer"></span>
   <button class="btn primary" data-hs="desktop">电脑宽度</button><button class="btn" data-hs="phone">手机宽度</button></div>
   <img class="hs-img" alt="整页截图" src="${hsUrl(pid, rel, "desktop")}"><div class="sub hs-err" hidden>截图没成功，回 Mac 上打开看。</div></div>`;
 document.addEventListener("click", e => {
@@ -70,7 +70,8 @@ function picWire(root) {
   });
 }
 document.addEventListener("error", e => { if (e.target && e.target.dataset && e.target.dataset.gone) e.target.remove(); }, true);
-const origBtn = u => REMOTE ? `<button class="btn" data-orig="${esc(u + (u.includes("?") ? "&" : "?") + "orig=1")}">取原件</button>` : "";
+/* pack = 网页：它用到的图片、脚本、视频一起打成 zip（单文件网页就给那一个 html） */
+const origBtn = (u, pack) => REMOTE ? `<button class="btn" data-orig="${esc(u + (u.includes("?") ? "&" : "?") + "orig=1" + (pack ? "&pack=1" : ""))}"${pack ? ` title="网页带着图片、脚本等素材的，会一起打成 zip"` : ""}>取原件</button>` : "";
 /* 取原件（2026-12-07 改为分块续传）：页面自己经加密通道按 1MB 一块（Range）取，取完再交给浏览器保存。
    - 原来整份一次传：40MB 经烂网络传到一半连接一断就前功尽弃（用户反馈：总在 50% 左右失败）；
      整份一口气塞进中继还会把心跳堵在后面，反倒触发断线重连。
@@ -154,7 +155,7 @@ document.addEventListener("click", e => {
   const btn = e.target.closest("[data-orig]"); if (!btn) return;
   e.preventDefault();
   const u = btn.dataset.orig, m = /^\/f\/([^/]+)\/([^?]+)\?/.exec(u);
-  if (REMOTE && m && btn.tagName === "BUTTON") return hubGet({ pid: decodeURIComponent(m[1]), rel: m[2].split("/").map(decodeURIComponent).join("/") });      // 项目文件走新的下载（xfer.js）；发到设备的文件照旧
+  if (REMOTE && m && btn.tagName === "BUTTON") return hubGet({ pid: decodeURIComponent(m[1]), rel: m[2].split("/").map(decodeURIComponent).join("/"), pack: /[?&]pack=1(&|$)/.test(u) });      // 项目文件走新的下载（xfer.js）；发到设备的文件照旧
   if (DL.has(u)) return toast("已经在取了，看顶部的下载条");
   dlStart(u);
 });
@@ -373,7 +374,7 @@ function folderView(it, pid, iid) {
     anchorNow = short(e.rel); setAnchor();
     const bar = `<div class="row" style="margin-bottom:8px"><b class="fname">${esc(short(e.rel))}</b><span class="spacer"></span>
       ${["pdf", "html"].includes(e.kind) && !REMOTE ? `<a class="btn ghost" target="_blank" href="${u}">新窗口打开</a>` : ""}
-      ${REMOTE ? origBtn(u) : `<button class="btn" data-op="open">用本机程序打开</button><button class="btn ghost" data-op="reveal">在访达中显示</button>`}</div>`;
+      ${REMOTE ? origBtn(u, e.kind === "html") : `<button class="btn" data-op="open">用本机程序打开</button><button class="btn ghost" data-op="reveal">在访达中显示</button>`}</div>`;
     let body;
     switch (e.kind) {
       case "image": body = `<div class="vimg">${picBig(u, e.mtime && `${Math.floor(e.mtime)}-${e.size}`)}</div>`; break;
@@ -419,8 +420,7 @@ function notesHtml(notes) {
 async function viewItem(pid, iid) {
   const nav = VIEW.nav;
   await fileBase();
-  let late = null;
-  if (typeof portalLoad === "function" && !PT) { late = portalLoad(); if (!window.HUB_CACHE) await late; }      // 直接打开成果页时，传送门状态可能还没取到；远程不等它，到了再补按钮
+  if (typeof portalLoad === "function" && (!PT || PT.unknown)) { const p = portalLoad(); if (!window.HUB_CACHE) await p; }      // 直接打开成果页时，传送门状态可能还没取到；远程不等它，到了 portalItemSync 会补上按钮
   const r = await apiView(`/api/item/${enc(pid)}/${enc(iid)}`, false);
   if (nav !== VIEW.nav) return;
   const it = r.item;
@@ -429,10 +429,10 @@ async function viewItem(pid, iid) {
   const hasFile = (it.files || []).length;
   $("#main").innerHTML = `<div class="row"><a class="back" href="#/p/${enc(pid)}?tab=items" data-back>← 返回</a><a class="badge" href="#/p/${enc(pid)}">${esc(r.project.name)}</a><span class="badge">· ${typeLabel(it)}</span>${it.stage ? `<span class="badge">· ${esc(it.stage)}</span>` : ""}</div>
     <div class="row" style="margin-top:4px"><h1>${esc(it.title)}</h1>${statusTag(it.status)}<span class="spacer"></span>
-      ${REMOTE ? (hasFile && !["folder", "gallery", "html"].includes(it.kind) ? origBtn(furl(pid, it.files[0])) : "")
+      ${REMOTE ? (hasFile && !["folder", "gallery"].includes(it.kind) ? origBtn(furl(pid, it.files[0]), it.kind === "html") : "")
         : (hasFile ? (it.kind === "folder" ? `<button class="btn" id="openf">在访达中打开</button>` : `<button class="btn" id="openf">用本机程序打开</button><button class="btn ghost" id="revealf">在访达中显示</button>`) : "")}
       ${(it.kind === "html" || it.kind === "pdf") && !REMOTE ? `<a class="btn ghost" target="_blank" href="${furl(pid, it.files[0])}">新窗口打开</a>` : ""}
-      <span id="ptSlot">${hasFile && typeof portalItemBtn === "function" ? portalItemBtn() : ""}</span></div>
+      ${hasFile ? `<span id="ptSlot" data-pid="${esc(pid)}" data-iid="${esc(iid)}"></span>` : ""}</div>
     <div class="sub">${esc(it.path || "")}${it.source && it.source !== "自动发现" ? ` · ${esc(it.source)} 交付于 ${fmt(it.created)}` : ""}</div>
     ${it.note ? `<div class="panel note-from md">${md(it.note)}</div>` : ""}
     <section class="vwrap" style="margin-top:14px">${viewer(it, pid)}</section>
@@ -457,8 +457,7 @@ async function viewItem(pid, iid) {
   };
   $("#main").querySelectorAll(".sbtns .btn").forEach(b => b.onclick = () => post("/api/item/status", { status: b.dataset.s || null }, b.dataset.s ? "已标记：" + STATUS[b.dataset.s] : "已清除"));
   if ($("#openf")) $("#openf").onclick = () => api("/api/item/open", { pid, iid }).then(() => toast(it.kind === "folder" ? "已在访达中打开" : "已用本机程序打开")).catch(e => toast(e.message));
-  if (typeof portalItemWire === "function") portalItemWire(pid, iid);
-  if (late && hasFile && !$("#toPortal")) late.then(() => { if (nav === VIEW.nav && $("#ptSlot") && !$("#toPortal")) { $("#ptSlot").innerHTML = portalItemBtn(); portalItemWire(pid, iid); } });
+  if (typeof portalItemSync === "function") portalItemSync();
   if ($("#revealf")) $("#revealf").onclick = () => api("/api/item/reveal", { pid, iid }).catch(e => toast(e.message));
   $("#nsend").onclick = () => { const text = $("#ntext").value.trim(); if (!text) return toast("是空的"); post("/api/item/comment", { text, anchor: $("#anchor").value.trim() }, "已记下"); };
 }

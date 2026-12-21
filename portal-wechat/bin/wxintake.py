@@ -34,6 +34,7 @@ import collections
 import datetime as dt
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -110,6 +111,8 @@ SEND_MIN_INTERVAL = 1.0
 WAKE_MAX_CHARS = 2
 REPLY_QUOTA = int(os.environ.get("WXINTAKE_REPLY_QUOTA", "10"))  # 每张回复凭证最多回几条（实测约 10，超了 ret=-2）
 QUOTA_ERR = -2
+# 断网时出件不判失败：留在出件箱隔一会儿再传（2026-12-21，断网 3 分钟就把 3 次机会用完）。间隔翻倍到 30 分钟，12 轮约 3 小时后才放弃
+RETRY_FIRST_SEC, RETRY_MAX_SEC, RETRY_ROUNDS = 15, 1800, 12
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 UPLOAD_IMAGE, UPLOAD_FILE = 1, 3
 
@@ -238,6 +241,18 @@ def kc_delete(account: str, service: str = KEYCHAIN_SERVICE) -> bool:
 
 class HostRefused(Exception):
     pass
+
+
+class NetDown(Exception):
+    """网络不通或中途断开：过一会儿再试有用。"""
+
+
+def is_net(e: Exception) -> bool:
+    """网络问题（值得等一等再试），还是对方明确拒绝（再试没用）。"""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    return isinstance(e, (NetDown, urllib.error.URLError, ConnectionError, TimeoutError,
+                          http.client.HTTPException))
 
 
 def check_url(url: str) -> None:
@@ -1005,7 +1020,7 @@ def upload_media(api: str, token: str, cdn_base: str, to_user: str, path: str,
             except Exception as e:  # noqa: BLE001
                 last = e
             time.sleep(2 * (attempt + 1))
-        raise RuntimeError(f"CDN 上传失败：{type(last).__name__}: {last}")
+        raise (NetDown if is_net(last) else RuntimeError)(f"CDN 上传失败：{type(last).__name__}: {last}")
     finally:
         try:
             os.unlink(enc_path)
@@ -1032,6 +1047,20 @@ BIG_JOB = 10 * 1024 * 1024
 def job_bytes(jdir: str) -> int:
     j = read_json(os.path.join(jdir, "job.json"), None) or {}
     return sum(f.get("size", 0) for f in j.get("files", []))
+
+
+def retry_waiting(jdir: str, ctx_at: float = 0) -> bool:
+    """这张发送单因为断网在等下一次重试吗？用户刚开口过（新凭证）就不等了，马上试。"""
+    r = (read_json(os.path.join(jdir, "job.json"), None) or {}).get("retry") or {}
+    return time.time() < r.get("next", 0) and ctx_at <= r.get("at", 0)
+
+
+def outbox_retrying() -> int:
+    try:
+        return len([n for n in os.listdir(OUTBOX_DIR) if not n.startswith(".")
+                    and (read_json(os.path.join(OUTBOX_DIR, n, "job.json"), None) or {}).get("retry")])
+    except FileNotFoundError:
+        return 0
 
 
 def outbox_count() -> int:
@@ -1200,6 +1229,7 @@ class Daemon:
                 "window_until": iso(dt.datetime.fromtimestamp(ca + WINDOW_SEC).astimezone())
                 if ca else None,
                 "outbox_pending": outbox_count(),
+                "outbox_retrying": outbox_retrying(),      # 其中因为断网在等重试的
                 "downloads": self.download_status(),
                 "reply_quota_left": self.quota_left() if self.ctx_token else 0,
                 "current_batch": {"dir": cur.get("dir"), "label": cur.get("label")} if cur else None,
@@ -1261,7 +1291,8 @@ class Daemon:
                     self.st["ctx_used"] = REPLY_QUOTA
                     why = "quota"
             except Exception as e:  # noqa: BLE001
-                ok, why = False, f"{type(e).__name__}"
+                # 读超时可能已经送到了，不算「没发出去」，免得重发刷屏
+                ok, why = False, "net" if is_net(e) and not isinstance(e, TimeoutError) else type(e).__name__
             finally:
                 self.last_send_t = time.time()
         if not ok:
@@ -1298,6 +1329,8 @@ class Daemon:
             for j in jobs:
                 if self.stop.is_set() or not self.can_ship():
                     break
+                if retry_waiting(os.path.join(OUTBOX_DIR, j), self.st.get("ctx_at", 0)):
+                    continue
                 self.process_job(os.path.join(OUTBOX_DIR, j))
             if jobs and self.window_open() and self.quota_left() == 1 and not self.quota_noticed:
                 self.quota_noticed = True
@@ -1325,13 +1358,28 @@ class Daemon:
             head += f"\n{names}"
 
         def ship(item) -> bool | None:
-            """True 发出；None 配额用完（留在出件箱）；False 真失败。"""
+            """True 发出；None 配额用完（留在出件箱）；False 真失败；断网抛 NetDown。"""
             if not self.can_ship():
                 return None
             ok, why = self.send_item(item)
             if ok:
                 return True
+            if why == "net":
+                raise NetDown("发消息时网络断了")
             return None if why == "quota" else False
+
+        def later(why: str) -> bool:
+            """断网：记下什么时候再试，发送单留在出件箱。试满轮数返回 False。"""
+            n = (job.get("retry") or {}).get("n", 0) + 1
+            if n >= RETRY_ROUNDS:
+                return False
+            t = time.time()
+            job["retry"] = {"n": n, "at": t, "next": t + min(RETRY_MAX_SEC, RETRY_FIRST_SEC * 2 ** (n - 1)),
+                            "error": why[:200]}
+            save()
+            log("WARN", f"outbox job {job['id']} network down, retry {n}")
+            self.write_status()
+            return True
 
         steps = []
         if job.get("text"):
@@ -1341,11 +1389,19 @@ class Daemon:
         for key, item in steps:
             if prog[key]:
                 continue
-            r = ship(item)
+            try:
+                r = ship(item)
+            except NetDown as e:
+                if later(str(e)):
+                    return
+                r = False
             if r is None:
                 save()
                 return
-            prog[key] = True  # 文字失败也不重发，免得刷屏
+            prog[key] = True  # 文字被拒也不重发，免得刷屏
+            if not r:
+                prog.setdefault("errors", {})[key] = "没发出去"
+            job.pop("retry", None)
             save()
         for f in job["files"]:
             st = prog["files"].get(f["stored"])
@@ -1366,16 +1422,25 @@ class Daemon:
                     return
                 if r:
                     prog["files"][f["stored"]] = "sent"
+                    job.pop("retry", None)
                 else:
                     err = "发送被拒"
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {e}"[:200]
+                if is_net(e):
+                    if later(err):
+                        return
+                    err, prog["tries"][f["stored"]] = "网络一直不通，没传上去", 3
             if err:
                 n = prog["tries"][f["stored"]] = prog["tries"].get(f["stored"], 0) + 1
                 prog.setdefault("errors", {})[f["stored"]] = err
                 if n >= 3:
                     prog["files"][f["stored"]] = "failed"
-                    ship({"type": ITEM_TEXT, "text_item": {"text": f"⚠ {f['name']} 发送失败：{err[:80]}"}})
+                    job.pop("retry", None)
+                    try:
+                        ship({"type": ITEM_TEXT, "text_item": {"text": f"⚠ {f['name']} 发送失败：{err[:80]}"}})
+                    except NetDown:
+                        pass
                 save()
                 if n < 3:
                     return  # 下一轮再试
@@ -1384,7 +1449,7 @@ class Daemon:
                     "status": prog["files"].get(f["stored"], "sent"),
                     **({"error": prog.get("errors", {}).get(f["stored"])}
                        if prog["files"].get(f["stored"]) == "failed" else {})} for f in job["files"]]
-        ok_all = all(r["status"] == "sent" for r in results)
+        ok_all = all(r["status"] == "sent" for r in results) and "text" not in prog.get("errors", {})
         ledger_append({"dir": "out", "job": job["id"], "agent": job.get("agent"),
                        "project": job.get("project"), "note": job.get("note"),
                        "files": results, "status": "sent" if ok_all else "partial_or_failed"})
