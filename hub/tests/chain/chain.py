@@ -1911,6 +1911,117 @@ def downspeed(mac):
     return all(r["现在 MB/s"] >= 0.75 and r["现在 MB/s"] > 1.8 * r["原来 MB/s"] and r["现在问一次 p50/p90"][1] < 3000 for r in info.values()), info
 
 
+TOP = "(() => { const x = %s, r = x.getBoundingClientRect(), e = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return !!e && x.contains(e) && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()"
+
+
+def dock(mac):
+    """传输悬浮圈：默认只有小圆圈；鼠标、手指拖得动，松手不误点开；位置刷新后还在、转屏不出界；收起不停下载；「取消」才停；手机取完点「保存」。"""
+    info, ok = {}, True
+    A, _ = _fs_begin(mac)
+    data = os.urandom(16 * 1024 * 1024 + 77)
+    (A / "大文件.zip").write_bytes(data)
+    (A / "另一个.zip").write_bytes(data[::-1])
+    want, shots = hashlib.sha256(data).hexdigest(), Path(os.environ.get("CHAIN_SHOTS", TMP))
+    ring, got = "document.querySelector('.dlq-o')", "(window.J || {}).got || 0"
+    try:
+        for tag, size in (("电脑", (1280, 800)), ("手机", (390, 844))):
+            b, r, phone = Browser(profile="dock-" + tag, size=size), {}, size[0] < 500
+            mid = lambda q: b.js(f"(() => {{ const x = document.querySelector('{q}').getBoundingClientRect(); return [x.x + x.width / 2, x.y + x.height / 2]; }})()")      # noqa: E731,B023
+
+            def ev(kind, x, y):
+                if phone:                                                                             # noqa: B023
+                    b.cdp.call("Input.dispatchTouchEvent", {"type": {"down": "touchStart", "move": "touchMove", "up": "touchEnd"}[kind], "touchPoints": [] if kind == "up" else [{"x": x, "y": y}]})      # noqa: B023
+                else:
+                    b.cdp.call("Input.dispatchMouseEvent", {"type": {"down": "mousePressed", "move": "mouseMoved", "up": "mouseReleased"}[kind], "x": x, "y": y, "button": "left", "buttons": 0 if kind == "up" else 1, "clickCount": 1})      # noqa: B023
+
+            def drag(q, x, y):
+                a = mid(q)                                                                            # noqa: B023
+                ev("down", *a)
+                for i in range(1, 9):
+                    ev("move", a[0] + (x - a[0]) * i / 8, a[1] + (y - a[1]) * i / 8)
+                ev("up", x, y)
+                time.sleep(0.3)
+
+            def tap(q):
+                x = mid(q)                                                                            # noqa: B023
+                ev("down", *x)
+                ev("up", *x)
+                time.sleep(0.3)
+            is_open = "document.querySelector('.dlq').classList.contains('open')"
+            try:
+                if phone:
+                    b.cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+                login_page(b, mac)
+                b.js(MKFILE), b.js(SAVE), b.js(GETF)
+                b.js("window.confirm = () => (window.ASKED = 1, true); 1")
+                ctl("rate?kbps=0&upall=12000", P_MCTL)
+                b.js("getF('大文件.zip')")
+                assert b.until(f"({got}) > 1e6 && /^[1-9]\\d*%/.test({ring}.innerText)", 40), "圆圈里没有百分比：" + str(b.js(f"({ring}||{{}}).innerText"))
+                time.sleep(0.4)
+                r["默认只有圆圈"] = not b.js(is_open) and b.js("document.querySelector('.dlq').offsetWidth") == 48 and b.js(TOP % ring)
+                b.shot(shots / f"dock-ring-{size[0]}.png")
+                drag(".dlq-o", 120, 300)
+                r["拖到哪在哪"] = all(abs(p - q) < 3 for p, q in zip(mid(".dlq-o"), (120, 300)))
+                r["拖完没点开"] = not b.js(is_open)
+                drag(".dlq-o", size[0] + 300, -200)
+                r["拖不出屏幕"] = b.js(TOP % ring)
+                drag(".dlq-o", size[0] * 0.7, size[1] * 0.75)
+                at = mid(".dlq-o")
+                tap(".dlq-o")
+                r["点开"] = b.js(is_open) and b.js(TOP % "document.querySelector('.dlq-p')")
+                b.shot(shots / f"dock-open-{size[0]}.png")
+                n = b.js(got)
+                tap(".dlq-f")
+                assert b.until(f"({got}) > {n}", 20), "收起后不动了"
+                r["收起不停"] = not b.js(is_open) and not b.js("!!window.ASKED") and all(abs(p - q) < 2 for p, q in zip(mid(".dlq-o"), at))
+                b.js("window.J2 = hubGet({ pid: 'p1', rel: '另一个.zip' }); J2.done.catch(() => 0); 1")
+                r["两个文件的角标"] = b.until("(document.querySelector('.dlq-o > i:not([hidden])') || {}).textContent === '2'", 5)
+                b.js("document.querySelectorAll('.dlj-x')[1].click(); 1")
+                r["取消只停那一个"] = b.until("J2.over && !J.over && document.querySelectorAll('.dlj').length === 1", 5) and b.js("window.ASKED === 1")
+                w, h = size[::-1]
+                b.cdp.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 2, "mobile": phone})
+                time.sleep(0.4)
+                r["转屏不出界"] = b.js(TOP % ring)
+                b.cdp.call("Emulation.setDeviceMetricsOverride", {"width": size[0], "height": size[1], "deviceScaleFactor": 2, "mobile": phone})
+                ctl("rate?kbps=0", P_MCTL)
+                assert b.until("!!window.R || !!window.E", 60), "没下完"
+                r["内容一致"] = (b.js("window.R") or {}).get("sha") == want
+                if phone:
+                    assert b.until(f"{ring}.innerText === '保存'", 5), "没变成「保存」"
+                    time.sleep(0.4)
+                    b.shot(shots / f"dock-save-{size[0]}.png")
+                    b.js("window.SAVED = null; window.origSave = async f => { window.SAVED = f; return false; }; 1")
+                    tap(".dlq-o")
+                    r["没存成就展开"] = b.js("!!window.SAVED") and b.js(is_open)
+                    tap(".dlq-f")
+                    r["没存的不清"] = b.js(f"{ring}.innerText === '保存'")
+                    b.js(SAVE), b.js("window.SAVED = null; 1")
+                    tap(".dlq-o")
+                    r["点一下就存"] = b.js("!!window.SAVED") and not b.js(is_open)
+                else:
+                    r["自动保存"] = b.js("!!window.SAVED")
+                r["存好显示对勾"] = b.until(f"({ring} || {{}}).innerText === '✓'", 3)
+                r["自己消失"] = b.until("!document.querySelector('.dlq')", 11)
+                login = "document.querySelector('#rstat')"
+                b.cdp.call("Page.reload", {})
+                assert b.until(f"!!{login} && ({ONLINE}).includes('在线')", 40), "刷新后没连上"
+                b.js(MKFILE), b.js(SAVE), b.js(GETF)
+                b.js("getF('没有这个.zip')")
+                assert b.until(f"({ring} || {{}}).innerText === '!'", 20), "失败没标出来"
+                time.sleep(0.4)
+                r["刷新后还在原处"] = all(abs(p - q) < 2 for p, q in zip(mid(".dlq-o"), at))
+                tap(".dlq-o"), tap(".dlq-f")
+                r["失败的看过就清"] = b.until("!document.querySelector('.dlq')", 3)
+            finally:
+                info[tag] = r
+                b.close()
+            ok = ok and all(v is True for v in r.values())
+    finally:
+        ctl("rate?kbps=0", P_MCTL)
+        mac.hub.fs, mac.R.resolve = {}, None
+    return ok, info
+
+
 def upui(mac):
     """上传的入口：网页终端里拖进一大一小、项目页「上传文件」；电脑和手机尺寸；传完写进输入框；进度条在最上层、✕ 点得到、收得掉。"""
     info, ok = {}, True
@@ -1928,6 +2039,8 @@ def upui(mac):
                 assert b.until("!!document.querySelector('#ttxt')", 10), "终端没打开"
                 b.js(drop_ % (tag + "大", 40 + size[0], tag + "小", 41 + size[0]))
                 assert b.until("/%.*MB\\/s/.test((document.querySelector('.upj .dlj-s') || {}).innerText || '')", 20), "没看到速度"
+                ring = b.js(TOP % "document.querySelector('.dlq-o')")          # 平时是小圆圈，点开才有明细
+                b.js("document.querySelector('.dlq-o').click(); 1")
                 top = b.js("(() => { const x = document.querySelector('.upj .dlj-x').getBoundingClientRect(), e = document.elementFromPoint(x.x + x.width / 2, x.y + x.height / 2); return !!e && !!e.closest('.upj') && x.right <= innerWidth; })()")
                 chips = b.js("[...document.querySelectorAll('.upl-chip .upl-s')].map(x => x.innerText)")
                 b.shot(shots / f"up-term-{size[0]}.png")
@@ -1935,6 +2048,7 @@ def upui(mac):
                 said = b.js("document.querySelector('#ttxt').value")
                 b.js("document.querySelector('.upj .dlj-x').click(); 1")
                 gone = b.js("!document.querySelector('.dlq')")
+                top = top and ring
                 info[tag] = {"在最上层": top, "小条": chips, "输入框": said, "收得掉": gone}
                 ok = ok and top and gone and f"{tag}大.zip、{tag}小.png" in said and str(root) in said
                 # 项目页的「上传文件」：拦下选文件的框，直接给它文件
@@ -1956,7 +2070,7 @@ def upui(mac):
     return ok and len(info["手机"]["项目页"][1]) == 6, info
 
 
-SCENARIOS = {"page": page, "files": files, "download": download, "downspeed": downspeed, "upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
+SCENARIOS = {"page": page, "files": files, "download": download, "downspeed": downspeed, "dock": dock, "upui": upui, "bigup": bigup, "upspeed": upspeed, "drop": drop, "s12": s12, "s12old": lambda mac: s12(mac, None), "s12m": s12m, "web": web, "text": text, "boot": boot, "cache": cache, "link": link, "resume": resume, "push": push, "bulk": bulk, "pics": pics, "update": update}
 
 
 def main():

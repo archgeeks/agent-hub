@@ -451,7 +451,7 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .tbox .tolatest { position: absolute; right: 12px; bottom: 12px; float: none; }
 
 /* ---------- 网页终端（term.js，本机和远程共用） ----------
-   层级：终端 40 < 「回到终端」悬浮条 45 < 下载条 46 < 全屏看图 50 < 弹窗 55 < 上传进度 56 < 提示 70 < 远程登录门 90。
+   层级：终端 40 < 「回到终端」悬浮条 45 < 传输悬浮圈 46 < 全屏看图 50 < 弹窗 55 < 上传进度 56 < 提示 70 < 远程登录门 90。
    弹窗、提示比终端低就会被压在下面看不见（2026-12-07 用户：终端里点「关闭会话」没反应，返回首页才看到一叠确认框）。 */
 .tv { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; background: var(--bg); height: 100dvh; }
 .tbar { display: flex; align-items: center; gap: 10px; min-height: 50px; padding: calc(env(safe-area-inset-top) + 6px) 12px 6px;
@@ -652,21 +652,42 @@ body.side-off .side { width: 0; padding-left: 0; padding-right: 0; opacity: 0; b
 .tmenu .tm-danger b { color: #d6452b; }
 @media (max-width: 520px) { #tfit, #touts, #tquit { display: none; } #tmore { display: inline-flex; } }
 
-/* ---------- 取原件下载条（items.js，分块续传，2026-12-07） ---------- */
-.dlq { position: fixed; top: calc(env(safe-area-inset-top) + 60px); left: 50%; transform: translateX(-50%); z-index: 46;
-  width: min(460px, calc(100vw - 20px)); display: flex; flex-direction: column; gap: 8px; max-height: 46dvh; overflow-y: auto; overscroll-behavior: contain; border-radius: 12px; }   /* 好几个文件时在里面滚，不盖住整页 */
-.dlj { flex: none; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px 9px; box-shadow: 0 8px 28px rgba(0,0,0,.2); }
+/* ---------- 传输悬浮圈（items.js 的 dlBox；取原件、下载、大文件上传共用，2026-12-23） ----------
+   --x --y 是 0–1 的比例：整块永远在屏幕里，和自己多大、屏幕多大无关 */
+.dlq { --m: 10px; --t: calc(env(safe-area-inset-top) + var(--m)); --b: calc(env(safe-area-inset-bottom) + var(--m)); position: fixed; z-index: 46;
+  left: calc(var(--m) + (100% - 2 * var(--m)) * var(--x)); top: calc(var(--t) + (100% - var(--t) - var(--b)) * var(--y));
+  transform: translate(calc(-100% * var(--x)), calc(-100% * var(--y))); width: max-content; }
+.dlq-o { position: relative; display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 6px 20px rgba(0,0,0,.22); animation: dlq-in .25s ease-out; }
+.dlq-o, .dlq-h { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: grab; }
+.dlq.drag .dlq-o, .dlq.drag .dlq-h { cursor: grabbing; }
+.dlq-o svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); fill: none; stroke: var(--line); stroke-width: 4; pointer-events: none; }
+.dlq-o .v { stroke: var(--accent); transition: stroke-dasharray .3s; }
+.dlq-o span { position: relative; font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.dlq-o > i { position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--muted); color: var(--panel); font-weight: 600; font-style: normal; font-size: 11px; line-height: 18px; text-align: center; }
+.dlq-o > i[hidden] { display: none; } .dlq-o > i.g { background: var(--st-work); } .dlq-o > i.r { background: #d6452b; }
+.dlq-o.wait .v { stroke: #b5651d; animation: dl-pulse 1.2s ease-in-out infinite; } .dlq-o.wait span { color: #b5651d; }
+.dlq-o.ok .v { stroke: var(--st-work); } .dlq-o.ok span { color: var(--st-work); font-size: 18px; } .dlq-o.bad .v { stroke: #d6452b; } .dlq-o.bad span { color: #d6452b; font-size: 18px; }
+.dlq-o.save { width: auto; padding: 0 20px; border-radius: 24px; background: var(--st-work); color: #fff; box-shadow: 0 6px 20px rgba(0,0,0,.25); } .dlq-o.save svg { display: none; } .dlq-o.save span { font-size: 15px; }
+[data-theme=dark] .dlq-o.save { color: #10231a; }
+.dlq-p { display: none; width: min(420px, calc(100vw - 20px)); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.2); overflow: hidden; }
+.dlq.open .dlq-o { display: none; } .dlq.open .dlq-p { display: block; }
+.dlq-h { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px; border-bottom: 1px solid var(--line); font-size: 13px; } .dlq-h b { flex: 1; font-weight: 600; }
+.dlq-f { border: 0; background: var(--bg); border-radius: 8px; padding: 6px 14px; font-size: 13px; }
+.dlq-l { max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; }
+@keyframes dlq-in { from { transform: scale(.4); opacity: 0; } }
+.dlj { padding: 10px 12px; } .dlj + .dlj { border-top: 1px solid var(--line); }
 .dlj-h { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 .dlj-h b { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .dlj-s { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; max-width: 62%; text-align: right; display: inline-flex; align-items: center; gap: 8px; }
-.dlj-x { flex: none; border: 0; background: none; color: var(--muted); font-size: 14px; padding: 0 2px; }
+.dlj-x { flex: none; border: 0; background: none; color: var(--muted); font-size: 13px; padding: 4px 2px 4px 8px; }
 .dlj-x:hover { color: var(--accent); }
 .dlj-p { height: 4px; border-radius: 2px; background: var(--bg); margin-top: 8px; overflow: hidden; }
 .dlj-p i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 .dlj.retry .dlj-s { color: #b5651d; } .dlj.retry .dlj-p i { background: #b5651d; animation: dl-pulse 1.2s ease-in-out infinite; }
 .dlj.ok .dlj-p i { background: var(--st-work); } .dlj.bad .dlj-s { color: #d6452b; }
 .dlj-save { padding: 3px 14px; font-size: 13px; }
-/* 大文件直传（xfer.js）：和取原件共用一条，状态字多，名字在上、状态在下 */
+/* 大文件直传（xfer.js）：和取原件共用，状态字多，名字在上、状态在下 */
 .upj .dlj-h { flex-wrap: wrap; row-gap: 2px; } .upj .dlj-h b { flex: 1 1 70%; } .upj .dlj-s { order: 3; flex: 1 0 100%; max-width: none; text-align: left; }
 .upj-to { margin-top: 6px; font-size: 12px; color: var(--muted); word-break: break-all; user-select: text; }
 @keyframes dl-pulse { 50% { opacity: .45; } }

@@ -75,8 +75,8 @@ const origBtn = (u, pack) => REMOTE ? `<button class="btn" data-orig="${esc(u + 
 /* 取原件（2026-12-07 改为分块续传）：页面自己经加密通道按 1MB 一块（Range）取，取完再交给浏览器保存。
    - 原来整份一次传：40MB 经烂网络传到一半连接一断就前功尽弃（用户反馈：总在 50% 左右失败）；
      整份一口气塞进中继还会把心跳堵在后面，反倒触发断线重连。
-   - 现在：一块失败只重取这一块，等连上了接着取；不设总时限、不放弃，直到取完或你点 ✕。
-   - 进度在顶部的下载条里（离开这一页也接着取）；电脑取完直接下载，手机点「保存」弹分享面板（存储到文件）。
+   - 现在：一块失败只重取这一块，等连上了接着取；不设总时限、不放弃，直到取完或你点「取消」。
+   - 进度在悬浮圆圈里（见下面 dlBox；离开这一页也接着取）；电脑取完直接下载，手机点「保存」弹分享面板（存储到文件）。
    - 原来的 <a download> 在 Windows Chrome 上不经 Service Worker、下到中继的 404（2026-12-06）。 */
 const DL = new Map();                        // 地址 → 正在取 / 取完待保存的任务
 const DL_CHUNK = 1 << 20;
@@ -99,21 +99,91 @@ async function origSave(f) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
   return true;
 }
+/* 传输悬浮圈（2026-12-23 用户嫌顶部的进度条挡内容，手机上更挡；✕ 又是取消，关不掉）：
+   - 平时只是一个小圆圈（总进度），按住可拖到任意位置，位置记在这台设备上；点开看每个文件，「收起」不影响传输，「取消」才停。
+   - 位置按比例存（0 = 最左 / 最上，1 = 最右 / 最下），由样式换算：转屏、改窗口大小、展开收起都不会跑出屏幕。
+   - 手机取完要点一下才能存（分享面板要「手指刚点过」）：圆圈变成「保存」，点它直接存。
+   - 收起时清掉已经结束的；下载已存好的，圆圈停 8 秒自己消失。每行挂 row.dl = { got, size }，圆圈盯着行的变化自己重画。 */
+const DOCK_KEY = "hub.dock";
 function dlBox() {
-  let q = document.querySelector(".dlq");
-  if (!q) { q = document.createElement("div"); q.className = "dlq"; document.body.appendChild(q); }
-  return q;
+  const old = document.querySelector(".dlq-l"); if (old) return old;
+  let pos = { x: 1, y: .6 }, t = 0, moved = false;
+  try { const p = JSON.parse(localStorage.getItem(DOCK_KEY)); if (p && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) pos = p; else toast("进度在小圆圈里：点开看详情，按住可以拖走", 4000); } catch { /* 存不了就用默认位置 */ }
+  const q = document.createElement("div"); q.className = "dlq";
+  q.innerHTML = `<button class="dlq-o"><svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="20"/><circle class="v" cx="24" cy="24" r="20" pathLength="100"/></svg><span></span><i hidden></i></button>
+    <div class="dlq-p"><div class="dlq-h"><b></b><button class="dlq-f">收起</button></div><div class="dlq-l"></div></div>`;
+  const o = q.querySelector(".dlq-o"), head = q.querySelector(".dlq-h"), list = q.querySelector(".dlq-l");
+  const rows = () => [...list.children], has = (r, c) => r.classList.contains(c), over = r => has(r, "ok") || has(r, "bad");
+  const unsaved = r => has(r, "ok") && !!r.querySelector(".dlj-save") && !has(r, "saved");
+  const place = () => { q.style.setProperty("--x", pos.x); q.style.setProperty("--y", pos.y); };
+  const keep = () => { try { localStorage.setItem(DOCK_KEY, JSON.stringify(pos)); } catch { /* 下次用默认位置 */ } };
+  const sweep = () => rows().forEach(r => { if (over(r) && !unsaved(r)) r.querySelector(".dlj-x").click(); });
+  const fold = () => { q.classList.remove("open"); sweep(); };
+  q.open = () => { q.classList.add("open"); paint(); };
+  function paint() {
+    const all = rows(); if (!all.length) { ob.disconnect(); clearTimeout(t); q.remove(); return; }
+    const run = all.filter(r => !over(r)), save = all.filter(unsaved), bad = all.some(r => has(r, "bad"));
+    let got = 0, size = 0; for (const r of run) if (r.dl) { got += r.dl.got; size += r.dl.size; }
+    const p = size ? Math.min(99, Math.floor(got * 100 / size)) : 0, wait = run.some(r => has(r, "retry"));
+    const s = run.length ? (wait ? "wait" : "run") : save.length ? "save" : bad ? "bad" : "ok";
+    o.className = "dlq-o " + s;
+    o.querySelector(".v").style.strokeDasharray = `${run.length ? p : 100} 100`;
+    o.querySelector("span").textContent = { save: "保存", bad: "!", ok: "✓" }[s] || p + "%";
+    const n = o.querySelector("i"); n.hidden = all.length < 2; n.textContent = all.length; n.className = run.length && save.length ? "g" : run.length && bad ? "r" : "";
+    head.querySelector("b").textContent = run.length ? `正在传 ${run.length} 个文件` : save.length ? "取到了，点「保存」" : bad ? "有文件没传成" : "传完了";
+    o.title = (s === "save" ? "取到了，点一下保存" : (wait ? "网络断了，连上后接着传" : head.textContent.replace("收起", "")) + "，点开看详情") + "；按住可拖动"; o.setAttribute("aria-label", o.title);
+    clearTimeout(t); t = 0;
+    if (!q.classList.contains("open") && all.every(r => has(r, "ok") && !unsaved(r) && r.dl && r.dl.down)) t = setTimeout(sweep, 8000);
+  }
+  /* 拖动：量出比例 0 和 1 时各在哪，手指走多远就换算成比例 */
+  const drag = el => {
+    let a = null;
+    el.addEventListener("pointerdown", e => { moved = false; if (e.button || !e.isPrimary || e.target.closest(".dlq-f")) return; a = { id: e.pointerId, x: e.clientX, y: e.clientY }; el.setPointerCapture(a.id); });      // 按下就捕获：甩得快，第一下移动已经在圆圈外面了
+    el.addEventListener("pointermove", e => {
+      if (!a || e.pointerId !== a.id) return;
+      const dx = e.clientX - a.x, dy = e.clientY - a.y;
+      if (!a.r) {
+        if (Math.hypot(dx, dy) < 6) return;                 // 手抖不算拖
+        const at = q.getBoundingClientRect(), was = pos;
+        pos = { x: 0, y: 0 }; place(); const r0 = q.getBoundingClientRect(); pos = { x: 1, y: 1 }; place(); const r1 = q.getBoundingClientRect(); pos = was; place();
+        a.r = [at, r0, r1]; moved = true; q.classList.add("drag");
+      }
+      const [at, r0, r1] = a.r, f = (v, lo, hi) => hi - lo < 1 ? 0 : Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+      pos = { x: f(at.left + dx, r0.left, r1.left), y: f(at.top + dy, r0.top, r1.top) }; place();
+    });
+    const end = () => { if (a && a.r) { keep(); q.classList.remove("drag"); } a = null; };
+    el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end); el.addEventListener("lostpointercapture", e => { if (e.target === el) end(); });      // 触摸先被里面的字捕获，转给圆圈时它会冒泡上来一次，不算
+  };
+  drag(o); drag(head);
+  o.onclick = e => {
+    if (moved && e.detail) { moved = false; return; }        // 拖完松手带出来的那一下点击；键盘按的（detail 为 0）照常
+    keep();
+    const all = rows(); if (all.length === 1 && unsaved(all[0])) all[0].querySelector(".dlj-save").click(); else q.open();
+  };
+  q.querySelector(".dlq-f").onclick = fold;
+  const ob = new MutationObserver(paint); ob.observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+  place(); document.body.appendChild(q);
+  return list;
+}
+const dlOpen = () => { const q = document.querySelector(".dlq"); if (q) q.open(); };
+/* 手机取完的「保存」：存好了这一行就算完；没存成（分享面板点了取消）就展开，让你再点或不要了 */
+function dlSaveBtn(row, st, file, text) {
+  st.innerHTML = `<span>${esc(text)}</span><button class="btn primary dlj-save">保存</button>`;
+  st.querySelector(".dlj-save").onclick = async () => {
+    if (!await origSave(file)) return dlOpen();
+    row.classList.add("saved"); if (!(DL_IOS && DL_STANDALONE)) toast("已保存到下载");
+  };
 }
 function dlStart(url) {
   const name = decodeURIComponent(new URL(url, location.href).pathname.split("/").pop() || "file");
   const job = { url, name, got: 0, total: 0, parts: [], stop: false, file: null };
   DL.set(url, job);
   const row = document.createElement("div"); row.className = "dlj";
-  row.innerHTML = `<div class="dlj-h"><b title="${esc(name)}">${esc(name)}</b><span class="dlj-s">准备取原件…</span><button class="dlj-x" title="取消">✕</button></div><div class="dlj-p"><i></i></div>`;
-  dlBox().appendChild(row);
+  row.innerHTML = `<div class="dlj-h"><b title="${esc(name)}">${esc(name)}</b><span class="dlj-s">准备取原件…</span><button class="dlj-x">取消</button></div><div class="dlj-p"><i></i></div>`;
+  row.dl = { got: 0, size: 0, down: true }; dlBox().appendChild(row);
   const st = row.querySelector(".dlj-s"), bar = row.querySelector(".dlj-p i");
-  const done = () => { row.remove(); DL.delete(url); const q = document.querySelector(".dlq"); if (q && !q.children.length) q.remove(); };
-  row.querySelector(".dlj-x").onclick = () => { if (!job.file && !confirm(`不取「${name}」了？已取的 ${mb(job.got)} MB 会丢掉`)) return; job.stop = true; done(); };
+  const done = () => { row.remove(); DL.delete(url); }, x = row.querySelector(".dlj-x");
+  x.onclick = () => { if (!job.file && !job.stop && !confirm(`不取「${name}」了？已取的 ${mb(job.got)} MB 会丢掉`)) return; job.stop = true; done(); };
   (async () => {
     let tries = 0, type = "application/octet-stream", t0 = performance.now(), g0 = 0;
     while (!job.stop && (!job.total || job.got < job.total)) {
@@ -130,12 +200,13 @@ function dlStart(url) {
         job.parts.push(b); job.got += b.length; tries = 0;
         const now = performance.now(), sp = now - t0 > 1500 ? (job.got - g0) / ((now - t0) / 1000) : 0;
         if (now - t0 > 6000) { t0 = now; g0 = job.got; }
+        row.dl.got = job.got; row.dl.size = job.total;
         bar.style.width = (job.total ? job.got / job.total * 100 : 0) + "%";
         st.textContent = `${job.total ? Math.floor(job.got * 100 / job.total) : 0}% · ${mb(job.got)}/${mb(job.total)} MB${sp ? ` · ${mb(sp)} MB/s` : ""}`;
         if (!job.total) break;
       } catch (e) {
         if (job.stop) return;
-        if (e.fatal) { st.textContent = "取不了：" + e.message; row.classList.add("bad"); return; }
+        if (e.fatal) { st.textContent = "取不了：" + e.message; row.classList.add("bad"); x.textContent = "✕"; job.stop = true; return; }
         tries++;
         const wait = Math.min(15000, 1000 * 2 ** Math.min(tries - 1, 4));     // 1、2、4、8、15 秒；取到一块就归零
         st.textContent = `网络不好，${Math.round(wait / 1000)} 秒后重试 · 已取 ${mb(job.got)}/${job.total ? mb(job.total) : "?"} MB`;
@@ -144,10 +215,9 @@ function dlStart(url) {
     }
     if (job.stop) return;
     job.file = new File(job.parts, job.name, { type }); job.parts = [];
-    bar.style.width = "100%"; row.classList.add("ok");
+    bar.style.width = "100%"; x.textContent = "✕"; row.classList.add("ok");
     if (matchMedia("(pointer: coarse)").matches) {        // 手机：分享面板要「手指刚点过」，给按钮；保存、分享都能点，点 ✕ 才收起
-      st.innerHTML = `<span>取到了 ${mb(job.file.size)} MB</span><button class="btn primary dlj-save">保存</button>`;
-      st.querySelector(".dlj-save").onclick = async () => { if (await origSave(job.file) && !(DL_IOS && DL_STANDALONE)) toast("已保存到下载"); };
+      dlSaveBtn(row, st, job.file, `取到了 ${mb(job.file.size)} MB`);
     } else { st.textContent = "取到了，正在保存…"; if (await origSave(job.file)) done(); }
   })();
 }
@@ -156,7 +226,7 @@ document.addEventListener("click", e => {
   e.preventDefault();
   const u = btn.dataset.orig, m = /^\/f\/([^/]+)\/([^?]+)\?/.exec(u);
   if (REMOTE && m && btn.tagName === "BUTTON") return hubGet({ pid: decodeURIComponent(m[1]), rel: m[2].split("/").map(decodeURIComponent).join("/"), pack: /[?&]pack=1(&|$)/.test(u) });      // 项目文件走新的下载（xfer.js）；发到设备的文件照旧
-  if (DL.has(u)) return toast("已经在取了，看顶部的下载条");
+  if (DL.has(u)) return (dlOpen(), toast("已经在取了"));
   dlStart(u);
 });
 /* PDF 逐页看（2026-12-07 改）：烂网络下浏览器一次发一堆页图请求、PNG 又大，取到十几页后面全空白（用户反馈）。

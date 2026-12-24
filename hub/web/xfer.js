@@ -3,7 +3,7 @@
    - 在途量按网速自动调（和 Mac 往外发文件时的窗口同一个办法）：线路用满，又不把终端按键堵在后面。
    - 断线不放弃：连上接着传。刷新了页面、Mac 中台重启过，重新选同一个文件就只补没到的部分。
    - 几个文件一起传：小的先走，传大文件时贴张截图不用等。
-   - 大文件（≥ ROW_MIN）在顶部有一条进度：速度、剩余时间、取消；传完写明放在哪，点 ✕ 才收起。
+   - 大文件（≥ ROW_MIN）进悬浮圆圈（items.js 的 dlBox）：点开看速度、剩余时间，可取消；传完写明放在哪，看过收起才清掉。
    用法：const j = hubSend(file, { pid, day, on(状态) })；await j.done → { rel, root, size }；j.cancel()。
    接口见 lib/hubcore/bigup.py。旧 Mac 没有这些接口时退回原来的一块接一块（100MB 以内）。 */
 (() => {
@@ -145,31 +145,31 @@
   }
   function rowFor(j) {
     const el = document.createElement("div"); el.className = "dlj upj";
-    el.innerHTML = `<div class="dlj-h"><b></b><span class="dlj-s"></span><button class="dlj-x" title="取消" aria-label="取消">✕</button></div><div class="dlj-p"><i></i></div>`;
-    const name = el.querySelector("b"), st = el.querySelector(".dlj-s"), bar = el.querySelector(".dlj-p i");
+    el.innerHTML = `<div class="dlj-h"><b></b><span class="dlj-s"></span><button class="dlj-x">取消</button></div><div class="dlj-p"><i></i></div>`;
+    const name = el.querySelector("b"), st = el.querySelector(".dlj-s"), bar = el.querySelector(".dlj-p i"), x = el.querySelector(".dlj-x");
+    const end = () => { x.textContent = "✕"; x.title = "清掉"; x.setAttribute("aria-label", "清掉"); };
+    el.dl = { got: 0, size: j.file.size, down: !!j.down };
     name.textContent = name.title = j.file.name;
-    const gone = () => { el.remove(); const q = document.querySelector(".dlq"); if (q && !q.children.length) q.remove(); };
-    el.querySelector(".dlj-x").onclick = () => {
+    const gone = () => el.remove();
+    x.onclick = () => {
       if (j.over) return gone();
       if (confirm(j.down ? `不下「${j.file.name}」了？已下的 ${mbs(j.got)} MB 会删掉` : `不传「${j.file.name}」了？已传的 ${mbs(j.got)} MB 会删掉`)) { j.cancel(); gone(); }
     };
     dlBox().appendChild(el);
     return {
-      tell() { st.textContent = line(j); bar.style.width = (j.file.size ? j.got / j.file.size * 100 : 100) + "%"; el.classList.toggle("retry", !!j.wait); },
+      tell() { el.dl.got = j.got; el.dl.size = j.file.size; st.textContent = line(j); bar.style.width = (j.file.size ? j.got / j.file.size * 100 : 100) + "%"; el.classList.toggle("retry", !!j.wait); },
       ok(r, sec) {
         el.classList.remove("retry"); el.classList.add("ok"); bar.style.width = "100%"; st.textContent = `已到 Mac，校验通过 · 用时 ${span(sec)}`;
-        const d = document.createElement("div"); d.className = "upj-to"; d.textContent = r.rel; d.title = r.root ? r.root + "/" + r.rel : r.rel; el.appendChild(d);
-        el.querySelector(".dlj-x").title = "收起";
+        const d = document.createElement("div"); d.className = "upj-to"; d.textContent = r.rel; d.title = r.root ? r.root + "/" + r.rel : r.rel; el.appendChild(d); end();
       },
       got(f, sec) {
-        el.classList.remove("retry"); el.classList.add("ok"); bar.style.width = "100%"; el.querySelector(".dlj-x").title = "收起";
+        el.classList.remove("retry"); el.classList.add("ok"); bar.style.width = "100%"; end();
         const done = `校验通过 · 用时 ${span(sec)}`;
         if (!matchMedia("(pointer: coarse)").matches) { st.textContent = `已存到这台电脑的「下载」，${done}`; return origSave(f); }
-        st.innerHTML = `<span>取到了，${done}</span><button class="btn primary dlj-save">保存</button>`;       // 手机的分享面板要「手指刚点过」，给按钮
-        st.querySelector(".dlj-save").onclick = async () => { if (await origSave(f) && !(DL_IOS && DL_STANDALONE)) toast("已保存到下载"); };
+        dlSaveBtn(el, st, f, `取到了，${done}`);
       },
       name(n) { name.textContent = name.title = n; },
-      bad(m) { el.classList.remove("retry"); el.classList.add("bad"); st.textContent = (j.down ? "没下成：" : "没传成：") + m; el.querySelector(".dlj-x").title = "收起"; },
+      bad(m) { el.classList.remove("retry"); el.classList.add("bad"); st.textContent = (j.down ? "没下成：" : "没传成：") + m; end(); },
       gone,
     };
   }
@@ -296,7 +296,7 @@
     return { file: new File(parts, st.name, { type: "application/octet-stream" }), size, rel };
   }
   window.hubGet = ({ pid, rel, name, size, pack }) => {
-    const id = pid + "/" + rel + (pack ? "?pack" : ""); if ([...gets].some(x => x.id === id)) { toast("已经在下了，看顶部的进度"); return null; }
+    const id = pid + "/" + rel + (pack ? "?pack" : ""); if ([...gets].some(x => x.id === id)) { dlOpen(); toast("已经在下了"); return null; }
     const j = { id, down: true, file: { name: name || rel.split("/").pop(), size: size || 0 }, size: size || 0, phase: "start", got: 0, marks: [], wait: "", over: false, resumed: 0, acs: new Set(), wake() {} };
     const row = rowFor(j); let told = 0, tt = 0;
     j.rename = n => { j.file.name = n; row.name(n); };
