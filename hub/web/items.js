@@ -305,7 +305,7 @@ let anchorNow = null;
 function viewer(it, pid) {
   const f0 = (it.files || [])[0];
   switch (it.kind) {
-    case "image": return `<div class="vimg">${picBig(furl(pid, f0), (it.vs || {})[f0], it.cov && covUrl(pid, it.id, it.cov), "点击切换适应窗口 / 原尺寸")}</div>`;
+    case "image": return `<div class="row" style="margin-bottom:8px"><span class="spacer"></span><button class="btn primary" id="rvimg">圈画审图</button></div><div class="vimg">${picBig(furl(pid, f0), (it.vs || {})[f0], it.cov && covUrl(pid, it.id, it.cov), "点击切换适应窗口 / 原尺寸")}</div>`;
     case "gallery": return `<div id="gal"></div>`;
     case "pdf": if (REMOTE) return `<div class="pdfp" id="pdfp" data-u="${furl(pid, f0)}">加载中…</div>`;
     // fallthrough
@@ -324,6 +324,7 @@ function gallery(it, pid) {
   const grid = () => {
     cur = -1; anchorNow = null; setAnchor();
     box.innerHTML = `<div class="row" style="margin-bottom:8px"><span class="sub">点图放大，左右键翻页；勾两张可以对比</span><span class="spacer"></span>
+      <button class="btn primary" id="rvgo">圈画审图</button>
       <button class="btn" id="cmp" ${pick.length === 2 ? "" : "disabled"}>对比所选 ${pick.length}/2</button></div>
       <div class="ggrid">${files.map((f, i) => `<div class="gi${pick.includes(i) ? " pk" : ""}"><img loading="lazy" src="${small(f)}" data-i="${i}">
         <label><input type="checkbox" data-i="${i}" ${pick.includes(i) ? "checked" : ""}> ${esc(f.split("/").pop())}</label></div>`).join("")}</div>`;
@@ -332,14 +333,16 @@ function gallery(it, pid) {
       const i = +cb.dataset.i; pick = cb.checked ? [...pick.filter(x => x !== i), i].slice(-2) : pick.filter(x => x !== i); grid();
     });
     $("#cmp").onclick = () => compare();
+    $("#rvgo").onclick = () => reviewer(it, pid, 0);
   };
   const one = i => {
     cur = i; anchorNow = files[i].split("/").pop(); setAnchor();
     box.innerHTML = `<div class="row" style="margin-bottom:8px"><button class="btn" id="back">← 全部</button>
-      <button class="btn" id="prev">上一张</button><button class="btn" id="next">下一张</button>
+      <button class="btn" id="prev">上一张</button><button class="btn" id="next">下一张</button><button class="btn primary" id="rvone">圈画这张</button>
       <span class="sub">${i + 1} / ${files.length} · ${esc(files[i])}</span></div>
       <div class="vimg">${picBig(furl(pid, files[i]), ver(files[i]), small(files[i]))}</div>`;
     picWire(box);
+    $("#rvone").onclick = () => reviewer(it, pid, i);
     $("#back").onclick = grid; $("#prev").onclick = () => one((i - 1 + files.length) % files.length); $("#next").onclick = () => one((i + 1) % files.length);
   };
   const compare = () => {
@@ -412,7 +415,7 @@ function csvTable(t) {
 function setAnchor() { const el = $("#anchor"); if (el) el.value = anchorNow || ""; }
 function notesHtml(notes) {
   return notes.map(n => `<div class="note${n.done ? " done" : ""}">
-    <div class="nh"><b>${esc(n.by)}</b><span class="sub">${fmt(n.at)}</span>${n.anchor ? `<span class="tag">${esc(n.anchor)}</span>` : ""}<span class="spacer"></span>${n.done ? `<span class="st st-approved">已处理</span>` : ""}</div>
+    <div class="nh"><b>${esc(n.by)}</b><span class="sub">${fmt(n.at)}</span>${n.anchor ? `<span class="tag">${esc(n.anchor)}${n.no ? " #" + n.no : ""}</span>` : ""}<span class="spacer"></span>${n.done ? `<span class="st st-approved">已处理</span>` : ""}</div>
     ${n.text ? `<div class="nt">${esc(n.text)}</div>` : ""}
     ${n.replies.map(r => `<div class="reply"><b>${esc(r.by)}</b> <span class="sub">${fmt(r.at)}</span><div class="nt">${esc(r.text)}</div></div>`).join("")}</div>`).join("");
 }
@@ -446,6 +449,8 @@ async function viewItem(pid, iid) {
   if ($("#pdfp")) pdfPages($("#pdfp"));
   if ($(".rvid")) remoteVideo($(".rvid"));
   if (it.kind === "gallery") gallery(it, pid);
+  if (["gallery", "image"].includes(it.kind) && hashParts()[1].has("mark")) reviewer(it, pid, 0);      // 链接带 ?mark=1：直接进圈画审图
+  if ($("#rvimg")) $("#rvimg").onclick = () => reviewer(it, pid, 0);
   if (it.kind === "folder") folderView(it, pid, iid);
   if (it.kind === "doc" || it.kind === "table") {
     fetch(furl(pid, it.files[0])).then(x => x.text()).then(t => { $("#vtext").innerHTML = it.kind === "table" ? csvTable(t) : (it.files[0].endsWith(".md") ? md(t) : `<pre>${esc(t)}</pre>`); })

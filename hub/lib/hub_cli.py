@@ -337,8 +337,16 @@ def cmd_inbox(a):
     box = hi.q_inbox(db, pid)
     if not box["notes"]:
         print("没有待处理的批注。")
+    from hubcore import marks as hm
+    shots = {}
+    for r, i in {(n["root"], n["item_id"]) for n in box["notes"] if n.get("img")}:
+        shots.update({(i, *k): v for k, v in hm.shots(r, i).items()})
+    if shots:
+        print("圈画图（编号对应下面的 #，先看图再改）：")
+        for f in sorted(set(shots.values())):
+            print("  " + f)
     for n in box["notes"]:
-        where = f"［{n['anchor']}］" if n.get("anchor") else ""
+        where = f"［{n['anchor']}{' #' + str(n['no']) if n.get('no') else ''}］" if n.get("anchor") else ""
         head = f"{n['id']}  {n['project']} / {n['item_title']}（{n['kind']}，{n['item_path'] or '决定卡'}）{where}  {n['at']}"
         print(head)
         print("    " + (n["text"] or "").replace("\n", "\n    "))

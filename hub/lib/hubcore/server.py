@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config, db as hdb, indexer, summarize
 from . import items as hitems
+from . import marks as hmarks
 from . import thumbs as hthumbs
 from . import projects as hp
 from . import live as hlive
@@ -522,6 +523,14 @@ def make_handler(hub, port, file_port=None):
                 if path == "/api/project/summaries":
                     hub.query(summarize.set_switch, body.get("id", ""), bool(body.get("on")))
                     return self._send(200, {"ok": True})
+                if path == "/api/item/review":            # 圈画审图：整批提交
+                    root, it = hub.query(hitems.get_raw, body.get("pid", ""), body.get("iid", ""))
+                    r = hitems.review(root, it, body.get("notes"), body.get("ok"), body.get("overall"))
+                    threading.Thread(target=hmarks.shots, args=(root, it["id"]), daemon=True).start()      # 先把圈画画到图上存好：图以后换了，还看得到当时圈的是哪里
+                    with hub.lock:
+                        hitems.scan(hub.db)
+                        hub.db.commit()
+                    return self._send(200, r)
                 if path in ("/api/item/status", "/api/item/comment", "/api/item/open", "/api/item/reveal"):
                     root, it = hub.query(hitems.get_raw, body.get("pid", ""), body.get("iid", ""))
                     if path == "/api/item/status":

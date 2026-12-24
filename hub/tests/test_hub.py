@@ -1469,6 +1469,39 @@ class Items(unittest.TestCase):
         self.assertTrue(q["notes"][0]["done"])
         self.assertEqual(q["notes"][0]["replies"][0]["by"], "Claude")
 
+    def test_2b_review_marks(self):
+        """圈画审图：一次提交整批意见，坐标是比例；收件命令给出编号和圈画图；乱填的图名、坐标不收。"""
+        g = self.items()["deliverables/S5_造型"]
+        root, raw = self.hi.get_raw(self.db, self.pid, g["id"])
+        a, b = raw["files"][:2]
+        fb = self.hi.fb_path(root, g["id"])
+        n0 = len(self.hi.read_feedback(root, g["id"]))
+        for bad in ([{"img": "../别处.png", "text": "x"}], [{"img": a, "text": " ", "marks": [{"t": "未知", "p": [[0, 0]]}]}], []):
+            with self.assertRaises(ValueError):
+                self.hi.review(root, raw, bad)
+        self.assertEqual(len(self.hi.read_feedback(root, g["id"])), n0)                    # 不合规的整批不写
+        r = self.hi.review(root, raw, [
+            {"img": a, "text": "这里不要文化石", "marks": [{"t": "pen", "p": [[.1, .1], [.2, 1.7], ["x", 1]]}, {"t": "pin", "p": [[.5, .5]]}]},
+            {"img": a, "text": "", "marks": [{"t": "rect", "p": [[.3, .3], [.6, .6]]}]},
+            {"img": b, "text": "整张偏暗"}], ok=[b, "别的.png"], overall="屋顶都改平")
+        self.assertEqual((r["n"], r["ok"]), (4, 1))
+        indexer.scan(self.db)
+        ns = [n for n in self.hi.q_inbox(self.db, self.pid)["notes"] if n.get("batch") == r["batch"]]
+        self.assertEqual([(n["anchor"], n["no"]) for n in ns],
+                         [(a.rsplit("/", 1)[-1], 1), (a.rsplit("/", 1)[-1], 2), (b.rsplit("/", 1)[-1], 1), ("整体意见", None)])
+        self.assertEqual(ns[0]["marks"][0]["p"], [[.1, .1], [.2, 1.0]])                    # 越界的收到边上，不是数的丢掉
+        out = self.cli("inbox").stdout
+        self.assertIn(a.rsplit("/", 1)[-1] + " #2", out)
+        self.assertIn("屋顶都改平", out)
+        from hubcore import marks
+        if marks.shots(root, g["id"]):                                                      # 有 PIL 的机器：两张图各一张圈画图
+            self.assertEqual(len(marks.shots(root, g["id"])), 2)
+            self.assertIn("圈画图", out)
+        for n in ns:                                                                         # 收尾，不影响后面的测试
+            self.hi.reply(root, g["id"], n["id"], "已改")
+        fb.write_text("".join(fb.read_text(encoding="utf-8").splitlines(True)[:n0]), encoding="utf-8")
+        indexer.scan(self.db)
+
     def test_3_status_on_watched(self):
         its = self.items()
         g = its["deliverables/S5_造型"]

@@ -101,7 +101,7 @@ def push_box(s_key):
 
 # 远程能调的中台接口（用户定 2026-12-04）：配对 / 撤销、在 Mac 屏幕上弹窗的（访达、本机程序、跳 Terminal、测试通知）不在里面
 ALLOW_GET = re.compile(r"^/api/(ping|speedtest|overview|recent|inbox|files|search|flow|live|live/screen|portal|drop|fs/(list|recent|projects|find|stat|hash)|(fs/thumb|drop/file|project|session|item|thumb|cover|flow/thumb|htmlshot)/.+)$")
-ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload|drop/seen|drop/del"
+ALLOW_POST = re.compile(r"^/api/(speedtest|scan|flow/stop|flow/go|live/settings|live/send|live/close|summarize|project/summaries|item/status|item/comment|item/review|resume|quick|portal/send-item|portal/assign|portal/skip|portal/clip|portal/upload|drop/seen|drop/del"
                         r"|project/confirm|project/ignore|project/new|project/session|upload|upload/begin|upload/part|upload/end|upload/cancel|project/remove|project/remove-info|project/restore)$")
 
 

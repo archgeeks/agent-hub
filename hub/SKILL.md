@@ -18,7 +18,7 @@ description: Agent Hub ｜ 数智中台（简称中台）——本机项目与�
 | `hub install` / `hub uninstall` | 装成 / 卸载开机常驻服务（macOS launchd：`com.agents.studio-hub`） |
 | `hub serve [--port]` | 前台运行（调试用） |
 | `hub add … [--open]` | 登记交付成果，输出中台链接（见下） |
-| `hub inbox [--all]` / `hub reply` | 读用户在成果下留的批注 / 回复并标记已处理 |
+| `hub inbox [--all]` / `hub reply` | 读用户的批注和圈画审图意见（会给出带编号的圈画图，先看图再改）/ 回复并标记已处理 |
 | `hub items [--all]` | 本项目成果 |
 | `hub run <claude\|codex\|agy> [参数…]` | 经透明包装启动 agent，在线面板和手机上可「遥控」（见下） |
 | `hub hook <事件> [--agent codex\|agy]` | 给各家钩子用：登记项目、报在线状态（读 stdin，恒返回 0，不往上下文写东西） |
@@ -43,6 +43,7 @@ description: Agent Hub ｜ 数智中台（简称中台）——本机项目与�
   - 文件夹：有 `index.html` 当网页；全是图当图集；混合内容当「文件夹」成果。不能登记整个项目根。
   - 同一成果再 `hub add` 是**更新原条**（输出「已更新（第N次交付）」）。
 - 用户在成果下留了批注、说「看看中台批注」时：`hub inbox`，处理后 `hub reply <成果编号> <批注编号> "做了什么"`。
+- **请用户审图**（效果图、方案图等一批图）：把图放进项目内一个文件夹，文件名写清楚是什么（用户看到的就是文件名），`hub add` 登记成图集，链接后面加 `?mark=1` 给用户，点开直接进「圈画审图」：图上圈画、拉框、画箭头，右边写意见，逐张翻，标「这张通过」，最后一次提交。提交后 `.hub/feedback/<编号>.jsonl` 末尾多一行 `"type": "review"`，要自动接着干活就用后台命令等这一行；`hub inbox` 读意见。每一轮重新放一个文件夹（不要覆盖上一轮的图，圈画会对不上），改完逐条 `hub reply`。
 - 自动发现：`deliverables/**`、`outputs/**`、`output/**`、`成果/**`、任何 `审阅/` 下的 `index.html`；项目可在 `.hub/watch.json` 里补 `include` / `exclude`。
 - 查看器：图片、图集（放大、翻页、两张滑杆对比）、PDF、网页、Markdown、CSV、视频、音频、文件夹；标记（通过 / 需修改 / 否决）和批注可选。封面缓存在 `~/.agents/hub/thumbs/`，不写项目。
 - 数据：`.hub/items/<编号>.json`（登记、标记），`.hub/feedback/<编号>.jsonl`（批注、回复，只追加）。
@@ -111,4 +112,4 @@ description: Agent Hub ｜ 数智中台（简称中台）——本机项目与�
 - **遥控只转发用户亲手输入、点选的内容**：中台不自动回答、不自动批准。agent 不得调用 `/api/live/send`、`/api/live/screen` 去操作或读取别的 agent 的终端；开发时只对自己起的测试会话用。
 
 ## 测试
-`python3 tests/test_hub.py`（76 项，全用假数据和假模型）：登记与归属、入库范围、增量、中文搜索、摘要（开关、提供方、插件）、成果发现与登记、批注、文件服务防越界、在线 agent 状态与提醒、随手问、遥控（假 agent 跑 hub run）、远程（配对、密码、会话钥匙、端到端加密互通、防重放、白名单、文件规则、测速、视频预览、预览缓存规则、网页推送）。网页推送加密核对 `tests/webpush_check.mjs` 要本机有 node。
+`python3 tests/test_hub.py`（118 项，全用假数据和假模型）：登记与归属、入库范围、增量、中文搜索、摘要（开关、提供方、插件）、成果发现与登记、批注、文件服务防越界、在线 agent 状态与提醒、随手问、遥控（假 agent 跑 hub run）、远程（配对、密码、会话钥匙、端到端加密互通、防重放、白名单、文件规则、测速、视频预览、预览缓存规则、网页推送）。网页推送加密核对 `tests/webpush_check.mjs` 要本机有 node。

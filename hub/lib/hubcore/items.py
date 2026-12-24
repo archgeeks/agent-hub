@@ -329,6 +329,57 @@ def comment(root, it, text, anchor=None, by="用户"):
                                             "by": by, "text": text, "anchor": anchor})
 
 
+def _marks(raw):
+    """圈画：坐标是占图宽、高的比例（0–1）。类型 pen 涂画、rect 框、arrow 箭头、pin 点。不合规的丢掉。"""
+    out = []
+    for m in (raw if isinstance(raw, list) else [])[:80]:
+        if not isinstance(m, dict) or m.get("t") not in ("pen", "rect", "arrow", "pin"):
+            continue
+        pts = []
+        for p in (m.get("p") or [])[:600]:
+            try:
+                pts.append([round(min(1.0, max(0.0, float(p[0]))), 4), round(min(1.0, max(0.0, float(p[1]))), 4)])
+            except (TypeError, ValueError, IndexError):
+                pass
+        if pts:
+            out.append({"t": m["t"], "p": pts})
+    return out
+
+
+def review(root, it, notes, ok=(), overall="", by="用户"):
+    """圈画审图：一次提交整批意见。每条一个 comment 事件（多了 img、marks、no、batch），最后一条 review 事件收尾；一次写进文件。"""
+    files = it.get("files") or []
+    batch, evs, nos = "r" + uuid.uuid4().hex[:8], [], {}
+    for n in (notes if isinstance(notes, list) else [])[:300]:
+        img = n.get("img")
+        if img not in files:
+            raise ValueError("意见里的图不在这个成果里，刷新页面再试")
+        text, marks = str(n.get("text") or "").strip()[:4000], _marks(n.get("marks"))
+        if not text and not marks:
+            continue
+        nos[img] = nos.get(img, 0) + 1
+        try:
+            st = os.stat(os.path.join(root, img))
+            ver = f"{int(st.st_mtime)}-{st.st_size}"
+        except OSError:
+            ver = None
+        evs.append({"type": "comment", "id": "f" + uuid.uuid4().hex[:8], "by": by, "text": text or "（只圈了位置，没写字）",
+                    "anchor": img.rsplit("/", 1)[-1], "img": img, "v": ver, "no": nos[img], "marks": marks, "batch": batch})
+    overall = str(overall or "").strip()[:4000]
+    if overall:
+        evs.append({"type": "comment", "id": "f" + uuid.uuid4().hex[:8], "by": by, "text": overall, "anchor": "整体意见", "batch": batch})
+    ok = [f for f in (ok if isinstance(ok, list) else []) if f in files]
+    if not evs and not ok:
+        raise ValueError("还没有意见")
+    evs.append({"type": "review", "batch": batch, "by": by, "n": len(evs), "ok": ok})
+    ensure_item_file(root, it)
+    p, t = fb_path(root, it["id"]), now()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write("".join(json.dumps({"at": t, **e}, ensure_ascii=False) + "\n" for e in evs))
+    return {"batch": batch, "n": len(evs) - 1, "ok": len(ok)}
+
+
 def reply(root, iid, fid, text, done=True, by="agent"):
     return append_feedback(root, iid, {"type": "reply", "to": fid, "by": by, "text": text, "done": bool(done)})
 
@@ -552,7 +603,7 @@ def q_inbox(db, pid=None):
                 if not n["done"]:
                     notes.append({"pid": r["pid"], "project": r["name"], "root": r["root"], "item_id": it["id"],
                                   "item_title": it.get("title"), "item_path": it.get("path"), "kind": it.get("kind"),
-                                  **{k: n.get(k) for k in ("id", "at", "by", "text", "anchor", "type")},
+                                  **{k: n.get(k) for k in ("id", "at", "by", "text", "anchor", "type", "img", "marks", "no", "batch", "v")},
                                   "replies": n["replies"]})
     notes.sort(key=lambda n: n["at"] or "")
     return {"notes": notes, "pending": pending}
